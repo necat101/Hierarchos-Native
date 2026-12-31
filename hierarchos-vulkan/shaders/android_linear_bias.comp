@@ -1,0 +1,61 @@
+#version 450
+#extension GL_GOOGLE_include_directive : require
+#include "android_fp32.glsl"
+
+layout(local_size_x=16, local_size_y=16) in;
+layout(binding=0, std430) readonly buffer X { float x[]; };
+layout(binding=1, std430) readonly buffer W { float weight[]; };
+layout(binding=2, std430) readonly buffer Bias { float bias[]; };
+layout(binding=3, std430) writeonly buffer Y { float y[]; };
+layout(push_constant) uniform Shape { uint rows; uint inputs; uint outputs; } pc;
+
+void main() {
+    uint col = gl_GlobalInvocationID.x, row = gl_GlobalInvocationID.y;
+    if (col >= pc.outputs || row >= pc.rows) return;
+#ifdef HIERARCHOS_LINEAR_BIAS_SERIAL_FMA
+    // Serial exact-FMA accumulation over the full K dimension, then bias add.
+    float dot = 0.0;
+    uint x_base = row * pc.inputs;
+    uint w_base = col * pc.inputs;
+    for (uint i = 0u; i < pc.inputs; ++i)
+        dot = madd(x[x_base + i], weight[w_base + i], dot);
+    y[row * pc.outputs + col] = dot + bias[col];
+    return;
+#endif
+#ifdef HIERARCHOS_PHI_NARROW_LANE4
+    // Verified Phi narrow-output (N <= 8) path: materialized FP32 products,
+    // four interleaved lanes, balanced reduction, then the bias add.
+    if (pc.outputs <= 8u) {
+        precise float lane0 = 0.0;
+        precise float lane1 = 0.0;
+        precise float lane2 = 0.0;
+        precise float lane3 = 0.0;
+        uint x_base = row * pc.inputs;
+        uint w_base = col * pc.inputs;
+        for (uint i = 0u; i < pc.inputs; ++i) {
+            precise float product = x[x_base + i] * weight[w_base + i];
+            switch (i & 3u) {
+                case 0u: lane0 = lane0 + product; break;
+                case 1u: lane1 = lane1 + product; break;
+                case 2u: lane2 = lane2 + product; break;
+                default: lane3 = lane3 + product; break;
+            }
+        }
+        precise float pair0 = lane0 + lane2;
+        precise float pair1 = lane1 + lane3;
+        precise float dot = pair0 + pair1;
+        y[row * pc.outputs + col] = dot + bias[col];
+        return;
+    }
+#endif
+    // The narrow CPU addmm applies the bias after the first K panel.
+    uint panel = pc.inputs == 256u ? 128u : pc.inputs;
+    precise float result = bias[col];
+    for (uint start = 0u; start < pc.inputs; start += panel) {
+        float dot = 0.0;
+        for (uint i = start; i < start + panel; ++i)
+            dot = madd(x[row * pc.inputs + i], weight[col * pc.inputs + i], dot);
+        result += dot;
+    }
+    y[row * pc.outputs + col] = result;
+}

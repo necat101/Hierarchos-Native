@@ -27,8 +27,11 @@ regex = "1"
 nalgebra = "0.33"
 # Rust-native Hugging Face acquisition/tokenization for the Transformer trainer.
 # Model math never flows through these crates; they are host-side I/O only.
-hf-hub = { version = "=1.0.0", features = ["blocking", "rustls-tls"] }
 tokenizers = { version = "=0.22.2", default-features = false, features = ["fancy-regex"] }
+
+# Only the desktop trainer acquires remote packages. Android imports local files.
+[target.'cfg(not(target_os = "android"))'.dependencies]
+hf-hub = { version = "=1.0.0", features = ["blocking", "rustls-tls"] }
 
 [target.'cfg(windows)'.dependencies]
 windows-sys = { version = "0.59", features = ["Win32_Foundation"] }
@@ -250,6 +253,9 @@ cc = { version = "1", optional = true }
 [features]
 default = []
 rdma = ["dep:cc", "dep:libc"]
+# Explicit check-build diagnostic capability (attention-backward route
+# override). Regular production natives do not enable this feature.
+diagnostics = []
 
 [[bin]]
 name = "network_recv_smoke"

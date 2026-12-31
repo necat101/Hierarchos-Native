@@ -19,6 +19,16 @@ use crate::{
 const GRADIENT_ACCUMULATE_SPV: &[u8] = include_bytes!("../shaders/gradient_accumulate.spv");
 const ADAMW_RANGE_SPV: &[u8] = include_bytes!("../shaders/adamw_range.spv");
 
+// The Android Adreno 830 exposes Vulkan's guaranteed minimum of 65,535
+// workgroups per dimension on X, so a 256-wide 1D dispatch covers at most
+// 16,776,960 elements. Larger tied tables are updated in bounded slices by
+// the range kernels with the same per-element arithmetic.
+#[cfg(target_os = "android")]
+const GRADIENT_ACCUMULATE_RANGE_SPV: &[u8] =
+    include_bytes!("../shaders/gradient_accumulate_range.spv");
+#[cfg(target_os = "android")]
+const ANDROID_1D_DISPATCH_CHUNK: usize = 65_535 * 256;
+
 #[repr(C)]
 #[derive(Clone, Copy, Pod, Zeroable)]
 struct LenPush {
@@ -50,6 +60,14 @@ struct AdamWRangePush {
     weight_decay: f32,
 }
 
+#[cfg(target_os = "android")]
+#[repr(C)]
+#[derive(Clone, Copy, Pod, Zeroable)]
+struct GradientAccumulateRangePush {
+    offset: u32,
+    len: u32,
+}
+
 struct SharedLmHeadInner {
     device: VulkanDevice,
     context_dim: usize,
@@ -57,10 +75,12 @@ struct SharedLmHeadInner {
     weight: GpuBuffer,
     package_source: Option<SharedLmHeadPackageSource>,
     training_state: Mutex<Option<SharedLmHeadTrainingState>>,
-    readback: GpuBuffer,
+    readback: Option<GpuBuffer>,
     execution_mirror: Mutex<Option<SharedLmHeadExecutionMirror>>,
     step: AtomicU32,
     gradient_accumulate: vulkan::ComputeKernel,
+    #[cfg(target_os = "android")]
+    gradient_accumulate_range: vulkan::ComputeKernel,
     adamw: vulkan::ComputeKernel,
     adamw_range: vulkan::ComputeKernel,
 }
@@ -140,7 +160,7 @@ impl SharedLmHeadParameter {
                 weight.f32_capacity()
             );
         }
-        let training_state = if trainable {
+        let training_state = if trainable && !device.forward_only() {
             Some(SharedLmHeadTrainingState {
                 accumulated_grad: GpuBuffer::zeros_f32(&device, len)?,
                 exp_avg: GpuBuffer::zeros_f32(&device, len)?,
@@ -157,6 +177,13 @@ impl SharedLmHeadParameter {
                     2,
                     std::mem::size_of::<LenPush>() as u32,
                 )?,
+                #[cfg(target_os = "android")]
+                gradient_accumulate_range: vulkan::ComputeKernel::new(
+                    &device,
+                    GRADIENT_ACCUMULATE_RANGE_SPV,
+                    2,
+                    std::mem::size_of::<GradientAccumulateRangePush>() as u32,
+                )?,
                 adamw: vendor::adamw_kernel(&device)?,
                 adamw_range: vulkan::ComputeKernel::new(
                     &device,
@@ -165,10 +192,10 @@ impl SharedLmHeadParameter {
                     std::mem::size_of::<AdamWRangePush>() as u32,
                 )?,
                 weight,
-                readback: GpuBuffer::zeros_host_f32(
+                readback: (!device.forward_only()).then(|| GpuBuffer::zeros_host_f32(
                     &device,
                     if package_source.is_some() { 1 } else { len },
-                )?,
+                )).transpose()?,
                 package_source,
                 training_state: Mutex::new(training_state),
                 execution_mirror: Mutex::new(None),
@@ -478,8 +505,34 @@ impl SharedLmHeadParameter {
         Ok((state.exp_avg, state.exp_avg_sq))
     }
 
+    /// Bounded-range write into the canonical FP32 master weight. Used by the
+    /// full-training checkpoint restore; the compact execution mirror is
+    /// refreshed when one is active.
+    pub(crate) fn write_weight_range(&self, offset: usize, values: &[f32]) -> Result<()> {
+        self.require_resident("checkpoint restore")?;
+        self.inner.weight.write_f32_range(offset, values)?;
+        let execution_mirror = self
+            .inner
+            .execution_mirror
+            .lock()
+            .map_err(|_| anyhow::anyhow!("shared lm_head execution mirror lock poisoned"))?;
+        if let Some(execution) = execution_mirror.as_ref() {
+            let mut commands = vulkan::ComputeBatch::new(&self.inner.device)?;
+            execution
+                .refresher
+                .record_refresh(&mut commands, &self.inner.weight, &execution.mirror)?;
+            commands.submit()?;
+        }
+        Ok(())
+    }
+
     pub(crate) fn restore_peft_optimizer_step(&self, step: u32) {
         self.inner.step.store(step, Ordering::Relaxed);
+    }
+
+    /// Logical optimizer step stored on the shared table itself.
+    pub(crate) fn optimizer_step(&self) -> u32 {
+        self.inner.step.load(Ordering::Relaxed)
     }
 
     pub(crate) fn gradient_buffer(&self) -> Result<GpuBuffer> {
@@ -497,6 +550,25 @@ impl SharedLmHeadParameter {
         gradient: &GpuBuffer,
     ) -> Result<()> {
         let state = self.training_state()?;
+        #[cfg(target_os = "android")]
+        if self.len() > ANDROID_1D_DISPATCH_CHUNK {
+            let total = u32::try_from(self.len())
+                .context("shared lm_head gradient length exceeds u32")?;
+            let chunk = ANDROID_1D_DISPATCH_CHUNK as u32;
+            let mut offset = 0u32;
+            while offset < total {
+                let len = chunk.min(total - offset);
+                let push = GradientAccumulateRangePush { offset, len };
+                self.inner.gradient_accumulate_range.record_dispatch(
+                    commands,
+                    &[&state.accumulated_grad, gradient],
+                    bytemuck::bytes_of(&push),
+                    [div_ceil_u32(len as usize, 256), 1, 1],
+                )?;
+                offset += len;
+            }
+            return Ok(());
+        }
         let push = LenPush {
             len: self.len() as u32,
         };
@@ -564,6 +636,51 @@ impl SharedLmHeadParameter {
                 true,
             )?;
         } else {
+            #[cfg(target_os = "android")]
+            if self.len() > ANDROID_1D_DISPATCH_CHUNK {
+                let total = u32::try_from(self.len())
+                    .context("shared lm_head AdamW length exceeds u32")?;
+                let chunk = ANDROID_1D_DISPATCH_CHUNK as u32;
+                let mut offset = 0u32;
+                while offset < total {
+                    let len = chunk.min(total - offset);
+                    let range_push = AdamWRangePush {
+                        offset,
+                        len,
+                        step: next_step,
+                        lr: hyper.lr,
+                        beta1: hyper.beta1,
+                        beta2: hyper.beta2,
+                        eps: hyper.eps,
+                        weight_decay: hyper.weight_decay,
+                    };
+                    self.inner.adamw_range.record_dispatch(
+                        commands,
+                        &[
+                            &self.inner.weight,
+                            &state.accumulated_grad,
+                            &state.exp_avg,
+                            &state.exp_avg_sq,
+                        ],
+                        bytemuck::bytes_of(&range_push),
+                        [div_ceil_u32(len as usize, 256), 1, 1],
+                    )?;
+                    offset += len;
+                }
+            } else {
+                self.inner.adamw.record_dispatch(
+                    commands,
+                    &[
+                        &self.inner.weight,
+                        &state.accumulated_grad,
+                        &state.exp_avg,
+                        &state.exp_avg_sq,
+                    ],
+                    bytemuck::bytes_of(&push),
+                    [div_ceil_u32(self.len(), 256), 1, 1],
+                )?;
+            }
+            #[cfg(not(target_os = "android"))]
             self.inner.adamw.record_dispatch(
                 commands,
                 &[
@@ -759,14 +876,14 @@ impl SharedLmHeadParameter {
         if self.is_package_backed() {
             return Ok(());
         }
-        commands.readback_f32(&self.inner.weight, &self.inner.readback, self.len())
+        commands.readback_f32(&self.inner.weight, self.inner.readback.as_ref().context("no training readback")?, self.len())
     }
 
     pub(crate) fn read_recorded_weights(&self) -> Result<Vec<f32>> {
         if self.is_package_backed() {
             return self.weights();
         }
-        self.inner.readback.read_f32(self.len())
+        self.inner.readback.as_ref().context("no training readback")?.read_f32(self.len())
     }
 
     fn len(&self) -> usize {

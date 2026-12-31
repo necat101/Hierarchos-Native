@@ -45,6 +45,9 @@ fn phase_xxii_linear_input_grad_output_tile_parity() -> Result<()> {
         ("measured-128x1024x1024", 128usize, 1024usize, 1024usize),
         ("head-1024x1024x256", 128, 1024, 256),
         ("square-64x128x128", 64, 128, 128),
+        ("smollm-rows36-k1536", 36, 576, 1536),
+        ("smollm-rows36-k192", 36, 576, 192),
+        ("rows40-tail", 40, 576, 576),
         ("boundary-33x37x45", 33, 37, 45),
         ("narrow-5x96x160", 5, 96, 160),
         ("degenerate-1x1x1", 1, 1, 1),
@@ -130,17 +133,115 @@ fn phase_xxii_linear_input_grad_output_tile_parity() -> Result<()> {
 
 #[test]
 fn phase_xxii_linear_input_grad_output_tile_selector() -> Result<()> {
-    // The tested shape is eligible; a non-multiple-of-32 shape is not.
-    assert!(linear_input_grad_output_tile_eligible(128, 1024, 1024));
-    assert!(linear_input_grad_output_tile_eligible(128, 1024, 256));
-    assert!(!linear_input_grad_output_tile_eligible(33, 37, 45));
-    assert!(!linear_input_grad_output_tile_eligible(0, 1024, 1024));
+    use LinearInputGradArithmeticPolicy as Arithmetic;
+    use LinearInputGradKernelIdentity as Identity;
+    use LinearInputGradKernelOwner as Owner;
+    use LinearInputGradRoute as Route;
 
+    // LXXXI: the row count no longer needs to be a multiple of 32 because the
+    // promoted kernel bounds-checks every row lane; the projection dimensions
+    // stay 32-aligned.
+    assert!(Owner::tile32_geometry_qualified(128, 1024, 1024));
+    assert!(Owner::tile32_geometry_qualified(128, 1024, 256));
+    assert!(Owner::tile32_geometry_qualified(36, 576, 1536));
+    assert!(Owner::tile32_geometry_qualified(36, 576, 192));
+    assert!(Owner::tile32_geometry_qualified(40, 576, 576));
+    assert!(!Owner::tile32_geometry_qualified(36, 576, 100));
+    assert!(!Owner::tile32_geometry_qualified(33, 37, 45));
+    assert!(!Owner::tile32_geometry_qualified(0, 1024, 1024));
+    // The compatibility helpers delegate to the owner's qualified geometry.
+    assert!(Owner::tile32_geometry_qualified(36, 576, 1536));
+    assert!(!Owner::tile32_geometry_qualified(33, 37, 45));
+
+    // Ordinary eligible geometry selects tile32; unsupported geometry and a
+    // missing optimized kernel select the tile16 fallback.
+    let generic = Owner::generic();
+    assert_eq!(generic.installed(), Identity::GenericTile16);
+    assert_eq!(generic.arithmetic(), Arithmetic::SerialFma);
+    assert!(!generic.exact_oracle_required());
+    assert!(generic.tile32_available());
+    assert_eq!(generic.select_route(33, 37, 45), Route::Tile16);
+    assert_eq!(generic.select_route(0, 1024, 1024), Route::Tile16);
+    assert_eq!(Owner::generic().without_tile32().select_route(36, 576, 1536), Route::Tile16);
+    assert!(!Owner::generic().without_tile32().tile32_available());
     // With no opt-out requested, the promoted kernel is the default on the
     // qualified partition; the original kernel remains the fallback elsewhere.
     if std::env::var_os(HIERARCHOS_LINEAR_INPUT_GRAD_OUTPUT_TILE_ENV).is_none() {
-        assert!(linear_input_grad_output_tile_selected(128, 1024, 1024));
-        assert!(!linear_input_grad_output_tile_selected(33, 37, 45));
+        assert_eq!(generic.select_route(128, 1024, 1024), Route::Tile32);
+        assert_eq!(generic.select_route(36, 576, 1536), Route::Tile32);
+        assert_eq!(generic.select_route(36, 576, 192), Route::Tile32);
+        assert_eq!(generic.select_route(36, 64, 320), Route::Tile32);
+        assert_eq!(generic.select_route(36, 576, 1536), Route::Tile32);
+        assert_eq!(generic.select_route(33, 37, 45), Route::Tile16);
+    }
+
+    // The Android bounded projected-geometry exact oracle (rows <= 16,
+    // vocab <= 320) installs `android_linear_input_grad.spv`; the owner
+    // derives its arithmetic policy and exact-oracle requirement from the
+    // installed identity and rejects tile32 for every geometry, including
+    // the rows 12/16 wide profiles that failed LXXXI first-attempt frozen
+    // qualification and the rows 36 SmolLM2 shapes.
+    let oracle = Owner::android_exact_oracle();
+    assert_eq!(oracle.installed(), Identity::AndroidExactOracle);
+    assert_eq!(oracle.arithmetic(), Arithmetic::AndroidAtenAvx2Oracle);
+    assert!(oracle.exact_oracle_required());
+    assert_eq!(oracle.select_route(12, 64, 320), Route::Tile16);
+    assert_eq!(oracle.select_route(16, 64, 256), Route::Tile16);
+    assert_eq!(oracle.select_route(36, 576, 1536), Route::Tile16);
+    assert_eq!(oracle.select_route(128, 1024, 1024), Route::Tile16);
+    // The exact-oracle installation mechanism derives the requirement from
+    // the identity; an identity that requires the oracle cannot carry the
+    // generic serial-FMA policy.
+    assert!(Identity::AndroidExactOracle.requires_exact_oracle());
+    assert!(!Identity::GenericTile16.requires_exact_oracle());
+    assert!(!Identity::OutputTile32.requires_exact_oracle());
+    assert_eq!(
+        Identity::AndroidExactOracle.arithmetic_policy(),
+        Arithmetic::AndroidAtenAvx2Oracle
+    );
+
+    // Route reporting and dispatch use the same route value; the label is a
+    // pure function of the selected route.
+    assert_eq!(Route::Tile16.label(), "linear_input_grad_tile16");
+    assert_eq!(Route::Tile32.label(), "linear_input_grad_tile32");
+    for (owner, rows, input_dim, output_dim) in [
+        (generic, 36, 576, 1536),
+        (generic, 33, 37, 45),
+        (Owner::generic().without_tile32(), 36, 576, 1536),
+        (oracle, 12, 64, 320),
+        (oracle, 36, 576, 1536),
+    ] {
+        let route = owner.select_route(rows, input_dim, output_dim);
+        let tile32_dispatched = route == Route::Tile32;
+        assert_eq!(tile32_dispatched, route.label() == "linear_input_grad_tile32");
+        if owner.exact_oracle_required() {
+            assert!(!tile32_dispatched);
+        }
+    }
+
+    // The checks-only diagnostic override cannot bypass the exact-oracle
+    // requirement, and it still selects the documented route elsewhere.
+    #[cfg(feature = "diagnostics")]
+    {
+        let _serial = selector_override_lock();
+        set_linear_input_grad_tile_diagnostic_override(Some(true));
+        assert_eq!(oracle.select_route(12, 64, 320), Route::Tile16);
+        assert_eq!(oracle.select_route(36, 576, 1536), Route::Tile16);
+        assert_eq!(Owner::generic().select_route(33, 37, 45), Route::Tile16);
+        assert_eq!(Owner::generic().select_route(36, 576, 1536), Route::Tile32);
+        assert_eq!(
+            Owner::generic().without_tile32().select_route(36, 576, 1536),
+            Route::Tile16
+        );
+        set_linear_input_grad_tile_diagnostic_override(Some(false));
+        assert_eq!(Owner::generic().select_route(36, 576, 1536), Route::Tile16);
+        set_linear_input_grad_tile_diagnostic_override(None);
     }
     Ok(())
+}
+
+#[cfg(feature = "diagnostics")]
+fn selector_override_lock() -> std::sync::MutexGuard<'static, ()> {
+    static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    LOCK.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
 }

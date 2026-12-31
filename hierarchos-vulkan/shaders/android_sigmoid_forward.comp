@@ -1,0 +1,28 @@
+#version 450
+#extension GL_GOOGLE_include_directive : require
+#include "fp32_fma_exact.glsl"
+#include "fp32_sqrt_recip.glsl"
+#include "fp32_sleef_exp.glsl"
+
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+layout(set = 0, binding = 0, std430) readonly buffer InputBuffer { float x[]; };
+layout(set = 0, binding = 1, std430) writeonly buffer OutputBuffer { float output_values[]; };
+
+layout(push_constant) uniform Push { uint len; } pc;
+
+// Match ATen/HF sigmoid: 1 / (1 + exp(-x)) with the SLEEF u10
+// exponential PyTorch's Vectorized<float>::exp() uses and a correctly
+// rounded fp32 division. The stable exp/(1+exp) branch for negative x is a
+// different FP32 number (it still lands 72/192 off the reference gate).
+float exact_sigmoid(float value) {
+    return fp32_div(1.0, 1.0 + sleef_expf_u10(-value));
+}
+
+void main() {
+    uint index = gl_GlobalInvocationID.x;
+    if (index >= pc.len) {
+        return;
+    }
+    output_values[index] = exact_sigmoid(x[index]);
+}

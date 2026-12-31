@@ -1,0 +1,21 @@
+#version 450
+
+// Explicit in-place accumulation: binding 0 is both the accumulator input and
+// the output, dedicated to one element per invocation so no cross-index
+// read/write overlap exists. Binding 1 is the addend. The addition is the
+// exact same increasing-index FP32 `left + right` operation as vector_add.comp.
+
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+layout(set = 0, binding = 0, std430) buffer AccumulatorBuffer { float accumulator[]; };
+layout(set = 0, binding = 1, std430) readonly buffer AddendBuffer { float addend[]; };
+
+layout(push_constant) uniform Push { uint len; } pc;
+
+void main() {
+    uint index = gl_GlobalInvocationID.x;
+    if (index >= pc.len) {
+        return;
+    }
+    accumulator[index] = accumulator[index] + addend[index];
+}

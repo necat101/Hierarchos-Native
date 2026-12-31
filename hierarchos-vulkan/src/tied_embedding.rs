@@ -73,14 +73,14 @@ pub struct TiedTokenEmbeddingOp {
 
     parameter: SharedLmHeadParameter,
     token_ids: GpuBuffer,
-    sorted_token_positions: GpuBuffer,
-    radix_scratch_positions: GpuBuffer,
-    radix_block_histograms: GpuBuffer,
-    radix_block_offsets: GpuBuffer,
-    grad_output: GpuBuffer,
+    sorted_token_positions: crate::vulkan::ReverseBuffer,
+    radix_scratch_positions: crate::vulkan::ReverseBuffer,
+    radix_block_histograms: crate::vulkan::ReverseBuffer,
+    radix_block_offsets: crate::vulkan::ReverseBuffer,
+    grad_output: crate::vulkan::ReverseBuffer,
     output: GpuBuffer,
-    output_readback: GpuBuffer,
-    grad_weight_readback: GpuBuffer,
+    output_readback: crate::vulkan::ReverseBuffer,
+    grad_weight_readback: Option<GpuBuffer>,
 
     embedding_forward: vulkan::ComputeKernel,
     embedding_grad_accumulate: vulkan::ComputeKernel,
@@ -224,14 +224,14 @@ impl TiedTokenEmbeddingOp {
             )?,
             parameter,
             token_ids: GpuBuffer::zeros_u32(&device, max_tokens)?,
-            sorted_token_positions: GpuBuffer::zeros_u32(&device, max_tokens)?,
-            radix_scratch_positions: GpuBuffer::zeros_u32(&device, max_tokens)?,
-            radix_block_histograms: GpuBuffer::zeros_u32(&device, radix_scratch_len)?,
-            radix_block_offsets: GpuBuffer::zeros_u32(&device, radix_scratch_len)?,
-            grad_output: GpuBuffer::zeros_f32(&device, output_len)?,
+            sorted_token_positions: crate::vulkan::ReverseBuffer::zeros_u32(&device, max_tokens)?,
+            radix_scratch_positions: crate::vulkan::ReverseBuffer::zeros_u32(&device, max_tokens)?,
+            radix_block_histograms: crate::vulkan::ReverseBuffer::zeros_u32(&device, radix_scratch_len)?,
+            radix_block_offsets: crate::vulkan::ReverseBuffer::zeros_u32(&device, radix_scratch_len)?,
+            grad_output: crate::vulkan::ReverseBuffer::zeros_f32(&device, output_len)?,
             output: GpuBuffer::zeros_f32(&device, output_len)?,
-            output_readback: GpuBuffer::zeros_host_f32(&device, output_len)?,
-            grad_weight_readback: GpuBuffer::zeros_host_f32(&device, grad_readback_len)?,
+            output_readback: crate::vulkan::ReverseBuffer::zeros_host_f32(&device, output_len)?,
+            grad_weight_readback: (!device.forward_only()).then(|| GpuBuffer::zeros_host_f32(&device, grad_readback_len)).transpose()?,
             device,
             dim,
             vocab_size,
@@ -259,6 +259,7 @@ impl TiedTokenEmbeddingOp {
         token_ids: &[u32],
         grad_output: &[f32],
     ) -> Result<TiedTokenEmbeddingResult> {
+        let grad_weight_readback = self.grad_weight_readback.as_ref().context("embedding backward requires training")?;
         self.validate_token_ids(token_ids)?;
         let token_count = token_ids.len();
         let output_len = token_count * self.dim;
@@ -287,16 +288,14 @@ impl TiedTokenEmbeddingOp {
         let parameter_gradient = self.parameter.gradient_buffer()?;
         commands.readback_f32(
             &parameter_gradient,
-            &self.grad_weight_readback,
+            grad_weight_readback,
             self.vocab_size * self.dim,
         )?;
         commands.submit()?;
 
         Ok(TiedTokenEmbeddingResult {
             output: self.output_readback.read_f32(output_len)?,
-            grad_weight: self
-                .grad_weight_readback
-                .read_f32(self.vocab_size * self.dim)?,
+            grad_weight: grad_weight_readback.read_f32(self.vocab_size * self.dim)?,
         })
     }
 
@@ -307,6 +306,7 @@ impl TiedTokenEmbeddingOp {
         token_ids: &GpuBuffer,
         output: &GpuBuffer,
     ) -> Result<()> {
+        let _forward_embedding_op = crate::profile::OpGuard::enter("forward.embedding");
         self.validate_token_count(token_count)?;
         if self.parameter.is_package_backed() {
             // Token ids may have been uploaded or generated earlier in this batch.
@@ -456,14 +456,14 @@ impl TiedTokenEmbeddingOp {
             );
         }
         if parameter.is_package_backed() != self.parameter.is_package_backed() {
-            self.grad_weight_readback = GpuBuffer::zeros_host_f32(
+            self.grad_weight_readback = Some(GpuBuffer::zeros_host_f32(
                 &self.device,
                 if parameter.is_package_backed() {
                     1
                 } else {
                     self.vocab_size * self.dim
                 },
-            )?;
+            )?);
         }
         self.parameter = parameter;
         Ok(())

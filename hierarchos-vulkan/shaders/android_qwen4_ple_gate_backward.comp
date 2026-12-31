@@ -1,0 +1,110 @@
+#version 450
+#extension GL_GOOGLE_include_directive : require
+#include "fp32_fma_exact.glsl"
+#include "fp32_sqrt_recip.glsl"
+#include "fp32_sleef_exp.glsl"
+#include "android_ple_math.glsl"
+
+// Deterministic adjoint for the Qwen4-Exp PLE stream gate.
+//
+// Forward, for every [row, stream]:
+//   raw = dot(key, query) / sqrt(hidden_size)
+//   gate = sign(raw) * sqrt(max(abs(raw), 1e-6))
+//   alpha = sigmoid(gate)
+//   output[hidden] = alpha * value[hidden]
+//
+// One invocation owns one key/query gradient element. Stream zero also owns
+// the value gradient for the same hidden coordinate, avoiding atomics.
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+layout(set = 0, binding = 0, std430) readonly buffer KeyBuffer { float key_values[]; };
+layout(set = 0, binding = 1, std430) readonly buffer QueryBuffer { float query_values[]; };
+layout(set = 0, binding = 2, std430) readonly buffer ValueBuffer { float value_values[]; };
+layout(set = 0, binding = 3, std430) readonly buffer GradOutputBuffer { float grad_output[]; };
+layout(set = 0, binding = 4, std430) writeonly buffer GradKeyBuffer { float grad_key[]; };
+layout(set = 0, binding = 5, std430) writeonly buffer GradQueryBuffer { float grad_query[]; };
+layout(set = 0, binding = 6, std430) writeonly buffer GradValueBuffer { float grad_value[]; };
+
+layout(push_constant) uniform Push {
+    uint rows;
+    uint hidden_size;
+    uint hc_count;
+} pc;
+
+float stream_alpha(uint row, uint stream, float inv_sqrt_hidden) {
+    uint hyper_width = pc.hidden_size * pc.hc_count;
+    uint stream_base = row * hyper_width + stream * pc.hidden_size;
+    precise float dot_lanes[8];
+    for (uint lane = 0u; lane < 8u; ++lane) dot_lanes[lane] = 0.0;
+    for (uint feature = 0u; feature < pc.hidden_size; ++feature) {
+        uint source = stream_base + feature;
+        precise float product = key_values[source] * query_values[source];
+        uint lane = feature & 7u;
+        dot_lanes[lane] += product;
+    }
+    precise float dot_value = 0.0;
+    for (uint lane = 0u; lane < 8u; ++lane) dot_value += dot_lanes[lane];
+    float raw_gate = dot_value * inv_sqrt_hidden;
+    float magnitude = ple_sqrt(max(abs(raw_gate), 1.0e-6));
+    float gate = raw_gate < 0.0 ? -magnitude : (raw_gate > 0.0 ? magnitude : 0.0);
+    return ple_sigmoid(gate);
+}
+
+void main() {
+    uint index = gl_GlobalInvocationID.x;
+    uint hyper_width = pc.hidden_size * pc.hc_count;
+    uint total = pc.rows * hyper_width;
+    if (index >= total) return;
+
+    uint row = index / hyper_width;
+    uint within_row = index - row * hyper_width;
+    uint stream = within_row / pc.hidden_size;
+    uint hidden = within_row - stream * pc.hidden_size;
+    uint stream_base = row * hyper_width + stream * pc.hidden_size;
+    float inv_sqrt_hidden = fp32_sqrt_recip(float(pc.hidden_size));
+
+    precise float dot_lanes[8];
+    precise float grad_alpha_lanes[8];
+    for (uint lane = 0u; lane < 8u; ++lane) {
+        dot_lanes[lane] = 0.0;
+        grad_alpha_lanes[lane] = 0.0;
+    }
+    for (uint feature = 0u; feature < pc.hidden_size; ++feature) {
+        uint source = stream_base + feature;
+        uint lane = feature & 7u;
+        precise float dot_product = key_values[source] * query_values[source];
+        precise float alpha_product = grad_output[source]
+            * value_values[row * pc.hidden_size + feature];
+        dot_lanes[lane] += dot_product;
+        grad_alpha_lanes[lane] += alpha_product;
+    }
+    precise float dot_value = 0.0;
+    precise float grad_alpha = 0.0;
+    for (uint lane = 0u; lane < 8u; ++lane) {
+        dot_value += dot_lanes[lane];
+        grad_alpha += grad_alpha_lanes[lane];
+    }
+    float raw_gate = dot_value * inv_sqrt_hidden;
+    float abs_raw_gate = abs(raw_gate);
+    float magnitude = ple_sqrt(max(abs_raw_gate, 1.0e-6));
+    float gate = raw_gate < 0.0 ? -magnitude : (raw_gate > 0.0 ? magnitude : 0.0);
+    float alpha = ple_sigmoid(gate);
+    float grad_raw_gate = 0.0;
+    if (abs_raw_gate > 1.0e-6) {
+        precise float grad_gate = grad_alpha * (1.0 - alpha) * alpha;
+        grad_raw_gate = fp32_div(grad_gate, 2.0 * magnitude);
+    }
+    float grad_dot = grad_raw_gate * inv_sqrt_hidden;
+    grad_key[index] = grad_dot * query_values[index];
+    grad_query[index] = grad_dot * key_values[index];
+
+    if (stream == 0u) {
+        precise float value_grad = 0.0;
+        for (uint source_stream = 0u; source_stream < pc.hc_count; ++source_stream) {
+            float source_alpha = stream_alpha(row, source_stream, inv_sqrt_hidden);
+            uint source = row * hyper_width + source_stream * pc.hidden_size + hidden;
+            value_grad += grad_output[source] * source_alpha;
+        }
+        grad_value[row * pc.hidden_size + hidden] = value_grad;
+    }
+}

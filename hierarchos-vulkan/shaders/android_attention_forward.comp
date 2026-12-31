@@ -1,0 +1,82 @@
+#version 450
+#extension GL_GOOGLE_include_directive : require
+#include "android_fp32.glsl"
+#include "fp32_sqrt_recip.glsl"
+#define fp32_fma_exact madd
+#define fp32_div ratio
+#include "fp32_sleef_exp.glsl"
+#include "fp32_sleef_tanh.glsl"
+#include "fp32_v41_unary.glsl"
+
+// Only admitted for short causal, unpaged, dropout-free text attention.
+// Bindings and the push block retain the common attention layout.
+layout(local_size_x=1) in;
+layout(binding=0, std430) readonly buffer Q { float q[]; };
+layout(binding=1, std430) readonly buffer K { float k[]; };
+layout(binding=2, std430) readonly buffer V { float v[]; };
+layout(binding=3, std430) readonly buffer QueryMask { float query_mask[]; };
+layout(binding=4, std430) readonly buffer KeyMask { float key_mask[]; };
+layout(binding=6, std430) writeonly buffer Y { float y[]; };
+layout(push_constant) uniform Push {
+    uint batch_size; uint queries; uint keys; uint hidden;
+    uint kv_width; uint heads; uint groups; uint window;
+    float scale; float value_scale; float cap;
+    layout(offset=88) uint position;
+} pc;
+
+void main() {
+    uint row = gl_GlobalInvocationID.x, head = gl_GlobalInvocationID.y;
+    uint batch = gl_GlobalInvocationID.z;
+    uint absolute = pc.position + row;
+    uint qi = batch * pc.queries + row;
+    uint offset = qi * pc.hidden + head * 16u;
+    uint kv_head = head / (pc.heads / pc.groups);
+    uint start = pc.window > 0u && absolute >= pc.window ? absolute + 1u - pc.window : 0u;
+    uint stop = min(pc.keys, absolute + 1u);
+    bool eager = pc.cap > 0.0;
+    float scores[16];
+    float peak = -3.402823466e38;
+    for (uint i = start; i < stop; ++i) {
+        uint key = batch * pc.keys + i;
+        if (key_mask[key] <= 0.0) continue;
+        uint base = key * pc.kv_width + kv_head * 16u;
+        // CPU flash attention computes QK through the host GEMM. For this
+        // bounded 16-wide row its AVX-512 register path materializes products
+        // into four independent lanes and folds opposite lanes. A serial dot
+        // changes the score by one ulp and leaked into the saved-module loss.
+        precise float lanes[4];
+        for (uint lane = 0u; lane < 4u; ++lane) lanes[lane] = 0.0;
+        for (uint j = 0u; j < 16u; ++j) {
+            precise float product = q[offset + j] * k[base + j];
+            lanes[j & 3u] += product;
+        }
+        precise float even = lanes[0] + lanes[2];
+        precise float odd = lanes[1] + lanes[3];
+        precise float dot = even + odd;
+        precise float s = dot * pc.scale;
+        if (eager) s = pc.cap * sleef_tanhf_u10(ratio(s, pc.cap));
+        scores[i] = s;
+        peak = max(peak, s);
+    }
+    precise float total = 0.0;
+    for (uint i = start; i < stop; ++i) {
+        if (key_mask[batch * pc.keys + i] <= 0.0) continue;
+        precise float z = scores[i] - peak;
+        scores[i] = eager ? sleef_expf_u10(z) : v41_scalar_exp(z);
+        total += scores[i];
+    }
+    float inv = total > 0.0 ? roundedInverse(total) : 0.0;
+    for (uint j = 0u; j < 16u; ++j) {
+        float value = 0.0;
+        if (query_mask[qi] > 0.0) {
+            for (uint i = start; i < stop; ++i) {
+                uint key = batch * pc.keys + i;
+                if (key_mask[key] <= 0.0) continue;
+                precise float factor = eager ? scores[i] * inv : scores[i];
+                value = madd(factor, v[key * pc.kv_width + kv_head * 16u + j], value);
+            }
+        }
+        // Eager attention materializes P. CPU SDPA divides the accumulated EV.
+        y[offset + j] = eager ? value : value * inv;
+    }
+}

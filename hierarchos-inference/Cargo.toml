@@ -5,6 +5,15 @@ edition = "2021"
 description = "Pure-Rust FP32-compute inference runtime for Hierarchos coherent-v9 models with FP32/FP16/BF16 SafeTensors input"
 license = "MIT"
 
+[features]
+# Route the coherent-v9 CPU path's exp/tanh/ln_1p/powf through the pure-Rust
+# `libm` implementations instead of the platform libm. The platform libm is
+# ISA/OS dependent (glibc, bionic and musl disagree by 1 ULP), so strict
+# cross-platform FP32 parity is only well defined with one shared
+# implementation. Desktop defaults are unchanged; the Android build opts in.
+default = []
+deterministic-math = []
+
 [dependencies]
 libm = "0.2"
 memmap2 = "0.9"

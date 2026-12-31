@@ -1,0 +1,17 @@
+#version 450
+
+// ATen LossNLL.cpp carries row zero to the high partial sum. For a
+// single block of <=16 rows the remaining rows stay in partial sum 0.
+// Input is already weighted by the training graph. Preserve its mask.
+layout(local_size_x = 1) in;
+layout(binding = 0, std430) readonly buffer Rows { float rows[]; };
+layout(binding = 1, std430) writeonly buffer Total { float total[]; };
+layout(push_constant) uniform Shape { uint len; } pc;
+
+void main() {
+    precise float partial = 0.0;
+    for (uint i = 1u; i < pc.len; ++i)
+        partial += rows[i];
+    precise float loss = partial + rows[0];
+    total[0] = loss;
+}

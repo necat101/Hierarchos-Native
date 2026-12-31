@@ -5,8 +5,8 @@ use serde::{Deserialize, Serialize};
 use crate::{
     error::{Error, Result},
     math::{
-        finite_clamp, finite_clamp_vec, gelu, l2_norm_clamp, layer_norm, sigmoid, silu, Linear,
-        Matrix,
+        finite_clamp, finite_clamp_vec, gelu, l2_norm_clamp, layer_norm, powf32, sigmoid, silu,
+        tanh32, Linear, Matrix,
     },
     rosa::{RosaState, RosaStateSnapshot},
     rwkv::{RwkvCell, RwkvState},
@@ -233,6 +233,16 @@ impl ModelConfig {
     pub fn from_model_dir(model_dir: impl AsRef<Path>) -> Result<Self> {
         let config_path = model_dir.as_ref().join("hierarchos_rust_config.json");
         let config: Self = serde_json::from_slice(&fs::read(config_path)?)?;
+        config.validate()?;
+        Ok(config)
+    }
+
+    /// Parse and validate a coherent-v9 config from already-admitted bytes.
+    ///
+    /// Admission owns the bytes; metadata must not be re-read from a path that
+    /// can change between validation and load.
+    pub fn from_json_slice(bytes: &[u8]) -> Result<Self> {
+        let config: Self = serde_json::from_slice(bytes)?;
         config.validate()?;
         Ok(config)
     }
@@ -497,6 +507,32 @@ impl SharedAdapter {
     fn forward(&self, x: &[f32]) -> Vec<f32> {
         let normalized = layer_norm(x, None, None, 1e-5);
         self.forward_normalized(&normalized)
+    }
+}
+
+/// Named FP32 intermediate capture for numerical localization.
+///
+/// Stages are recorded in execution order at semantic boundaries that both the
+/// CPU and Vulkan routes can name. The capture is bounded: it keeps a copied
+/// tensor only when it is finite, and it is only built when a caller asks for
+/// it, so ordinary inference pays nothing.
+#[derive(Default, Debug)]
+pub struct StageTrace {
+    pub stages: Vec<(&'static str, Vec<f32>)>,
+}
+
+impl StageTrace {
+    pub(crate) fn record(&mut self, name: &'static str, values: &[f32]) {
+        if values.len() <= 1_048_576 && values.iter().all(|value| value.is_finite()) {
+            self.stages.push((name, values.to_vec()));
+        }
+    }
+
+    pub fn stage(&self, name: &str) -> Option<&[f32]> {
+        self.stages
+            .iter()
+            .find(|(stage, _)| *stage == name)
+            .map(|(_, values)| values.as_slice())
     }
 }
 
@@ -911,13 +947,14 @@ impl HierarchosModel {
                 *value += *delta;
             }
         }
-        self.project_gated_frontend(&token_x, gated_ltm_values)
+        self.project_gated_frontend(&token_x, gated_ltm_values, None)
     }
 
     fn project_gated_frontend(
         &self,
         token_x: &[f32],
         gated_ltm_values: &[f32],
+        trace: Option<&mut StageTrace>,
     ) -> Result<Vec<f32>> {
         if token_x.len() != self.config.context_dim {
             return Err(Error::Invalid(format!(
@@ -953,6 +990,12 @@ impl HierarchosModel {
         mac_in.extend_from_slice(&self.persistent);
         mac_in.extend_from_slice(gated_ltm_values);
         let mut enc = self.in_proj.forward(&mac_in);
+        if let Some(t) = trace {
+            t.record("mac_input", &mac_in);
+            t.record("in_proj.weight", &self.in_proj.weight.data);
+            if let Some(bias) = &self.in_proj.bias { t.record("in_proj.bias", bias); }
+            t.record("in_proj", &enc);
+        }
         for value in &mut enc {
             *value = gelu(*value);
         }
@@ -978,7 +1021,7 @@ impl HierarchosModel {
     }
 
     fn retrieve_ltm(&self, q: &[f32], fast_vals: &[f32]) -> Vec<f32> {
-        let scale = (self.config.ltm_key_dim as f32).powf(-0.5);
+        let scale = powf32(self.config.ltm_key_dim as f32, -0.5);
         let mut scores: Vec<(usize, f32)> = (0..self.config.ltm_slots)
             .map(|slot| {
                 let score = crate::math::dot(q, self.ltm_keys.row(slot)) * scale;
@@ -1021,6 +1064,7 @@ impl HierarchosModel {
         real_state: &RwkvState,
         initial_drift: &[f32],
         deepembed: &[f32],
+        mut trace: Option<&mut StageTrace>,
     ) -> (Vec<f32>, RwkvState, Vec<f32>) {
         let mut current_drift = initial_drift.to_vec();
         finite_clamp_vec(&mut current_drift, self.config.drift_state_clamp);
@@ -1038,19 +1082,32 @@ impl HierarchosModel {
         let mut l_input = self.l_input_proj.forward(&l_input_vec);
         finite_clamp_vec(&mut l_input, self.config.recurrent_state_clamp);
 
+        if let Some(t) = trace.as_deref_mut() {
+            t.record("worker0.concat", &l_input_vec);
+            t.record("worker0.weight", &self.l_input_proj.weight.data);
+            if let Some(bias) = &self.l_input_proj.bias { t.record("worker0.bias", bias); }
+            t.record("worker0.input", &l_input);
+        }
         let mut shadow = real_state.clone();
         for _ in 0..self.config.max_l_steps {
             let (mut l_out, candidate_shadow) = self.l_rnn.step(&l_input, &shadow, Some(deepembed));
             finite_clamp_vec(&mut l_out, self.config.activation_clamp);
             let mut drift_delta = self.context_drift_proj.forward(&l_out);
+            if let Some(t) = trace.as_deref_mut() {
+                t.record("worker.output", &l_out);
+                t.record("worker.drift_pre", &drift_delta);
+            }
             for value in &mut drift_delta {
-                *value = value.tanh() * self.config.drift_delta_scale;
+                *value = tanh32(*value) * self.config.drift_delta_scale;
             }
             for i in 0..current_drift.len() {
                 current_drift[i] += drift_delta[i];
             }
             finite_clamp_vec(&mut current_drift, self.config.drift_state_clamp);
             l2_norm_clamp(&mut current_drift, self.config.drift_norm_clamp);
+            if let Some(t) = trace.as_deref_mut() {
+                t.record("worker.drift", &current_drift);
+            }
             shadow = candidate_shadow;
 
             dynamic_context.clear();
@@ -1089,10 +1146,42 @@ impl HierarchosModel {
 
     /// Advance one token and return logits predicting the following token.
     pub fn step(&self, token: u32, state: &mut RuntimeState) -> Result<Vec<f32>> {
+        self.step_inner(token, state, None)
+    }
+
+    /// Advance one token and capture named FP32 stage tensors.
+    ///
+    /// This is the localization entry point: it runs the same arithmetic as
+    /// `step`, in the same order, and only adds bounded copies.
+    pub fn step_captured(
+        &self,
+        token: u32,
+        state: &mut RuntimeState,
+        trace: &mut StageTrace,
+    ) -> Result<Vec<f32>> {
+        self.step_inner(token, state, Some(trace))
+    }
+
+    fn step_inner(
+        &self,
+        token: u32,
+        state: &mut RuntimeState,
+        mut trace: Option<&mut StageTrace>,
+    ) -> Result<Vec<f32>> {
         let raw_embedding = self.embedding(token)?.to_vec();
+        if let Some(t) = trace.as_deref_mut() {
+            t.record("embedding", &raw_embedding);
+        }
         let normalized_embedding = layer_norm(&raw_embedding, None, None, 1e-5);
+        if let Some(t) = trace.as_deref_mut() {
+            t.record("embedding_norm", &normalized_embedding);
+        }
         let h_deepembed = self.h_deepembed.forward_normalized(&normalized_embedding);
         let l_deepembed = self.l_deepembed.forward_normalized(&normalized_embedding);
+        if let Some(t) = trace.as_deref_mut() {
+            t.record("h_deepembed", &h_deepembed);
+            t.record("l_deepembed", &l_deepembed);
+        }
 
         let mut token_x = raw_embedding.clone();
         if self.config.use_rosa {
@@ -1118,11 +1207,17 @@ impl HierarchosModel {
             }
         }
 
+        if let Some(t) = trace.as_deref_mut() {
+            t.record("token_x", &token_x);
+        }
         let mut q_input = Vec::with_capacity(self.config.context_dim * 2);
         q_input.extend_from_slice(&token_x);
         q_input.extend_from_slice(&state.prev_context);
         let mut q = self.qproj.forward(&q_input);
         finite_clamp_vec(&mut q, 12.0);
+        if let Some(t) = trace.as_deref_mut() {
+            t.record("q", &q);
+        }
         let mut ltm_values = self.retrieve_ltm(&q, &state.fast_vals);
         let ltm_router = if self.config.memory_token_routers {
             self.ltm_router.forward(&token_x)[0]
@@ -1133,11 +1228,24 @@ impl HierarchosModel {
             self.ltm_gate_logit + ltm_router,
             50.0,
         )));
+        if let Some(t) = trace.as_deref_mut() {
+            t.record("ltm_before_gate", &ltm_values);
+            t.record("ltm_router", &[ltm_router]);
+            t.record("ltm_gate_logit", &[self.ltm_gate_logit]);
+            t.record("ltm_gate_floor", &[self.memory_gate_floor()]);
+            t.record("ltm_gate", &[ltm_gate]);
+        }
         for value in &mut ltm_values {
             *value *= ltm_gate;
         }
+        if let Some(t) = trace.as_deref_mut() {
+            t.record("ltm_values", &ltm_values);
+        }
 
-        let enc = self.project_gated_frontend(&token_x, &ltm_values)?;
+        let enc = self.project_gated_frontend(&token_x, &ltm_values, trace.as_deref_mut())?;
+        if let Some(t) = trace.as_deref_mut() {
+            t.record("enc", &enc);
+        }
 
         let l_feedback = self.l_feedback_proj.forward(&state.l_state.output);
         let mut enc_with_feedback: Vec<f32> = enc
@@ -1145,12 +1253,26 @@ impl HierarchosModel {
             .zip(l_feedback.iter())
             .map(|(&a, &b)| a + b)
             .collect();
+        if let Some(t) = trace.as_deref_mut() {
+            t.record("l_feedback", &l_feedback);
+            t.record("h_input_raw", &enc_with_feedback);
+        }
         finite_clamp_vec(&mut enc_with_feedback, self.config.activation_clamp);
+        if let Some(t) = trace.as_deref_mut() {
+            t.record("enc_with_feedback", &enc_with_feedback);
+            t.record("l_output_in", &state.l_state.output);
+            t.record("previous_context_in", &state.prev_context);
+            t.record("target_context_in", &state.target_context);
+            t.record("ltm_in", &state.fast_vals);
+        }
 
         let (mut h_out_real, real_h_state) =
             self.h_rnn
-                .step(&enc_with_feedback, &state.h_state, Some(&h_deepembed));
+                .step_traced(&enc_with_feedback, &state.h_state, Some(&h_deepembed), trace.as_deref_mut());
         finite_clamp_vec(&mut h_out_real, self.config.activation_clamp);
+        if let Some(t) = trace.as_deref_mut() {
+            t.record("h_out_real", &h_out_real);
+        }
         state.h_state = real_h_state;
 
         let abs_t = state.position;
@@ -1213,6 +1335,13 @@ impl HierarchosModel {
             finite_clamp_vec(&mut final_h, self.config.activation_clamp);
             state.target_context = self.h_to_context.forward(&final_h);
             finite_clamp_vec(&mut state.target_context, self.config.context_state_clamp);
+            if let Some(t) = trace.as_deref_mut() {
+                t.record("h_selected_index", &[selected as f32]);
+                t.record("h_selected", &final_h);
+                t.record("h_to_context.weight", &self.h_to_context.weight.data);
+                if let Some(bias) = &self.h_to_context.bias { t.record("h_to_context.bias", bias); }
+                t.record("target_context", &state.target_context);
+            }
         }
 
         let step_in_stride = abs_t % self.config.h_stride;
@@ -1224,14 +1353,20 @@ impl HierarchosModel {
             .map(|(&previous, &target)| previous + alpha * (target - previous))
             .collect();
         finite_clamp_vec(&mut sliding_context, self.config.context_state_clamp);
+        if let Some(t) = trace.as_deref_mut() {
+            t.record("sliding_context", &sliding_context);
+        }
 
         // coherent-v9 state-derived drift recurrence.
         let mut initial_drift = self.context_drift_proj.forward(&state.l_state.output);
         for value in &mut initial_drift {
-            *value = value.tanh();
+            *value = tanh32(*value);
         }
         finite_clamp_vec(&mut initial_drift, self.config.drift_state_clamp);
         l2_norm_clamp(&mut initial_drift, self.config.drift_norm_clamp);
+        if let Some(t) = trace.as_deref_mut() {
+            t.record("initial_drift", &initial_drift);
+        }
 
         let (final_enc, next_l_state, mut final_drift) = self.worker_step(
             &enc,
@@ -1239,11 +1374,16 @@ impl HierarchosModel {
             &state.l_state,
             &initial_drift,
             &l_deepembed,
+            trace.as_deref_mut(),
         );
         state.l_state = next_l_state;
         finite_clamp_vec(&mut final_drift, self.config.drift_state_clamp);
         l2_norm_clamp(&mut final_drift, self.config.drift_norm_clamp);
         state.final_drift = final_drift;
+        if let Some(t) = trace.as_deref_mut() {
+            t.record("final_enc", &final_enc);
+            t.record("final_drift", &state.final_drift);
+        }
 
         let mut final_norm = layer_norm(
             &final_enc,
@@ -1258,7 +1398,13 @@ impl HierarchosModel {
         // qualification lowered the ceiling. Keep this finite-preserving: an
         // existing NaN/Inf must still reach the fail-closed logit guard.
         finite_clamp_vec(&mut final_norm, self.config.activation_clamp);
+        if let Some(t) = trace.as_deref_mut() {
+            t.record("final_norm", &final_norm);
+        }
         let logits = self.lm_head.matvec(&final_norm);
+        if let Some(t) = trace.as_deref_mut() {
+            t.record("logits", &logits);
+        }
         if logits.iter().any(|v| !v.is_finite()) {
             return Err(Error::Invalid(
                 "non-finite language-model logits; refusing to sanitize coherent-v9 output".into(),

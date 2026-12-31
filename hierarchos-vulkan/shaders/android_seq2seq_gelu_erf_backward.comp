@@ -1,0 +1,83 @@
+#version 450
+#extension GL_GOOGLE_include_directive : require
+#include "fp32_fma_exact.glsl"
+#include "fp32_sqrt_recip.glsl"
+#include "fp32_sleef_exp.glsl"
+
+// Android shared-image BART exact GELU backward.
+// Reproduces oneDNN v3.13.3 AVX512 `eltwise_backward(gelu_erf)`:
+// `gelu_erf_compute_vector_bwd` (Abramowitz and Stegun 7.1.26 erf with
+// hardware FMA) and the injector's AVX512 `exp_compute_vector_fwd`
+// (range-reduced degree-5 polynomial), then
+//   derivative = (T + 0.5) + 0.5 * erf,   grad_input = dy * derivative.
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+layout(set = 0, binding = 0, std430) readonly buffer InputBuffer { float input_values[]; };
+layout(set = 0, binding = 1, std430) readonly buffer GradOutputBuffer { float grad_output[]; };
+layout(set = 0, binding = 2, std430) writeonly buffer GradInputBuffer { float grad_input[]; };
+
+layout(push_constant) uniform Push {
+    uint len;
+} pc;
+
+// oneDNN v3.13.3 AVX512 exp_compute_vector_fwd.
+float seq2seq_onednn_exp(float x) {
+    precise float ln_min = uintBitsToFloat(0xc2aeac50u);
+    precise float ln_max = uintBitsToFloat(0x42b17218u);
+    bool underflow = x < ln_min;
+    precise float cx = min(x, ln_max);
+    cx = max(cx, ln_min);
+    precise float fx = cx * uintBitsToFloat(0x3fb8aa3bu);
+    fx = fx + 0.5;
+    precise float n = floor(fx);
+    precise float r = fp32_fma_exact(-n, uintBitsToFloat(0x3f317218u), cx);
+    precise float n_minus_one = n - 1.0;
+    int exponent = int(n_minus_one) + 127;
+    float pow2 = uintBitsToFloat(uint(exponent) << 23);
+    if (underflow) {
+        pow2 = 0.0;
+    }
+    float p = uintBitsToFloat(0x3c07cfceu);
+    p = fp32_fma_exact(p, r, uintBitsToFloat(0x3d2b9d0du));
+    p = fp32_fma_exact(p, r, uintBitsToFloat(0x3e2aad40u));
+    p = fp32_fma_exact(p, r, uintBitsToFloat(0x3efffee3u));
+    p = fp32_fma_exact(p, r, uintBitsToFloat(0x3f7ffffbu));
+    p = fp32_fma_exact(p, r, 1.0);
+    precise float y = p * pow2;
+    return y * 2.0;
+}
+
+float seq2seq_gelu_erf_derivative(float s) {
+    precise float r = s * uintBitsToFloat(0x3f3504f3u);
+    precise float r2 = r * r;
+    precise float neg_r2 = uintBitsToFloat(floatBitsToUint(r2) ^ 0x80000000u);
+    float q = seq2seq_onednn_exp(neg_r2);
+    precise float r_over_sqrt_pi = r * uintBitsToFloat(0x3f106ebau);
+    precise float t = r_over_sqrt_pi * q;
+    precise float neg_q = uintBitsToFloat(floatBitsToUint(q) ^ 0x80000000u);
+    uint sign_bits = floatBitsToUint(r) & 0x80000000u;
+    float abs_r = abs(r);
+    float denom = fp32_fma_exact(uintBitsToFloat(0x3ea7ba05u), abs_r, 1.0);
+    float w = fp32_div(1.0, denom);
+    precise float neg_q_w = neg_q * w;
+    float p = uintBitsToFloat(0x3f87dc22u);
+    p = fp32_fma_exact(p, w, uintBitsToFloat(0xbfba00e3u));
+    p = fp32_fma_exact(p, w, uintBitsToFloat(0x3fb5f0e3u));
+    p = fp32_fma_exact(p, w, uintBitsToFloat(0xbe91a98eu));
+    p = fp32_fma_exact(p, w, uintBitsToFloat(0x3e827906u));
+    float erf_value = fp32_fma_exact(neg_q_w, p, 1.0);
+    erf_value = uintBitsToFloat(floatBitsToUint(erf_value) ^ sign_bits);
+    precise float base = t + 0.5;
+    return fp32_fma_exact(erf_value, 0.5, base);
+}
+
+void main() {
+    uint index = gl_GlobalInvocationID.x;
+    if (index >= pc.len) {
+        return;
+    }
+    precise float s = input_values[index];
+    precise float dy = grad_output[index];
+    float derivative = seq2seq_gelu_erf_derivative(s);
+    grad_input[index] = dy * derivative;
+}

@@ -80,6 +80,8 @@ pub struct LinearProjectionTrainer {
     bias_grad: vulkan::ComputeKernel,
     adamw: vulkan::ComputeKernel,
     cpu_adamw: crate::cpu_adamw::CpuAdamW,
+    #[cfg(target_os = "android")]
+    cpu_small_row_gradients: Option<(vulkan::ComputeKernel, vulkan::ComputeKernel)>,
     cpu_small_row_gemm: Option<(vulkan::ComputeKernel, vulkan::ComputeKernel)>,
     wmma: Option<ProjectionWmma>,
 }
@@ -263,6 +265,8 @@ impl LinearProjectionTrainer {
             )?,
             adamw: vendor::adamw_kernel(&device)?,
             cpu_adamw: crate::cpu_adamw::CpuAdamW::new(&device)?,
+            #[cfg(target_os = "android")]
+            cpu_small_row_gradients: None,
             cpu_small_row_gemm: None,
             wmma: wmma_execution,
             weight: GpuBuffer::from_f32(&device, weight)?,
@@ -328,22 +332,49 @@ impl LinearProjectionTrainer {
 
     /// Match the CPU reference's measured small-row GEMM arithmetic.
     ///
-    /// On the AVX2 oracle, three rows with eight input features select two
-    /// interleaved FMA accumulators, including when the output is wide. Other
-    /// shapes retain their regular native kernel. This is an explicit policy
-    /// so existing projection users retain their established arithmetic.
+    /// On the Android AVX2 oracle, a three-row batch of eight-wide input
+    /// vectors with a qualified output width selects the CPU-reference
+    /// gradient pair. Other shapes and every desktop target retain their
+    /// regular native kernel.
     pub fn set_cpu_reference_math(&mut self, enabled: bool) -> Result<()> {
+        #[cfg(target_os = "android")]
+        {
+            self.cpu_small_row_gradients = if enabled
+                && projector_reference_gradient_policy(
+                    cfg!(target_os = "android"),
+                    self.device.android_avx2_oracle(),
+                    self.max_rows,
+                    crate::transformer::aten_vector_width(),
+                    self.input_dim,
+                    self.output_dim,
+                ) {
+                Some((
+                    vulkan::ComputeKernel::new(
+                        &self.device,
+                        include_bytes!("../shaders/android_projector_weight_grad.spv"),
+                        3, std::mem::size_of::<LinearPush>() as u32,
+                    )?,
+                    vulkan::ComputeKernel::new(
+                        &self.device,
+                        include_bytes!("../shaders/android_projector_input_grad.spv"),
+                        3, std::mem::size_of::<LinearPush>() as u32,
+                    )?,
+                ))
+            } else {
+                None
+            };
+        }
         self.cpu_small_row_gemm = if enabled {
             Some((
                 vulkan::ComputeKernel::new(
                     &self.device,
-                    include_bytes!("../shaders/linear_forward_lane2.spv"),
+                    crate::platform_shaders::LINEAR_FORWARD_LANE2_SPV,
                     3,
                     12,
                 )?,
                 vulkan::ComputeKernel::new(
                     &self.device,
-                    include_bytes!("../shaders/linear_bias_forward_lane2.spv"),
+                    crate::platform_shaders::LINEAR_BIAS_FORWARD_LANE2_SPV,
                     4,
                     12,
                 )?,
@@ -352,6 +383,15 @@ impl LinearProjectionTrainer {
             None
         };
         Ok(())
+    }
+
+    fn small_row_geometry(&self, rows: usize) -> bool {
+        rows == PROJECTOR_REFERENCE_ROWS
+            && projector_reference_geometry_supported(
+                crate::transformer::aten_vector_width(),
+                self.input_dim,
+                self.output_dim,
+            )
     }
 
     fn record_forward(&self, batch: &mut vulkan::ComputeBatch, rows: usize) -> Result<()> {
@@ -396,12 +436,7 @@ impl LinearProjectionTrainer {
             output_dim: self.output_dim as u32,
         };
         let grid = [div_ceil_u32(self.output_dim, 16), div_ceil_u32(rows, 16), 1];
-        let cpu = self.cpu_small_row_gemm.as_ref().filter(|_| {
-            crate::transformer::aten_vector_width() == 8
-                && rows == 3
-                && self.input_dim == 8
-                && matches!(self.output_dim, 8 | 16 | 32 | 64)
-        });
+        let cpu = self.cpu_small_row_gemm.as_ref().filter(|_| self.small_row_geometry(rows));
         if let Some(bias) = &self.bias {
             let bindings = [&self.input, &self.weight, bias, &self.output];
             if let Some((_, kernel)) = cpu {
@@ -551,6 +586,9 @@ impl LinearProjectionTrainer {
                 rows * self.output_dim,
             )?;
         }
+        #[cfg(target_os = "android")]
+        let small_gradients = self.cpu_small_row_gradients.as_ref()
+            .filter(|_| self.small_row_geometry(rows));
         let mut weight_grad_done = false;
         if let Some(execution) = wmma_grads {
             if let Some(arm) = execution
@@ -578,7 +616,10 @@ impl LinearProjectionTrainer {
             }
         }
         if !weight_grad_done {
-            self.linear_weight_grad.record_dispatch(
+            let kernel = &self.linear_weight_grad;
+            #[cfg(target_os = "android")]
+            let kernel = small_gradients.map_or(kernel, |pair| &pair.0);
+            kernel.record_dispatch(
                 &mut batch,
                 &[&self.input, &self.grad_output, &self.grad_weight],
                 bytemuck::bytes_of(&linear_push),
@@ -613,7 +654,10 @@ impl LinearProjectionTrainer {
             }
         }
         if !input_grad_done {
-            self.linear_input_grad.record_dispatch(
+            let kernel = &self.linear_input_grad;
+            #[cfg(target_os = "android")]
+            let kernel = small_gradients.map_or(kernel, |pair| &pair.1);
+            kernel.record_dispatch(
                 &mut batch,
                 &[&self.grad_output, &self.weight, &self.grad_input],
                 bytemuck::bytes_of(&linear_push),
@@ -631,6 +675,22 @@ impl LinearProjectionTrainer {
             eps: hyper.eps,
             weight_decay: self.matrix_weight_decay,
         };
+        #[cfg(debug_assertions)]
+        crate::continuity::snapshot(
+            &mut batch,
+            &self.device,
+            [
+                &self.weight,
+                &self.grad_weight,
+                &self.weight_exp_avg,
+                &self.weight_exp_avg_sq,
+            ],
+            crate::continuity::PROJECTION_WEIGHT_ID,
+            0,
+            self.output_dim * self.input_dim,
+            next_step,
+            true,
+        )?;
         if let Some(policy) = cpu_policy {
             self.cpu_adamw.record_step(
                 &mut batch,
@@ -656,6 +716,22 @@ impl LinearProjectionTrainer {
                 [div_ceil_u32(self.output_dim * self.input_dim, 256), 1, 1],
             )?;
         }
+        #[cfg(debug_assertions)]
+        crate::continuity::snapshot(
+            &mut batch,
+            &self.device,
+            [
+                &self.weight,
+                &self.grad_weight,
+                &self.weight_exp_avg,
+                &self.weight_exp_avg_sq,
+            ],
+            crate::continuity::PROJECTION_WEIGHT_ID,
+            0,
+            self.output_dim * self.input_dim,
+            next_step,
+            false,
+        )?;
         if let (Some(bias), Some(grad_bias), Some(exp_avg), Some(exp_avg_sq)) = (
             &self.bias,
             &self.grad_bias,
@@ -671,6 +747,17 @@ impl LinearProjectionTrainer {
                 eps: hyper.eps,
                 weight_decay: 0.0,
             };
+            #[cfg(debug_assertions)]
+            crate::continuity::snapshot(
+                &mut batch,
+                &self.device,
+                [bias, grad_bias, exp_avg, exp_avg_sq],
+                crate::continuity::PROJECTION_BIAS_ID,
+                0,
+                self.output_dim,
+                next_step,
+                true,
+            )?;
             if let Some(policy) = cpu_policy {
                 self.cpu_adamw.record_step(
                     &mut batch,
@@ -691,6 +778,17 @@ impl LinearProjectionTrainer {
                     [div_ceil_u32(self.output_dim, 256), 1, 1],
                 )?;
             }
+            #[cfg(debug_assertions)]
+            crate::continuity::snapshot(
+                &mut batch,
+                &self.device,
+                [bias, grad_bias, exp_avg, exp_avg_sq],
+                crate::continuity::PROJECTION_BIAS_ID,
+                0,
+                self.output_dim,
+                next_step,
+                false,
+            )?;
         }
         // The FP32 master was just updated in this command buffer; refresh the
         // FP16 execution mirror behind it so the next step's GEMMs read the new
@@ -807,6 +905,43 @@ fn div_ceil_u32(value: usize, divisor: usize) -> u32 {
     value.div_ceil(divisor) as u32
 }
 
+/// Rows in the CPU-reference packed batch group. One group holds the three
+/// rows a reference AVX2 SGEMM reduction schedules as a single panel.
+pub(crate) const PROJECTOR_REFERENCE_ROWS: usize = 3;
+/// Input width that fits one eight-lane AVX2 vector register exactly.
+pub(crate) const PROJECTOR_REFERENCE_INPUT_DIM: usize = 8;
+/// Output widths with measured C65 projector qualification receipts. These
+/// are whole eight-lane vector blocks; wider multiples of eight have no
+/// physical receipt and keep the regular native kernel until qualified.
+pub(crate) const PROJECTOR_REFERENCE_OUTPUT_DIMS: [usize; 4] = [8, 16, 32, 64];
+
+/// Operator geometry contract for the CPU-reference projection kernels.
+pub(crate) fn projector_reference_geometry_supported(
+    aten_vector_width: u32,
+    input_dim: usize,
+    output_dim: usize,
+) -> bool {
+    aten_vector_width == 8
+        && input_dim == PROJECTOR_REFERENCE_INPUT_DIM
+        && PROJECTOR_REFERENCE_OUTPUT_DIMS.contains(&output_dim)
+}
+
+/// Full policy: Android AVX2 oracle projections whose configured batch can
+/// reach the three-row group and whose geometry matches the measured contract.
+pub(crate) fn projector_reference_gradient_policy(
+    android_target: bool,
+    android_avx2_oracle: bool,
+    max_rows: usize,
+    aten_vector_width: u32,
+    input_dim: usize,
+    output_dim: usize,
+) -> bool {
+    android_target
+        && android_avx2_oracle
+        && max_rows >= PROJECTOR_REFERENCE_ROWS
+        && projector_reference_geometry_supported(aten_vector_width, input_dim, output_dim)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -815,6 +950,58 @@ mod tests {
     /// graph, so the measured profitability policy has to be applied in this
     /// constructor as well. Below the crossover the projection must keep its
     /// qualified FP32 kernel; at and above it the cooperative executor is built.
+    #[test]
+    fn projector_reference_policy_covers_only_qualified_geometry() {
+        // Qualified small-row geometry: three rows, eight inputs, measured
+        // output widths, Android AVX2 oracle enabled.
+        for output_dim in PROJECTOR_REFERENCE_OUTPUT_DIMS {
+            assert!(projector_reference_gradient_policy(
+                true, true, 3, 8, 8, output_dim
+            ));
+            assert!(projector_reference_geometry_supported(8, 8, output_dim));
+        }
+        assert!(projector_reference_gradient_policy(true, true, 16, 8, 8, 64));
+        // Neighboring row bounds: the configured batch cannot reach 3 rows.
+        for max_rows in [0, 1, 2] {
+            assert!(!projector_reference_gradient_policy(
+                true, true, max_rows, 8, 8, 16
+            ));
+        }
+        // Neighboring input widths keep the native kernel.
+        for input_dim in [0, 1, 4, 7, 9, 16] {
+            assert!(!projector_reference_geometry_supported(8, input_dim, 16));
+            assert!(!projector_reference_gradient_policy(
+                true, true, 3, 8, input_dim, 16
+            ));
+        }
+        // Unqualified output widths, including wider multiples of eight
+        // with no physical receipt, keep the native kernel.
+        for output_dim in [0, 1, 4, 7, 9, 12, 24, 40, 48, 96, 128, 256] {
+            assert!(!projector_reference_geometry_supported(8, 8, output_dim));
+            assert!(!projector_reference_gradient_policy(
+                true, true, 3, 8, 8, output_dim
+            ));
+        }
+        // Non-AVX2 vector widths are not the measured reference topology.
+        for width in [1, 4, 16, 32] {
+            assert!(!projector_reference_geometry_supported(width, 8, 16));
+            assert!(!projector_reference_gradient_policy(
+                true, true, 3, width, 8, 16
+            ));
+        }
+        // Desktop isolation: without the Android policy or its oracle the
+        // qualified geometry still keeps the native kernel.
+        assert!(!projector_reference_gradient_policy(
+            false, false, 3, 8, 8, 16
+        ));
+        assert!(!projector_reference_gradient_policy(
+            false, true, 3, 8, 8, 16
+        ));
+        assert!(!projector_reference_gradient_policy(
+            true, false, 3, 8, 8, 16
+        ));
+    }
+
     #[test]
     fn projection_wmma_admits_only_profitable_geometries() {
         // The benchmark's own projection geometries (16 rows, 64 reduction).

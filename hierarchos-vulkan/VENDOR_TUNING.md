@@ -587,7 +587,7 @@ the validated shipping module is kept byte-for-byte and recorded as an exception
 instead of a pin.
 #### The stable tree as the numerical oracle
 
-`C:\Users\User\Hierarchos-Native-stable\Hierarchos-Native` is the pre-optimization
+`<ORACLE_TREE>` is the pre-optimization
 tree the tuned kernels are validated against: it carries the AVX512/RDNA3 work and
 predates the Gen9 and lane-2 sweeps. It is **read-only** -- nothing here writes,
 builds or checks anything out there. Portable artifacts are compared to it by

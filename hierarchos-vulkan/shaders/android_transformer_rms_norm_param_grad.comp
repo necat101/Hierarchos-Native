@@ -1,0 +1,54 @@
+#version 450
+
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+layout(set = 0, binding = 0, std430) readonly buffer GradOutputBuffer { float grad_output[]; };
+layout(set = 0, binding = 1, std430) readonly buffer InputBuffer { float x[]; };
+layout(set = 0, binding = 2, std430) readonly buffer RstdBuffer { float rstd_values[]; };
+layout(set = 0, binding = 3, std430) writeonly buffer GradWeightBuffer { float grad_weight[]; };
+
+layout(push_constant) uniform Push {
+    uint rows;
+    uint dim;
+    uint parameter_groups;
+} pc;
+
+void main() {
+    uint parameter_index = gl_GlobalInvocationID.x;
+    uint parameter_count = pc.dim * pc.parameter_groups;
+    if (parameter_index >= parameter_count) return;
+    uint group = parameter_index / pc.dim;
+    uint col = parameter_index % pc.dim;
+    // PyTorch's RMSNorm weight gradient follows the materialized forward
+    // value x * rstd and then reduces grad_output * normalized_x.  Keep
+    // both products separately rounded.  TensorIterator's AVX2 reduction
+    // for narrow output rows (8..31 columns) keeps four independent row
+    // accumulators and combines them in lane order; wider rows accumulate
+    // sequentially.  Match that association so the parameter gradient is
+    // reference-exact for the bounded single-group RMSNorm shapes.
+    float dw = 0.0;
+    if (pc.parameter_groups == 1u && pc.dim >= 8u && pc.dim < 32u) {
+        precise float lane0 = 0.0;
+        precise float lane1 = 0.0;
+        precise float lane2 = 0.0;
+        precise float lane3 = 0.0;
+        for (uint row = 0u; row < pc.rows; ++row) {
+            uint index = row * pc.dim + col;
+            precise float normalized_x = x[index] * rstd_values[row];
+            precise float contribution = grad_output[index] * normalized_x;
+            if ((row & 3u) == 0u) lane0 += contribution;
+            else if ((row & 3u) == 1u) lane1 += contribution;
+            else if ((row & 3u) == 2u) lane2 += contribution;
+            else lane3 += contribution;
+        }
+        dw = ((lane0 + lane1) + lane2) + lane3;
+    } else {
+        for (uint row = group; row < pc.rows; row += pc.parameter_groups) {
+            uint index = row * pc.dim + col;
+            precise float normalized_x = x[index] * rstd_values[row];
+            precise float contribution = grad_output[index] * normalized_x;
+            dw += contribution;
+        }
+    }
+    grad_weight[parameter_index] = dw;
+}

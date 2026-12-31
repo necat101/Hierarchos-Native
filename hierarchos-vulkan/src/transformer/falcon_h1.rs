@@ -59,6 +59,70 @@ mod tests {
         }
         Ok(())
     }
+
+    fn fixture_layout() -> Vec<(String, Vec<usize>, usize, usize)> {
+        let mut layout = Vec::new();
+        let mut offset = 0usize;
+        for (name, shape) in [
+            ("conv1d.weight", vec![40, 1, 3]),
+            ("conv1d.bias", vec![40]),
+            ("A_log", vec![4]),
+            ("D", vec![4]),
+            ("dt_bias", vec![4]),
+            ("norm.weight", vec![24]),
+        ] {
+            let len = shape.iter().product::<usize>();
+            layout.push((name.to_owned(), shape, offset, len));
+            offset += len;
+        }
+        layout
+    }
+
+    #[test]
+    fn falcon_h1_packed_decay_plan_decays_only_the_convolution() -> Result<()> {
+        let ranges = decay_ranges(&fixture_layout(), 196)?;
+        assert_eq!(
+            ranges,
+            vec![
+                (0, 120, true),
+                (120, 40, false),
+                (160, 4, false),
+                (164, 4, false),
+                (168, 4, false),
+                (172, 24, false),
+            ]
+        );
+        assert_eq!(ranges.iter().filter(|r| r.2).map(|r| r.1).sum::<usize>(), 120);
+        assert_eq!(ranges.iter().map(|r| r.1).sum::<usize>(), 196);
+        Ok(())
+    }
+
+    #[test]
+    fn falcon_h1_packed_decay_plan_rejects_incomplete_coverage() {
+        let mut overlap = fixture_layout();
+        overlap[1].2 = 8;
+        assert!(decay_ranges(&overlap, 196).is_err());
+        let mut gap = fixture_layout();
+        gap[2].2 += 1;
+        assert!(decay_ranges(&gap, 196).is_err());
+        let mut short = fixture_layout();
+        short.pop();
+        assert!(decay_ranges(&short, 196).is_err());
+        let mut past_end = fixture_layout();
+        past_end[5].3 = 25;
+        assert!(decay_ranges(&past_end, 196).is_err());
+        let mut empty = fixture_layout();
+        empty[3].3 = 0;
+        assert!(decay_ranges(&empty, 196).is_err());
+        let mut duplicate = fixture_layout();
+        duplicate[3].0 = "A_log".to_owned();
+        assert!(decay_ranges(&duplicate, 196).is_err());
+        let mut wrong_shape = fixture_layout();
+        wrong_shape[0].1 = vec![40, 1, 4];
+        assert!(decay_ranges(&wrong_shape, 196).is_err());
+        assert!(decay_ranges(&[], 0).is_err());
+        assert!(decay_ranges(&fixture_layout(), 195).is_err());
+    }
 }
 
 #[repr(C)]
@@ -94,8 +158,23 @@ pub(super) struct Mixer {
     in_proj: VulkanLinear,
     out_proj: VulkanLinear,
     params: TrainableParameter,
+    /// Purpose-specific forward-only binding for descriptor binding 10 of
+    /// `falcon_h1.spv`.
+    ///
+    /// The shader declares one packed Mamba parameter-gradient array. Backward
+    /// modes 3..=7 write it; forward modes 0, 1, 2 and the cache prefill mode 8
+    /// never reference it. The fixed pipeline layout still requires a valid
+    /// descriptor, so a forward-only graph (which omits every parameter
+    /// gradient buffer) owns a same-length scratch buffer. Training-capable
+    /// graphs leave this absent and bind the parameter's own gradient buffer.
+    pub(super) forward_grad_binding: Option<GpuBuffer>,
     train_params: bool,
     param_layout: Vec<(String, Vec<usize>, usize, usize)>,
+    /// `(offset, len, decay)` for every slice of the packed Mamba parameter.
+    /// The decay class belongs to the original logical parameter's rank.
+    step_ranges: Vec<(usize, usize, bool)>,
+    /// Range-addressed AdamW for `step_ranges`.
+    step_kernel: vulkan::ComputeKernel,
     projected: GpuBuffer,
     convolved: GpuBuffer,
     scan: GpuBuffer,
@@ -257,6 +336,7 @@ impl Mixer {
         let out_proj = linear(store, "out_proj", inner, d, flag("projectors_bias", false))?;
         let mut weights = Vec::new();
         let mut param_layout = Vec::new();
+        let mut param_slices = Vec::new();
         for (name, shape, exists, default) in [
             ("conv1d.weight", vec![cd, 1, conv_kernel], true, 0.0),
             ("conv1d.bias", vec![cd], flag("mamba_conv_bias", true), 0.0),
@@ -272,6 +352,10 @@ impl Mixer {
         ] {
             let len = shape.iter().product();
             let offset = weights.len();
+            // Every slice keeps its logical identity and rank even when the
+            // checkpoint omits it and the loader supplies the default: the
+            // optimizer policy is a property of the logical parameter.
+            param_slices.push((name.to_owned(), shape.clone(), offset, len));
             if exists {
                 weights.extend(store.take_expected(&format!("{prefix}.{name}"), &shape)?);
                 param_layout.push((name.to_owned(), shape, offset, len));
@@ -279,6 +363,11 @@ impl Mixer {
                 weights.extend(vec![default; len]);
             }
         }
+        let step_ranges = decay_ranges(&param_slices, weights.len())?;
+        let forward_grad_binding = device
+            .forward_only()
+            .then(|| GpuBuffer::zeros_f32(device, weights.len()))
+            .transpose()?;
         let zeros = |len| GpuBuffer::zeros_f32(device, len);
         Ok(Self {
             push: Push {
@@ -313,9 +402,20 @@ impl Mixer {
             )?,
             in_proj,
             out_proj,
+            // The flag keeps the conservative whole-buffer class for any
+            // consumer of the metadata; the slice plan below is what the step
+            // applies, because the packed buffer mixes both classes.
             params: TrainableParameter::new(device, &weights, true)?,
+            forward_grad_binding,
             train_params: true,
             param_layout,
+            step_ranges,
+            step_kernel: vulkan::ComputeKernel::new(
+                device,
+                include_bytes!("../../shaders/falcon_h1_adamw_range.spv"),
+                4,
+                std::mem::size_of::<AdamWRangePush>() as u32,
+            )?,
             projected: zeros(rows * width)?,
             convolved: zeros(rows * cd)?,
             scan: zeros(rows * inner)?,
@@ -343,6 +443,22 @@ impl Mixer {
             ssm_in: number("ssm_in_multiplier", 1.0)?,
             ssm_out: number("ssm_out_multiplier", 1.0)?,
         })
+    }
+
+    /// Return the valid binding for descriptor binding 10 of `falcon_h1.spv`.
+    ///
+    /// Forward modes never read or write the parameter-gradient array, but the
+    /// descriptor set layout is static. A forward-only graph binds its
+    /// same-length forward scratch here; every mode that actually computes
+    /// parameter gradients still requires the parameter's real gradient state
+    /// and therefore fails explicitly on a forward-only graph.
+    fn grad_params_binding(&self, mode: u32) -> Result<&GpuBuffer> {
+        if matches!(mode, 0 | 1 | 2 | 8) {
+            if let Some(binding) = self.forward_grad_binding.as_ref() {
+                return Ok(binding);
+            }
+        }
+        self.params.grad_buffer()
     }
 
     fn dispatch(
@@ -373,7 +489,7 @@ impl Mixer {
                 &self.grad_projected,
                 &self.grad_convolved,
                 &self.grad_scan,
-                self.params.grad_buffer()?,
+                self.grad_params_binding(mode)?,
                 cache.unwrap_or(&self.no_cache),
                 mask,
                 &self.grad_state,
@@ -540,9 +656,28 @@ impl Mixer {
         self.in_proj.record_step(cmd, k, step, hyper)?;
         self.out_proj.record_step(cmd, k, step, hyper)?;
         if self.train_params {
-            self.params.record_step(cmd, k, step, hyper)?;
+            self.params
+                .record_step_ranges(cmd, k, &self.step_kernel, step, hyper, &self.step_ranges)?;
         }
         Ok(())
+    }
+
+    /// Physical trainable parameters of this branch, in export order.
+    ///
+    /// The Android debug plane export is the only consumer, so a host build
+    /// compiles this without a caller.
+    #[cfg_attr(not(all(target_os = "android", debug_assertions)), allow(dead_code))]
+    pub(super) fn trainable_parameters(&self) -> Vec<(&'static str, &TrainableParameter)> {
+        let mut out = vec![("in_proj.weight", &self.in_proj.weight)];
+        if self.in_proj.has_bias {
+            out.push(("in_proj.bias", &self.in_proj.bias));
+        }
+        out.push(("out_proj.weight", &self.out_proj.weight));
+        if self.out_proj.has_bias {
+            out.push(("out_proj.bias", &self.out_proj.bias));
+        }
+        out.push(("params", &self.params));
+        out
     }
 
     pub(super) fn freeze_base_parameters(&mut self) {
@@ -613,6 +748,48 @@ impl VulkanTransformerLayer {
             (format!("{p}.mamba.out_proj"), &mut m.out_proj),
         ])
     }
+}
+
+/// Build the per-slice AdamW plan for the packed Mamba parameter.
+///
+/// The reference optimizer decays every parameter with `ndim > 1` and no
+/// parameter with `ndim <= 1`. The packed buffer mixes both ranks, so the
+/// class is read from each logical shape rather than from the packed rank.
+/// The plan must tile the buffer exactly: it is rejected when a slice is
+/// empty, when two slices overlap, when a gap remains, or when a shape does
+/// not describe its length.
+pub(super) fn decay_ranges(
+    slices: &[(String, Vec<usize>, usize, usize)],
+    len: usize,
+) -> Result<Vec<(usize, usize, bool)>> {
+    if slices.is_empty() || len == 0 {
+        bail!("Falcon H1 packed parameter has no slices");
+    }
+    let mut seen = std::collections::BTreeSet::new();
+    let mut cursor = 0usize;
+    let mut ranges = Vec::with_capacity(slices.len());
+    for (name, shape, offset, slice_len) in slices {
+        if !seen.insert(name.as_str()) {
+            bail!("Falcon H1 packed slice {name:?} is declared twice");
+        }
+        if shape.is_empty() || shape.iter().product::<usize>() != *slice_len || *slice_len == 0 {
+            bail!("Falcon H1 packed slice {name:?} does not match shape {shape:?}");
+        }
+        if *offset != cursor {
+            bail!("Falcon H1 packed slice {name:?} starts at {offset}, expected {cursor}");
+        }
+        cursor = offset
+            .checked_add(*slice_len)
+            .context("Falcon H1 packed slice end overflow")?;
+        if cursor > len {
+            bail!("Falcon H1 packed slice {name:?} ends at {cursor} beyond {len} elements");
+        }
+        ranges.push((*offset, *slice_len, shape.len() > 1));
+    }
+    if cursor != len {
+        bail!("Falcon H1 packed slices cover {cursor} of {len} elements");
+    }
+    Ok(ranges)
 }
 
 pub(super) fn attach(model: &mut VulkanTransformer, path: &Path) -> Result<()> {

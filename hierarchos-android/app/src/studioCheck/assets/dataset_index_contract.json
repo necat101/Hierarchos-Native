@@ -1,0 +1,30 @@
+{
+  "version": 1,
+  "index_pattern": ".dataset-index-<pid>-<field_len>-<timestamp_nanos>.bin",
+  "generated": {
+    "pid": 16868,
+    "field_len": 9,
+    "stamp": "1797998389867111223",
+    "name": ".dataset-index-16868-9-1797998389867111223.bin"
+  },
+  "cases": [
+    {"name": ".dataset-index-16868-9-1797998389867111223.bin", "index": true, "kind": "index"},
+    {"name": ".dataset-index-1-4-0.bin", "index": true, "kind": "index"},
+    {"name": ".dataset-index-4294967295-64-18446744073709551615.bin", "index": true, "kind": "index"},
+    {"name": ".dataset-index--1-2-3.bin", "index": false, "kind": "unexpected"},
+    {"name": ".dataset-index-1--2-3.bin", "index": false, "kind": "unexpected"},
+    {"name": ".dataset-index-1-2--3.bin", "index": false, "kind": "unexpected"},
+    {"name": ".dataset-index-1-2.bin", "index": false, "kind": "unexpected"},
+    {"name": ".dataset-index-1-2-3-4.bin", "index": false, "kind": "unexpected"},
+    {"name": ".dataset-index-abc-9-123.bin", "index": false, "kind": "unexpected"},
+    {"name": ".dataset-index-.bin", "index": false, "kind": "unexpected"},
+    {"name": ".dataset-index-1-2-3.dat", "index": false, "kind": "unexpected"},
+    {"name": ".dataset-index-1-2-3.bin.tmp", "index": false, "kind": "unexpected"},
+    {"name": ".dataset.jsonl.part", "index": false, "kind": "staging"},
+    {"name": ".dataset.jsonl.part-6c6f3f5d", "index": false, "kind": "staging"},
+    {"name": ".import-123456", "index": false, "kind": "staging"},
+    {"name": ".part", "index": false, "kind": "unexpected"},
+    {"name": ".hidden-cache", "index": false, "kind": "unexpected"},
+    {"name": "dataset.jsonl", "index": false, "kind": "published"}
+  ]
+}

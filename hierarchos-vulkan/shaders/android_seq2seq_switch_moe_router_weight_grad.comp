@@ -1,0 +1,92 @@
+#version 450
+#extension GL_GOOGLE_include_directive : require
+#include "android_fp32.glsl"
+
+// Android shared seq2seq Switch Transformers router-classifier weight gradient.
+//
+// PyTorch CPU's linear weight gradient is the non-transposed `mm`
+// `grad_output^T @ input`, whose small first dimension is `output_dim` (three
+// classes for the pinned Switch router). Its accumulation topology follows the
+// reference row-count rule:
+//   output_dim == 1  : groups of eight materialized products
+//   output_dim == 2,3: groups of four materialized products folded as
+//                      (p0 + p1) + (p2 + p3)
+//   output_dim >= 4  : serial fused multiply-add chain
+// The generic `android_linear_weight_grad` kernel always uses the serial chain,
+// which is correct for the wide expert projections but differs by a few ulps
+// for the three-class router. This module is installed only for the Android
+// Switch reference policy.
+layout(local_size_x = 16, local_size_y = 16, local_size_z = 1) in;
+
+layout(set = 0, binding = 0, std430) readonly buffer InputBuffer { float x[]; };
+layout(set = 0, binding = 1, std430) readonly buffer GradOutputBuffer { float grad_output[]; };
+layout(set = 0, binding = 2, std430) writeonly buffer GradWeightBuffer { float grad_weight[]; };
+
+layout(push_constant) uniform Push {
+    uint rows;
+    uint input_dim;
+    uint output_dim;
+} pc;
+
+void main() {
+    uint in_col = gl_GlobalInvocationID.x;
+    uint out_row = gl_GlobalInvocationID.y;
+    if (in_col >= pc.input_dim || out_row >= pc.output_dim) {
+        return;
+    }
+    float result;
+    if (pc.output_dim == 1u) {
+        precise float total = 0.0;
+        for (uint base = 0u; base < pc.rows; base += 8u) {
+            precise float partial = 0.0;
+            for (uint r = base; r < min(base + 8u, pc.rows); ++r) {
+                precise float product =
+                    x[r * pc.input_dim + in_col] * grad_output[r * pc.output_dim + out_row];
+                precise float sum = partial + product;
+                partial = sum;
+            }
+            precise float sum = total + partial;
+            total = sum;
+        }
+        result = total;
+    } else if (pc.output_dim <= 3u) {
+        precise float total = 0.0;
+        uint r = 0u;
+        for (; r + 4u <= pc.rows; r += 4u) {
+            precise float p0 =
+                x[r * pc.input_dim + in_col] * grad_output[r * pc.output_dim + out_row];
+            precise float p1 =
+                x[(r + 1u) * pc.input_dim + in_col] *
+                grad_output[(r + 1u) * pc.output_dim + out_row];
+            precise float p2 =
+                x[(r + 2u) * pc.input_dim + in_col] *
+                grad_output[(r + 2u) * pc.output_dim + out_row];
+            precise float p3 =
+                x[(r + 3u) * pc.input_dim + in_col] *
+                grad_output[(r + 3u) * pc.output_dim + out_row];
+            precise float pair0 = p0 + p1;
+            precise float pair1 = p2 + p3;
+            precise float group = pair0 + pair1;
+            precise float sum = total + group;
+            total = sum;
+        }
+        for (; r < pc.rows; ++r) {
+            precise float product =
+                x[r * pc.input_dim + in_col] * grad_output[r * pc.output_dim + out_row];
+            precise float sum = total + product;
+            total = sum;
+        }
+        result = total;
+    } else {
+        float sum = 0.0;
+        for (uint r = 0u; r < pc.rows; ++r) {
+            sum = madd(
+                x[r * pc.input_dim + in_col],
+                grad_output[r * pc.output_dim + out_row],
+                sum
+            );
+        }
+        result = sum;
+    }
+    grad_weight[out_row * pc.input_dim + in_col] = result;
+}

@@ -1,0 +1,48 @@
+#version 450
+#extension GL_GOOGLE_include_directive : require
+#include "fp32_fma_exact.glsl"
+#include "fp32_sqrt_recip.glsl"
+#include "fp32_sleef_exp.glsl"
+
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+layout(set = 0, binding = 0, std430) readonly buffer GradOutputBuffer { float grad_output[]; };
+layout(set = 0, binding = 1, std430) readonly buffer GateBuffer { float gate_values[]; };
+layout(set = 0, binding = 2, std430) readonly buffer UpBuffer { float up_values[]; };
+layout(set = 0, binding = 3, std430) writeonly buffer GradGateBuffer { float grad_gate[]; };
+layout(set = 0, binding = 4, std430) writeonly buffer GradUpBuffer { float grad_up[]; };
+
+layout(push_constant) uniform Push { uint len; } pc;
+
+void main() {
+    uint index = gl_GlobalInvocationID.x;
+    if (index >= pc.len) return;
+
+    // Matches Transformers' MiniMax-M3 / GPT-OSS autograd graph exactly:
+    //   gate_c = clamp(gate, max=7)
+    //   up_c   = clamp(up, -7, 7)
+    //   y = sigmoid(1.702 * gate_c)
+    //   glu = gate_c * y
+    //   act = (up_c + 1) * glu
+    // Backward preserves each eager op's rounding and association.
+    float raw_gate = gate_values[index];
+    float raw_up = up_values[index];
+    float gate = min(raw_gate, 7.0);
+    float up = clamp(raw_up, -7.0, 7.0);
+    precise float sigmoid_gate = fp32_div(1.0, 1.0 + sleef_expf_u10(-1.702 * gate));
+    precise float glu = gate * sigmoid_gate;
+    precise float grad = grad_output[index];
+    precise float up_plus_one = up + 1.0;
+    precise float grad_up_value = grad * glu;
+    precise float grad_glu = grad * up_plus_one;
+    precise float grad_gate_mul = grad_glu * sigmoid_gate;
+    precise float grad_pre_sigmoid = grad_glu * gate;
+    precise float one_minus_sigmoid = 1.0 - sigmoid_gate;
+    precise float sigmoid_grad =
+        (grad_pre_sigmoid * one_minus_sigmoid) * sigmoid_gate;
+    precise float grad_gate_add = sigmoid_grad * 1.702;
+    precise float grad_gate_value = grad_gate_mul + grad_gate_add;
+    // PyTorch clamp_backward passes no gradient at the inclusive bound.
+    grad_gate[index] = raw_gate < 7.0 ? grad_gate_value : 0.0;
+    grad_up[index] = (raw_up > -7.0 && raw_up < 7.0) ? grad_up_value : 0.0;
+}

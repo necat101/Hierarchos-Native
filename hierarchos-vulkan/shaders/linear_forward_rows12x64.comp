@@ -1,0 +1,105 @@
+#version 450
+
+// LXXXIV Phase 6 experimental forward projection: 12-row x 64-column workgroup
+// tile with four register-blocked output columns per invocation
+// (local_size 16x12 = 192 invocations). The 12-row tile divides the authentic
+// 36-row SmolLM2 training geometry exactly (3 row blocks, zero padded rows) and
+// the 64-column output tile divides the 576, 1536, 192 and 49152 output widths
+// exactly. Diagnostic / experimental route only; never the production default.
+//
+// Each output keeps the exact increasing-K FP32 FMA chain of
+// linear_forward.comp (sum = fma(x[row,k], w[col,k], sum) for k = 0..K-1), so
+// the scalar accumulation order, the arithmetic contract and the FP32 rounding
+// behaviour are unchanged. Padded rows/columns/k are never accumulated.
+
+layout(local_size_x = 16, local_size_y = 12, local_size_z = 1) in;
+
+layout(set = 0, binding = 0, std430) readonly buffer InputBuffer { float x[]; };
+layout(set = 0, binding = 1, std430) readonly buffer WeightBuffer { float weight[]; };
+layout(set = 0, binding = 2, std430) writeonly buffer OutputBuffer { float output_values[]; };
+
+layout(push_constant) uniform Push {
+    uint rows;
+    uint input_dim;
+    uint output_dim;
+} pc;
+
+const uint TILE_M = 12u;
+const uint TILE_N = 64u;
+const uint TILE_K = 32u;
+const uint THREADS = 192u;
+
+// Input tile: 12 rows x 33 padded k (stride-33 conflict-free reads).
+// Weight tile: 32 k x 65 padded columns, k-major, so four consecutive consumer
+// columns read contiguous shared memory without bank conflicts.
+shared float input_tile[12u * 33u];
+shared float weight_tile[32u * 65u];
+
+void main() {
+    uint lx = gl_LocalInvocationID.x;   // 0..15: four output columns each
+    uint ly = gl_LocalInvocationID.y;   // 0..11: one output row each
+    uint tid = ly * 16u + lx;
+    uint row_base = gl_WorkGroupID.y * TILE_M;
+    uint col_base = gl_WorkGroupID.x * TILE_N;
+    uint row = row_base + ly;
+    uint col0 = col_base + lx * 4u;
+    bool row_valid = row < pc.rows;
+
+    float s0 = 0.0;
+    float s1 = 0.0;
+    float s2 = 0.0;
+    float s3 = 0.0;
+
+    for (uint k_base = 0u; k_base < pc.input_dim; k_base += TILE_K) {
+        uint count = min(TILE_K, pc.input_dim - k_base);
+
+        // Load a 12x32 input tile: consecutive threads read consecutive k of
+        // one row (coalesced) and store stride-33 into shared memory.
+        for (uint idx = tid; idx < TILE_M * TILE_K; idx += THREADS) {
+            uint k_local = idx % TILE_K;
+            uint row_local = idx / TILE_K;
+            uint g_row = row_base + row_local;
+            input_tile[row_local * 33u + k_local] =
+                (g_row < pc.rows && k_local < count)
+                    ? x[g_row * pc.input_dim + k_base + k_local] : 0.0;
+        }
+        // Load a 64-column x 32-k weight tile k-major: consecutive threads read
+        // consecutive k of one weight row (coalesced) and write transposed.
+        for (uint idx = tid; idx < TILE_K * TILE_N; idx += THREADS) {
+            uint k_local = idx % TILE_K;
+            uint col_local = idx / TILE_K;
+            uint g_col = col_base + col_local;
+            weight_tile[k_local * 65u + col_local] =
+                (g_col < pc.output_dim && k_local < count)
+                    ? weight[g_col * pc.input_dim + k_base + k_local] : 0.0;
+        }
+        barrier();
+        if (row_valid) {
+            for (uint k = 0u; k < count; ++k) {
+                float xv = input_tile[ly * 33u + k];
+                uint w = k * 65u + lx * 4u;
+                s0 = fma(xv, weight_tile[w], s0);
+                s1 = fma(xv, weight_tile[w + 1u], s1);
+                s2 = fma(xv, weight_tile[w + 2u], s2);
+                s3 = fma(xv, weight_tile[w + 3u], s3);
+            }
+        }
+        barrier();
+    }
+
+    if (row_valid) {
+        uint base = row * pc.output_dim + col0;
+        if (col0 < pc.output_dim) {
+            output_values[base] = s0;
+        }
+        if (col0 + 1u < pc.output_dim) {
+            output_values[base + 1u] = s1;
+        }
+        if (col0 + 2u < pc.output_dim) {
+            output_values[base + 2u] = s2;
+        }
+        if (col0 + 3u < pc.output_dim) {
+            output_values[base + 3u] = s3;
+        }
+    }
+}

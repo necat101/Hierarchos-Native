@@ -1,0 +1,86 @@
+#version 450
+#extension GL_GOOGLE_include_directive : require
+#include "android_fp32.glsl"
+
+layout(local_size_x = 1, local_size_y = 1, local_size_z = 1) in;
+
+layout(set = 0, binding = 0, std430) readonly buffer CurrentBuffer { float current_drift[]; };
+layout(set = 0, binding = 1, std430) readonly buffer ProjectedBuffer { float projected[]; };
+layout(set = 0, binding = 2, std430) writeonly buffer OutputBuffer { float output_values[]; };
+
+layout(push_constant) uniform Push {
+    uint rows;
+    uint dim;
+    uint add_current;
+    float delta_scale;
+    float state_clamp;
+    float norm_clamp;
+} pc;
+
+// Bounded expm1f for tanhf. Based on the FreeBSD msun implementation
+// carried by libm. Copyright and permission in android_fp32.glsl.
+float minusOne(float x) {
+    uint u=floatBitsToUint(abs(x));
+    if (u<0x33000000u) return x;
+    precise float k=0.0;
+    if (u>0x3eb17218u) {
+        precise float t=x*1.4426950216+sign(x)*0.5;
+        k=u<0x3f851592u ? sign(x) : trunc(t);
+    }
+    precise float hi=x-k*6.9313812256e-1,lo=k*9.0580006145e-6;
+    precise float y=hi-lo,c=(hi-y)-lo,h=0.5*y,z=h*y;
+    precise float r=1.0+z*(-3.3333212137e-2+z*1.5807170421e-3);
+    precise float t=3.0-r*h;
+    precise float e=z*ratio(r-t,6.0-y*t);
+    if (k==0.0) return y-(y*e-z);
+    e=y*(e-c)-c-z;
+    if (k==-1.0) return 0.5*(y-e)-0.5;
+    if (k==1.0) return y< -0.25 ? -2.0*(e-(y+0.5)) : 1.0+2.0*(y-e);
+    precise float inv=uintBitsToFloat(uint(127-int(k))<<23);
+    precise float scale=uintBitsToFloat(uint(127+int(k))<<23);
+    precise float result=k<23.0 ? (y-e+(1.0-inv))*scale : (y-(e+inv)+1.0)*scale;
+    return result;
+}
+
+float driftTanh(float x) {
+    float ax=abs(x);
+    if (isnan(x) || ax<1.17549435e-38) return x;
+    if (ax>10.0) return sign(x);
+    uint u=floatBitsToUint(ax);
+    precise float t=minusOne(u>0x3e82c578u ? 2.0*ax : -2.0*ax);
+    precise float y=u>0x3f0c9f54u ? 1.0-ratio(2.0,t+2.0)
+        : ratio(u>0x3e82c578u ? t : -t,t+2.0);
+    return x<0.0 ? -y : y;
+}
+
+float candidate(uint index) {
+    float delta = driftTanh(projected[index]);
+    precise float raw = pc.add_current != 0u
+        ? current_drift[index] + delta * pc.delta_scale
+        : delta;
+    return (isnan(raw) || isinf(raw))
+        ? raw
+        : clamp(raw, -pc.state_clamp, pc.state_clamp);
+}
+
+void main() {
+    uint row = gl_GlobalInvocationID.x;
+    if (row >= pc.rows) {
+        return;
+    }
+    uint base = row * pc.dim;
+    float norm_sq = 0.0;
+    for (uint col = 0u; col < pc.dim; ++col) {
+        float value = candidate(base + col);
+        norm_sq += value * value;
+    }
+    float norm = sqrt(norm_sq);
+    float scale = 1.0;
+    if (pc.norm_clamp > 0.0) {
+        scale = min(pc.norm_clamp / (norm + 1.0e-6), 1.0);
+    }
+    for (uint col = 0u; col < pc.dim; ++col) {
+        uint index = base + col;
+        output_values[index] = candidate(index) * scale;
+    }
+}

@@ -48,6 +48,11 @@ struct Args {
     resume_training_state: Option<PathBuf>,
     stream_lm_head: bool,
     gradient_accumulation_steps: Option<u32>,
+    // Diagnostics-only projection screening flags (never in production builds).
+    #[cfg(feature = "diagnostics")]
+    diagnostic_projection_policy: Option<String>,
+    #[cfg(feature = "diagnostics")]
+    profile_json: Option<PathBuf>,
 }
 
 #[derive(Clone, Debug)]
@@ -180,11 +185,27 @@ fn parse_args() -> Result<Args> {
         resume_training_state: None,
         stream_lm_head: false,
         gradient_accumulation_steps: None,
+        #[cfg(feature = "diagnostics")]
+        diagnostic_projection_policy: None,
+        #[cfg(feature = "diagnostics")]
+        profile_json: None,
     };
     let mut args = std::env::args_os().skip(1);
     while let Some(raw) = args.next() {
         match raw.to_string_lossy().as_ref() {
             "--stream-lm-head" => parsed.stream_lm_head = true,
+            #[cfg(feature = "diagnostics")]
+            "--diagnostic-projection-policy" => {
+                parsed.diagnostic_projection_policy = Some(
+                    required_arg(&mut args, "--diagnostic-projection-policy")?
+                        .to_string_lossy()
+                        .into_owned(),
+                );
+            }
+            #[cfg(feature = "diagnostics")]
+            "--profile-json" => {
+                parsed.profile_json = Some(PathBuf::from(required_arg(&mut args, "--profile-json")?));
+            }
             "--model" => parsed.model = Some(PathBuf::from(required_arg(&mut args, "--model")?)),
             "--hf-model" => {
                 parsed.hf_model = Some(
@@ -875,7 +896,9 @@ fn load_dataset(
 }
 
 fn default_lora_targets(architecture: VulkanTransformerArchitecture) -> Vec<String> {
-    vec![architecture.default_lora_target_module().to_owned()]
+    // Single owner of the per-architecture default target list (shared with
+    // the capability report and the Studio UI).
+    hierarchos_vulkan::training_capability::default_lora_target_modules(architecture)
 }
 
 fn batch_arrays(
@@ -941,6 +964,22 @@ fn batch_arrays(
 
 fn main() -> Result<()> {
     let args = parse_args()?;
+    // Install the diagnostics-only projection policy override before any
+    // Vulkan graph (kernel set) is constructed: the selector resolves once on
+    // construction and is stored with the graph.
+    #[cfg(feature = "diagnostics")]
+    let diagnostic_projection_policy = if let Some(raw) = args.diagnostic_projection_policy.as_deref() {
+        let policy = hierarchos_vulkan::ProjectionForwardPolicy::parse(raw)
+            .with_context(|| format!("invalid --diagnostic-projection-policy {raw}"))?;
+        let applied = hierarchos_vulkan::set_projection_forward_policy_diagnostic_override(Some(policy));
+        eprintln!(
+            "diagnostic projection policy: requested={raw} applied={}",
+            applied.label()
+        );
+        Some(applied)
+    } else {
+        None
+    };
     let (model_dir, model_source) = if let Some(path) = args.model.as_ref() {
         (path.clone(), path.display().to_string())
     } else {
@@ -1131,6 +1170,12 @@ fn main() -> Result<()> {
     if batches_per_epoch == 0 {
         bail!("dataset does not contain a complete training batch");
     }
+    // Observation-only profile session around the training loop (diagnostics).
+    #[cfg(feature = "diagnostics")]
+    let profile_session = args
+        .profile_json
+        .as_ref()
+        .map(|_| hierarchos_vulkan::profile::ProfileSession::start());
     let mut optimizer_steps = 0usize;
     let starting_optimizer_step = graph.step();
     let mut supervised_tokens = 0usize;
@@ -1295,6 +1340,21 @@ fn main() -> Result<()> {
     let mut stored_report=report.clone();stored_report["output"]=serde_json::json!(".");
     fs::write(args.output.join("training_report.json"),serde_json::to_vec_pretty(&stored_report)?)?;
     println!("{}", serde_json::to_string_pretty(&report)?);
+    #[cfg(feature = "diagnostics")]
+    {
+        let projection = hierarchos_vulkan::projection_forward_dispatch_counts();
+        eprintln!(
+            "projection dispatch counts: portable={} blocked32x32={} total={} policy={}",
+            projection.portable,
+            projection.blocked32x32,
+            projection.total(),
+            diagnostic_projection_policy.map(|p| p.label()).unwrap_or("unset")
+        );
+        if let (Some(path), Some(session)) = (args.profile_json.as_ref(), profile_session) {
+            let snapshot = session.finish();
+            fs::write(path, serde_json::to_vec_pretty(&snapshot)?)?;
+        }
+    }
     Ok(())
 }
 

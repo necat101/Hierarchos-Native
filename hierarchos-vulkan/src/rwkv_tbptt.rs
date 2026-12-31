@@ -141,7 +141,7 @@ pub(crate) struct RwkvTbpttGraphWorkspace {
     output_steps: Vec<GpuBuffer>,
     grad_x_steps: Vec<GpuBuffer>,
     grad_token_steps: Vec<GpuBuffer>,
-    state_grad_carry: GpuBuffer,
+    state_grad_carry: crate::vulkan::ReverseBuffer,
 }
 
 /// Controls the shared `lm_head.weight` phase for token-ID recurrent training.
@@ -208,7 +208,7 @@ pub struct RwkvTbpttSequenceOp {
     width: usize,
     token_feature_width: usize,
     state_size: usize,
-    optimizer: RwkvPersistentAdamW,
+    optimizer: Option<RwkvPersistentAdamW>,
     tied_embedding: Option<TiedTokenEmbeddingOp>,
     // A benchmark arm pins one chain with the public setters; the default
     // sequence leaves both unpinned and follows the compiled-in records per
@@ -230,14 +230,14 @@ pub struct RwkvTbpttSequenceOp {
     output_steps: Vec<GpuBuffer>,
     grad_x_steps: Vec<GpuBuffer>,
     grad_token_steps: Vec<GpuBuffer>,
-    state_grad_carry: GpuBuffer,
-    zero_state_grad: GpuBuffer,
+    state_grad_carry: crate::vulkan::ReverseBuffer,
+    zero_state_grad: crate::vulkan::ReverseBuffer,
 
     output_readbacks: Vec<GpuBuffer>,
     grad_x_readbacks: Vec<GpuBuffer>,
     grad_token_readbacks: Vec<GpuBuffer>,
-    final_state_readback: GpuBuffer,
-    initial_state_grad_readback: GpuBuffer,
+    final_state_readback: crate::vulkan::ReverseBuffer,
+    initial_state_grad_readback: crate::vulkan::ReverseBuffer,
     current_gradient_trace: RefCell<Option<RwkvCurrentGradientTrace>>,
 }
 
@@ -394,26 +394,27 @@ impl RwkvTbpttSequenceOp {
         let state_capacity = vector_capacity
             .checked_mul(state_size)
             .context("TBPTT packed-state capacity overflow")?;
-        let optimizer = {
-            let trainables = cell.trainables()?;
-            RwkvPersistentAdamW::new(device.clone(), &trainables)?
+        let optimizer = if device.forward_only() {
+            None
+        } else {
+            Some(RwkvPersistentAdamW::new(device.clone(), &cell.trainables()?)?)
         };
         Ok(Self {
             x_steps: device_buffers(&device, max_steps, vector_capacity)?,
             token_steps: device_buffers(&device, max_steps, token_capacity)?,
             token_id_steps: u32_device_buffers(&device, max_steps, max_batch)?,
-            grad_output_steps: device_buffers(&device, max_steps, vector_capacity)?,
+            grad_output_steps: device_buffers(&device, if device.forward_only() { 0 } else { max_steps }, vector_capacity)?,
             state_history: device_buffers(&device, max_steps + 1, state_capacity)?,
             output_steps: device_buffers(&device, max_steps, vector_capacity)?,
-            grad_x_steps: device_buffers(&device, max_steps, vector_capacity)?,
-            grad_token_steps: device_buffers(&device, max_steps, token_capacity)?,
-            state_grad_carry: GpuBuffer::zeros_f32(&device, state_capacity)?,
-            zero_state_grad: GpuBuffer::zeros_f32(&device, state_capacity)?,
-            output_readbacks: host_buffers(&device, max_steps, vector_capacity)?,
-            grad_x_readbacks: host_buffers(&device, max_steps, vector_capacity)?,
-            grad_token_readbacks: host_buffers(&device, max_steps, token_capacity)?,
-            final_state_readback: GpuBuffer::zeros_host_f32(&device, state_capacity)?,
-            initial_state_grad_readback: GpuBuffer::zeros_host_f32(&device, state_capacity)?,
+            grad_x_steps: device_buffers(&device, if device.forward_only() { 0 } else { max_steps }, vector_capacity)?,
+            grad_token_steps: device_buffers(&device, if device.forward_only() { 0 } else { max_steps }, token_capacity)?,
+            state_grad_carry: crate::vulkan::ReverseBuffer::zeros_f32(&device, state_capacity)?,
+            zero_state_grad: crate::vulkan::ReverseBuffer::zeros_f32(&device, state_capacity)?,
+            output_readbacks: host_buffers(&device, if device.forward_only() { 0 } else { max_steps }, vector_capacity)?,
+            grad_x_readbacks: host_buffers(&device, if device.forward_only() { 0 } else { max_steps }, vector_capacity)?,
+            grad_token_readbacks: host_buffers(&device, if device.forward_only() { 0 } else { max_steps }, token_capacity)?,
+            final_state_readback: crate::vulkan::ReverseBuffer::zeros_host_f32(&device, state_capacity)?,
+            initial_state_grad_readback: crate::vulkan::ReverseBuffer::zeros_host_f32(&device, state_capacity)?,
             current_gradient_trace: RefCell::new(None),
             device,
             cell,
@@ -429,6 +430,8 @@ impl RwkvTbpttSequenceOp {
             packed_backward_fusion_pinned: false,
         })
     }
+
+    pub(crate) fn has_optimizer(&self) -> bool { self.optimizer.is_some() }
 
     /// Allocate another live recurrent graph arena with the scheduler's full
     /// configured capacity. Forked Hierarchos recurrence currently needs one
@@ -450,12 +453,12 @@ impl RwkvTbpttSequenceOp {
             x_steps: device_buffers(&self.device, self.max_steps, vector_capacity)?,
             token_steps: device_buffers(&self.device, self.max_steps, token_capacity)?,
             token_id_steps: u32_device_buffers(&self.device, self.max_steps, self.max_batch)?,
-            grad_output_steps: device_buffers(&self.device, self.max_steps, vector_capacity)?,
+            grad_output_steps: device_buffers(&self.device, if self.device.forward_only() { 0 } else { self.max_steps }, vector_capacity)?,
             state_history: device_buffers(&self.device, self.max_steps + 1, state_capacity)?,
             output_steps: device_buffers(&self.device, self.max_steps, vector_capacity)?,
-            grad_x_steps: device_buffers(&self.device, self.max_steps, vector_capacity)?,
-            grad_token_steps: device_buffers(&self.device, self.max_steps, token_capacity)?,
-            state_grad_carry: GpuBuffer::zeros_f32(&self.device, state_capacity)?,
+            grad_x_steps: device_buffers(&self.device, if self.device.forward_only() { 0 } else { self.max_steps }, vector_capacity)?,
+            grad_token_steps: device_buffers(&self.device, if self.device.forward_only() { 0 } else { self.max_steps }, token_capacity)?,
+            state_grad_carry: crate::vulkan::ReverseBuffer::zeros_f32(&self.device, state_capacity)?,
         })
     }
 
@@ -1109,7 +1112,7 @@ impl RwkvTbpttSequenceOp {
         validate_sequence("initial_packed_state", initial_packed_state, state_len)?;
         commands.upload_f32(&self.state_history[0], initial_packed_state)?;
         if recurrent_gradient_mode.reset_gradient() {
-            self.optimizer.record_zero_grad(commands)?;
+            self.optimizer.as_mut().context("inference has no recurrent optimizer")?.record_zero_grad(commands)?;
         }
         if shared_lm_mode.reset_gradient() {
             self.tied_embedding
@@ -1164,7 +1167,7 @@ impl RwkvTbpttSequenceOp {
         let state_len = vector_len * self.state_size;
         commands.copy_f32(initial_packed_state, &self.state_history[0], state_len)?;
         if recurrent_gradient_mode.reset_gradient() {
-            self.optimizer.record_zero_grad(commands)?;
+            self.optimizer.as_mut().context("inference has no recurrent optimizer")?.record_zero_grad(commands)?;
         }
         if shared_lm_mode.reset_gradient() {
             self.tied_embedding
@@ -1220,7 +1223,7 @@ impl RwkvTbpttSequenceOp {
         validate_sequence("initial_packed_state", initial_packed_state, state_len)?;
         commands.upload_f32(&workspace.state_history[0], initial_packed_state)?;
         if recurrent_gradient_mode.reset_gradient() {
-            self.optimizer.record_zero_grad(commands)?;
+            self.optimizer.as_mut().context("inference has no recurrent optimizer")?.record_zero_grad(commands)?;
         }
         if shared_lm_mode.reset_gradient() {
             self.tied_embedding
@@ -1275,7 +1278,7 @@ impl RwkvTbpttSequenceOp {
         let state_len = vector_len * self.state_size;
         commands.copy_f32(initial_packed_state, &workspace.state_history[0], state_len)?;
         if recurrent_gradient_mode.reset_gradient() {
-            self.optimizer.record_zero_grad(commands)?;
+            self.optimizer.as_mut().context("inference has no recurrent optimizer")?.record_zero_grad(commands)?;
         }
         if shared_lm_mode.reset_gradient() {
             self.tied_embedding
@@ -1503,7 +1506,7 @@ impl RwkvTbpttSequenceOp {
             &self.state_grad_carry,
         )?;
         let trainables = self.cell.trainables()?;
-        self.optimizer.record_accumulate(commands, &trainables)?;
+        self.optimizer.as_ref().context("inference has no recurrent optimizer")?.record_accumulate(commands, &trainables)?;
         commands.copy_f32(
             self.cell.grad_x_buffer(),
             &self.grad_x_steps[timestep],
@@ -1563,7 +1566,7 @@ impl RwkvTbpttSequenceOp {
             &workspace.state_grad_carry,
         )?;
         let trainables = self.cell.trainables()?;
-        self.optimizer.record_accumulate(commands, &trainables)?;
+        self.optimizer.as_ref().context("inference has no recurrent optimizer")?.record_accumulate(commands, &trainables)?;
         commands.copy_f32(
             self.cell.grad_x_buffer(),
             &workspace.grad_x_steps[timestep],
@@ -1723,8 +1726,8 @@ impl RwkvTbpttSequenceOp {
         hyper: AdamWHyperParams,
     ) -> Result<RwkvOptimizerStepResult> {
         let trainables = self.cell.trainables()?;
-        let optimizer_step = self.optimizer.record_step(commands, &trainables, hyper)?;
-        self.optimizer
+        let optimizer_step = self.optimizer.as_mut().context("inference has no recurrent optimizer")?.record_step(commands, &trainables, hyper)?;
+        self.optimizer.as_mut().context("inference has no recurrent optimizer")?
             .record_parameter_readback(commands, &trainables)?;
         Ok(optimizer_step)
     }
@@ -1883,7 +1886,7 @@ impl RwkvTbpttSequenceOp {
             commands.copy_f32(&self.zero_state_grad, &self.state_grad_carry, state_len)?;
         }
         if optimizer_hyper.is_some() {
-            self.optimizer.record_zero_grad(commands)?;
+            self.optimizer.as_mut().context("inference has no recurrent optimizer")?.record_zero_grad(commands)?;
             if using_token_ids && shared_lm_mode.reset_gradient() {
                 self.tied_embedding
                     .as_ref()
@@ -1908,7 +1911,7 @@ impl RwkvTbpttSequenceOp {
             )?;
             if optimizer_hyper.is_some() {
                 let trainables = self.cell.trainables()?;
-                self.optimizer.record_accumulate(commands, &trainables)?;
+                self.optimizer.as_ref().context("inference has no recurrent optimizer")?.record_accumulate(commands, &trainables)?;
             }
             commands.copy_f32(
                 self.cell.grad_x_buffer(),
@@ -1946,8 +1949,8 @@ impl RwkvTbpttSequenceOp {
         let mut tied_embedding_optimizer_step = None;
         if let Some(hyper) = optimizer_hyper {
             let trainables = self.cell.trainables()?;
-            optimizer_step = Some(self.optimizer.record_step(commands, &trainables, hyper)?);
-            self.optimizer
+            optimizer_step = Some(self.optimizer.as_mut().context("inference has no recurrent optimizer")?.record_step(commands, &trainables, hyper)?);
+            self.optimizer.as_mut().context("inference has no recurrent optimizer")?
                 .record_parameter_readback(commands, &trainables)?;
 
             if using_token_ids && shared_lm_mode.step_parameter() {
@@ -2023,7 +2026,7 @@ impl RwkvTbpttSequenceOp {
             tied_embedding_optimizer_step,
         } = recorded;
         let mut parameter_snapshots = if optimizer_step.is_some() {
-            self.optimizer.read_parameter_snapshots()?
+            self.optimizer.as_ref().context("inference has no recurrent optimizer")?.read_parameter_snapshots()?
         } else {
             Vec::new()
         };
@@ -2717,7 +2720,7 @@ impl RwkvTbpttSequenceOp {
             cell, optimizer, ..
         } = self;
         let trainables = cell.trainables()?;
-        optimizer.attach_parameter_storage_mirrors(
+        optimizer.as_mut().context("inference has no recurrent optimizer")?.attach_parameter_storage_mirrors(
             &trainables,
             VulkanParameterStorageFormat::Fp16,
             local_optimizer_bindings,

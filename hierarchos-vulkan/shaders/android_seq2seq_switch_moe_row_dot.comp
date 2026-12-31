@@ -1,0 +1,179 @@
+#version 450
+
+// Android shared seq2seq Switch Transformers routed-expert scalar mixture
+// weight gradient (`grad_weights[row, expert] = sum_d grad_output * expert`).
+//
+// PyTorch's broadcast-mul backward materializes the elementwise products in
+// FP32 and then reduces them with the CPU float32 `sum(dim=-1)` kernel.  The
+// pinned oracle runs the AVX2-width inner reduction (eight interleaved lanes):
+// for dim >= 8, vectors of eight materialized products are accumulated in up
+// to four cascaded partial-vector levels, then the eight lanes are folded into
+// the scalar result in lane order.  For dim < 8 the scalar four-lane row sum
+// is used.  This scoped module preserves that association and product
+// rounding; the shared `transformer_moe_row_dot` module keeps its serial FMA
+// arithmetic for every other MoE family.
+layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
+
+layout(set = 0, binding = 0, std430) readonly buffer GradOutputBuffer { float grad_output[]; };
+layout(set = 0, binding = 1, std430) readonly buffer ExpertOutputBuffer { float expert_output[]; };
+layout(set = 0, binding = 2, std430) writeonly buffer GradWeightsBuffer { float grad_weights[]; };
+
+layout(push_constant) uniform Push {
+    uint rows;
+    uint dim;
+    uint experts;
+    uint expert;
+} pc;
+
+precise float dot_product(uint index) {
+    precise float product = grad_output[index] * expert_output[index];
+    return product;
+}
+
+float scalar_row_sum(uint base, uint n) {
+    // ATen `row_sum`: four interleaved lanes over `size_ilp = n / 4`,
+    // scalar tail appended to lane zero, then lanes folded sequentially.
+    uint size_ilp = n / 4u;
+    precise float lane0 = 0.0;
+    precise float lane1 = 0.0;
+    precise float lane2 = 0.0;
+    precise float lane3 = 0.0;
+    for (uint i = 0u; i < size_ilp; ++i) {
+        uint row = base + i * 4u;
+        precise float sum0 = lane0 + dot_product(row);
+        precise float sum1 = lane1 + dot_product(row + 1u);
+        precise float sum2 = lane2 + dot_product(row + 2u);
+        precise float sum3 = lane3 + dot_product(row + 3u);
+        lane0 = sum0;
+        lane1 = sum1;
+        lane2 = sum2;
+        lane3 = sum3;
+    }
+    for (uint i = size_ilp * 4u; i < n; ++i) {
+        precise float sum = lane0 + dot_product(base + i);
+        lane0 = sum;
+    }
+    precise float fold1 = lane0 + lane1;
+    precise float fold2 = fold1 + lane2;
+    precise float fold3 = fold2 + lane3;
+    return fold3;
+}
+
+float vector_row_sum(uint base, uint n) {
+    const uint width = 8u;
+    const uint ilp_factor = 4u;
+    uint vec_size = n / width;
+    uint size_ilp = vec_size / ilp_factor;
+
+    // `multi_row_sum<Vectorized<float>, 4>`: four partial vectors at each of
+    // four cascade levels, updated in the same order as ATen's AVX2 inner
+    // reduction.  The common Switch case has size_ilp < 16 and therefore only
+    // populates level zero; the cascade remains available for larger widths.
+    float acc[4][4][8];
+    for (uint level = 0u; level < 4u; ++level) {
+        for (uint k = 0u; k < 4u; ++k) {
+            for (uint lane = 0u; lane < 8u; ++lane) {
+                acc[level][k][lane] = 0.0;
+            }
+        }
+    }
+    uint level_power = 4u;
+    if (size_ilp > 1u) {
+        uint bits = size_ilp - 1u;
+        uint ceil_log2 = 0u;
+        while (bits > 0u) {
+            ceil_log2 += 1u;
+            bits >>= 1u;
+        }
+        uint quotient = ceil_log2 / 4u;
+        if (quotient > level_power) {
+            level_power = quotient;
+        }
+    }
+    uint level_step = 1u << level_power;
+    uint level_mask = level_step - 1u;
+
+    uint i = 0u;
+    while (i + level_step <= size_ilp) {
+        for (uint j = 0u; j < level_step; ++j) {
+            for (uint k = 0u; k < 4u; ++k) {
+                uint offset = base + (i * 4u + k) * width;
+                for (uint lane = 0u; lane < 8u; ++lane) {
+                    precise float product = dot_product(offset + lane);
+                    precise float sum = acc[0][k][lane] + product;
+                    acc[0][k][lane] = sum;
+                }
+            }
+            i += 1u;
+        }
+        for (uint level = 1u; level < 4u; ++level) {
+            for (uint k = 0u; k < 4u; ++k) {
+                for (uint lane = 0u; lane < 8u; ++lane) {
+                    precise float sum = acc[level][k][lane] + acc[level - 1u][k][lane];
+                    acc[level][k][lane] = sum;
+                    acc[level - 1u][k][lane] = 0.0;
+                }
+            }
+            if ((i & (level_mask << (level * level_power))) != 0u) {
+                break;
+            }
+        }
+    }
+    for (; i < size_ilp; ++i) {
+        for (uint k = 0u; k < 4u; ++k) {
+            uint offset = base + (i * 4u + k) * width;
+            for (uint lane = 0u; lane < 8u; ++lane) {
+                precise float product = dot_product(offset + lane);
+                precise float sum = acc[0][k][lane] + product;
+                acc[0][k][lane] = sum;
+            }
+        }
+    }
+    for (uint level = 1u; level < 4u; ++level) {
+        for (uint k = 0u; k < 4u; ++k) {
+            for (uint lane = 0u; lane < 8u; ++lane) {
+                precise float sum = acc[0][k][lane] + acc[level][k][lane];
+                acc[0][k][lane] = sum;
+            }
+        }
+    }
+
+    // Remaining whole vectors accumulate lane-wise into partial vector zero.
+    for (uint vi = size_ilp * ilp_factor; vi < vec_size; ++vi) {
+        uint offset = base + vi * width;
+        for (uint lane = 0u; lane < 8u; ++lane) {
+            precise float product = dot_product(offset + lane);
+            precise float sum = acc[0][0][lane] + product;
+            acc[0][0][lane] = sum;
+        }
+    }
+    // Fold partial vectors 1..3 into vector zero lane-wise, sequentially.
+    for (uint k = 1u; k < 4u; ++k) {
+        for (uint lane = 0u; lane < 8u; ++lane) {
+            precise float sum = acc[0][0][lane] + acc[0][k][lane];
+            acc[0][0][lane] = sum;
+        }
+    }
+
+    // Scalar tail is added before the vector lanes in ATen's inner sum.
+    precise float final_acc = 0.0;
+    for (uint k = vec_size * width; k < n; ++k) {
+        precise float sum = final_acc + dot_product(base + k);
+        final_acc = sum;
+    }
+    for (uint lane = 0u; lane < 8u; ++lane) {
+        precise float sum = final_acc + acc[0][0][lane];
+        final_acc = sum;
+    }
+    return final_acc;
+}
+
+void main() {
+    uint row = gl_GlobalInvocationID.x;
+    if (row >= pc.rows) {
+        return;
+    }
+    uint base = row * pc.dim;
+    float result = pc.dim >= 8u ? vector_row_sum(base, pc.dim) : scalar_row_sum(base, pc.dim);
+    grad_weights[row * pc.experts + pc.expert] = result;
+}

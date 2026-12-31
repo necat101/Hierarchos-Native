@@ -1,0 +1,49 @@
+[package]
+name = "hierarchos-android"
+version = "0.1.0"
+edition = "2021"
+publish = false
+
+[features]
+studio = []
+# Explicit diagnostic capability for the checks harness only. Regular
+# production natives are built without it, so they cannot invoke the
+# test-only attention-backward route override or parse its native op.
+diagnostics = ["hierarchos-vulkan/diagnostics"]
+
+[lib]
+crate-type = ["cdylib"]
+
+[target.'cfg(target_os = "android")'.dependencies]
+# Android selects the shared deterministic transcendental policy so the CPU
+# route produces the same FP32 bits as any other build that makes the same
+# choice. Desktop keeps the platform libm by default; the policy is explicit
+# here, not global.
+hierarchos-inference = { path = "../../hierarchos-inference", features = ["deterministic-math"] }
+hierarchos-vulkan = { path = "../../hierarchos-vulkan" }
+jni = "=0.21.1"
+anyhow = "1"
+# Duplicate-aware shard-index reader (`shared/shard_index.rs`) uses the serde
+# MapAccess visitor directly; serde_json alone cannot detect duplicate keys.
+serde = "1"
+serde_json = "1"
+sha2 = "0.10"
+safetensors = "0.6"
+tokenizers = { version = "=0.22.2", default-features = false, features = ["fancy-regex"] }
+
+# LXXX (c65-lxxx1): the Android native library is the production runtime.
+# Building it unoptimized left admission parsing, tokenizer/JSON decoding,
+# checkpoint serialization and command recording as the dominant warm-job
+# host overhead. Optimization does not enable fast-math or reassociation:
+# Rust float semantics are unchanged, shader artifacts are embedded bytes,
+# and the physical exactness controls verify the result. The dev profile
+# keeps debug-assertions = true; the attention-backward route override is
+# excluded from production natives by the explicit `diagnostics` feature.
+[profile.dev]
+opt-level = 3
+debug = 0
+incremental = false
+
+[profile.release]
+panic = "unwind"
+strip = "debuginfo"

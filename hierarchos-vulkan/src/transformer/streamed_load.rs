@@ -461,6 +461,7 @@ pub(super) fn build(
     config: VulkanTransformerConfig,
     batch_size: usize,
     seq_len: usize,
+    attention_forward_policy: AttentionForwardPolicy,
 ) -> Result<VulkanTransformer> {
     config.validate()?;
     if !supports(directory, &config)? {
@@ -508,6 +509,7 @@ pub(super) fn build(
         None,                // host_qwen4_hyper_connections
         None,                // cross_attentions
         None,                // relative_attention_bias
+        attention_forward_policy,
     )?;
     let mut count = 0;
     graph.for_each_frozen_graph_linear_mut(|_, _, linear| {

@@ -1,0 +1,26 @@
+#version 450
+
+// Range-addressed gradient accumulation for parameters whose element count
+// needs more than one 1D dispatch on devices with a 65,535 workgroup limit
+// per dimension. Each dispatch covers a contiguous [offset, offset + len)
+// slice with the same per-element `accumulator[i] += gradient[i]` arithmetic
+// as gradient_accumulate.comp.
+
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+layout(set = 0, binding = 0, std430) buffer AccumulatorBuffer { float accumulator[]; };
+layout(set = 0, binding = 1, std430) readonly buffer GradientBuffer { float gradient[]; };
+
+layout(push_constant) uniform Push {
+    uint offset;
+    uint len;
+} pc;
+
+void main() {
+    uint local_i = gl_GlobalInvocationID.x;
+    if (local_i >= pc.len) {
+        return;
+    }
+    uint i = pc.offset + local_i;
+    accumulator[i] += gradient[i];
+}

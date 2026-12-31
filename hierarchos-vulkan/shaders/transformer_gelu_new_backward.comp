@@ -1,0 +1,46 @@
+#version 450
+#extension GL_GOOGLE_include_directive : require
+
+// Compound NewGELUActivation autograd backward. The reference graph rounds
+// each intermediate derivative term separately, so the simplified derivative
+// used by transformer_gelu_tanh_backward.comp does not reproduce it.
+// Keep every intermediate precise so no contraction or reassociation changes
+// the verified FP32 association.
+#include "fp32_fma_exact.glsl"
+#include "fp32_sqrt_recip.glsl"
+#include "fp32_sleef_tanh.glsl"
+
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+layout(set = 0, binding = 0, std430) readonly buffer InputBuffer { float input_values[]; };
+layout(set = 0, binding = 1, std430) readonly buffer GradOutputBuffer { float grad_output[]; };
+layout(set = 0, binding = 2, std430) writeonly buffer GradInputBuffer { float grad_input[]; };
+layout(push_constant) uniform Push { uint len; } pc;
+
+void main() {
+    uint i = gl_GlobalInvocationID.x;
+    if (i >= pc.len) return;
+    float x = input_values[i];
+    float dy = grad_output[i];
+    const float C = 0.7978845608028654f;
+    const float K = 0.044715f;
+    precise float x2 = x * x;
+    precise float x3 = x2 * x;
+    precise float cubic = K * x3;
+    precise float inner = x + cubic;
+    precise float u = C * inner;
+    float t = sleef_tanhf_u10(u);
+    precise float one_plus_t = 1.0 + t;
+    precise float one_minus_t2 = 1.0 - (t * t);
+    precise float half_x = 0.5 * x;
+    precise float ga = dy * one_plus_t;
+    precise float gv = dy * half_x;
+    precise float gu = gv * one_minus_t2;
+    precise float t_inner = C * gu;
+    precise float k_term = K * t_inner;
+    precise float three_x = 3.0 * x;
+    precise float three_x2 = three_x * x;
+    precise float t_pow = k_term * three_x2;
+    precise float t_a = ga * 0.5;
+    precise float grad = (t_inner + t_pow) + t_a;
+    grad_input[i] = grad;
+}

@@ -1,0 +1,77 @@
+#version 450
+// Central interval adapted from libm 0.2.16 erff.rs.
+/* origin: FreeBSD /usr/src/lib/msun/src/s_erff.c */
+/*
+ * Conversion to float by Ian Lance Taylor, Cygnus Support, ian@cygnus.com.
+ */
+/*
+ * ====================================================
+ * Copyright (C) 1993 by Sun Microsystems, Inc. All rights reserved.
+ *
+ * Developed at SunPro, a Sun Microsystems, Inc. business.
+ * Permission to use, copy, modify, and distribute this
+ * software is freely granted, provided that this notice
+ * is preserved.
+ * ====================================================
+ */
+
+
+
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+layout(set = 0, binding = 0, std430) readonly buffer InputBuffer { float input_values[]; };
+layout(set = 0, binding = 1, std430) writeonly buffer OutputBuffer { float output_values[]; };
+
+layout(push_constant) uniform Push {
+    uint len;
+} pc;
+
+float erf_approx(float x) {
+    float ax = abs(x);
+    float t = 1.0 / (1.0 + 0.3275911 * ax);
+    float polynomial = (((((1.061405429 * t - 1.453152027) * t)
+        + 1.421413741) * t - 0.284496736) * t + 0.254829592) * t;
+    float value = 1.0 - polynomial * exp(-ax * ax);
+    return x < 0.0 ? -value : value;
+}
+
+// Normal-range quotient rounded to nearest, ties to even.
+float quotient(float x, float y) {
+    uint a=floatBitsToUint(x), b=floatBitsToUint(y);
+    uint r=(a&0x7fffffu)|0x800000u, d=(b&0x7fffffu)|0x800000u;
+    int e=int((a>>23)&255u)-int(b>>23)+127;
+    if (x==0.0 || e<2) return x/y;
+    if (r<d) { r<<=1; --e; }
+    uint q=0u;
+    for (int i=0; i<24; ++i) {
+        q<<=1;
+        if (r>=d) { r-=d; ++q; }
+        r<<=1;
+    }
+    q+=uint(r>d || (r==d && (q&1u)!=0u));
+    return uintBitsToFloat((a&0x80000000u)|((uint(e-1)<<23)+q));
+}
+float erfCentral(float x) {
+    if (abs(x) < uintBitsToFloat(0x31800000u)) return 0.125 * (8.0*x + 1.0270333290*x);
+    precise float z=x*x;
+    precise float r=0.12837916613 + z*(-0.32504209876 + z*(-0.028481749818
+        + z*(-0.0057702702470 + z*(-0.000023763017452))));
+    precise float s=1.0 + z*(0.39791721106 + z*(0.065022252500
+        + z*(0.0050813062117 + z*(0.00013249473704 + z*(-0.0000039602282413)))));
+    precise float y=x+x*quotient(r,s);
+    return y;
+}
+
+void main() {
+    uint index = gl_GlobalInvocationID.x;
+    if (index >= pc.len) {
+        return;
+    }
+    float x = input_values[index];
+    const float INV_SQRT_2 = 0.7071067811865475244;
+    precise float t=x * INV_SQRT_2;
+    // Preserve the shared approximation outside the libm central interval.
+    precise float error = abs(t) < 0.84375 ? erfCentral(t) : erf_approx(t);
+    precise float result = 0.5*x*(1.0+error);
+    output_values[index]=result;
+}

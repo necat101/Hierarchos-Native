@@ -1,0 +1,120 @@
+#version 450
+#extension GL_GOOGLE_include_directive : require
+#include "android_fp32.glsl"
+#define fp32_fma_exact madd
+#define fp32_div ratio
+#include "fp32_sleef_exp.glsl"
+
+// Positive-normal compensated FP32 log matching the ATen log-softmax normalizer.
+// This is the same double-float schedule used by the maintained AVX-512
+// image-text kernel, with every fused step routed through the exact FP32 FMA.
+float ce_pow2i(int q) {
+    if (q > 127) return uintBitsToFloat(0x7f800000u);
+    if (q >= -126) return uintBitsToFloat(uint(q + 127) << 23u);
+    if (q < -149) return 0.0f;
+    return uintBitsToFloat(1u << uint(q + 149));
+}
+
+vec2 ce_df_add2(float x, float y) {
+    precise float hi = x + y;
+    precise float v = hi - x;
+    precise float lo = (x - (hi - v)) + (y - v);
+    return vec2(hi, lo);
+}
+
+vec2 ce_df_scale(vec2 x, float y) {
+    return vec2(x.x * y, x.y * y);
+}
+
+vec2 ce_df_add(vec2 x, vec2 y) {
+    precise float hi = x.x + y.x;
+    precise float lo = (x.x - hi) + y.x;
+    lo = lo + x.y;
+    lo = lo + y.y;
+    return vec2(hi, lo);
+}
+
+vec2 ce_df_mul(vec2 x, float y) {
+    precise float hi = x.x * y;
+    precise float lo = madd(x.x, y, -hi);
+    lo = madd(x.y, y, lo);
+    return vec2(hi, lo);
+}
+
+vec2 ce_df_div(vec2 n, vec2 d) {
+    precise float t = ratio(1.0f, d.x);
+    precise float hi = n.x * t;
+    precise float u = madd(t, n.x, -hi);
+    precise float v = madd(-d.x, t, 1.0f);
+    v = madd(-d.y, t, v);
+    precise float lo = madd(n.y, t, u);
+    lo = madd(hi, v, lo);
+    return vec2(hi, lo);
+}
+
+float ce_logq(float d) {
+    precise float scaled = d * 1.33333333333333333333f;
+    int e = int((floatBitsToUint(scaled) >> 23u) & 255u) - 127;
+    precise float m = d * ce_pow2i(-e);
+    vec2 s = ce_df_mul(
+        vec2(0.69314718246459960938f, -1.904654323148236017e-9f),
+        float(e)
+    );
+    vec2 x = ce_df_div(ce_df_add2(-1.0f, m), ce_df_add2(1.0f, m));
+    precise float x2 = x.x * x.x;
+    precise float t = 0.3027294874f;
+    t = madd(t, x2, 0.3996108174f);
+    t = madd(t, x2, 0.6666694880f);
+    s = ce_df_add(s, ce_df_scale(x, 2.0f));
+    precise float correction = (x2 * x.x) * t;
+    precise float hi = s.x + correction;
+    precise float lo = ((s.x - hi) + correction) + s.y;
+    return hi + lo;
+}
+
+layout(local_size_x=1) in;
+layout(binding=0, std430) readonly buffer X { float logits[]; };
+layout(binding=1, std430) readonly buffer Targets { uint labels[]; };
+layout(binding=2, std430) readonly buffer Weights { float weights[]; };
+layout(binding=3, std430) writeonly buffer Grad { float grad[]; };
+layout(binding=4, std430) writeonly buffer Loss { float loss[]; };
+layout(push_constant) uniform Shape { uint rows; uint vocab; } pc;
+
+bool valid(uint r) { return labels[r] < pc.vocab && weights[r] > 0.0; }
+void main() {
+    uint r = gl_GlobalInvocationID.x;
+    if (r >= pc.rows) return;
+    uint base = r * pc.vocab;
+    if (!valid(r)) {
+        for (uint v = 0u; v < pc.vocab; ++v) grad[base + v] = 0.0;
+        loss[r] = 0.0;
+        return;
+    }
+    precise float total = 0.0;
+    for (uint i = 0u; i < pc.rows; ++i)
+        if (valid(i)) total += weights[i];
+    float scale = ratio(weights[r], total);
+    float peak = logits[base];
+    for (uint i = 1u; i < pc.vocab; ++i) peak = max(peak, logits[base + i]);
+
+    // PyTorch CPU log-softmax reduces exp(x - max) with one vector of the
+    // host's ATen width: the lanes accumulate strided vocabulary terms and the
+    // lane totals fold sequentially. Reproduce that association before the
+    // materialized log-probability and its adjoint.
+    precise float sum = 0.0;
+    for (uint lane = 0u; lane < 16u; ++lane) {
+        precise float partial = 0.0;
+        for (uint i = lane; i < pc.vocab; i += 16u)
+            partial += sleef_expf_u10(logits[base + i] - peak);
+        sum += partial;
+    }
+    precise float normalizer = ce_logq(sum);
+    for (uint i = 0u; i < pc.vocab; ++i) {
+        precise float lp = (logits[base + i] - peak) - normalizer;
+        bool target = labels[r] == i;
+        if (target) loss[r] = -lp * weights[r];
+        float probability = sleef_expf_u10(lp);
+        precise float probability_gradient = probability * scale;
+        grad[base + i] = probability_gradient + (target ? -scale : 0.0);
+    }
+}

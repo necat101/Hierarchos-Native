@@ -33,11 +33,15 @@ uint encode_e4m3(float v) {
 }
 
 float decode_e4m3(uint bits) {
-    float sign = ((bits & 0x80u) != 0u) ? -1.0 : 1.0;
     uint exponent = (bits >> 3) & 0xFu;
     uint mantissa = bits & 0x7u;
-    if (exponent == 0u) return sign * float(mantissa) * (1.0 / 512.0);
-    return sign * ldexp(1.0 + float(mantissa) * 0.125, int(exponent) - 7);
+    float value = (exponent == 0u)
+        ? float(mantissa) * (1.0 / 512.0)
+        : ldexp(1.0 + float(mantissa) * 0.125, int(exponent) - 7);
+    // Insert the sign bit explicitly so negative zero survives on GPUs that
+    // flush signed zero for multiplication.
+    uint magnitude = floatBitsToUint(value) & 0x7FFFFFFFu;
+    return uintBitsToFloat(magnitude | ((bits & 0x80u) << 24));
 }
 
 // E2M1 codes: 0, .5, 1, 1.5, 2, 3, 4, 6; ties round to the even code.
@@ -61,7 +65,6 @@ uint encode_e2m1(float v) {
 }
 
 float decode_e2m1(uint bits) {
-    float sign = ((bits & 0x8u) != 0u) ? -1.0 : 1.0;
     uint code = bits & 0x7u;
     float value;
     if (code == 0u) value = 0.0;
@@ -72,7 +75,10 @@ float decode_e2m1(uint bits) {
     else if (code == 5u) value = 3.0;
     else if (code == 6u) value = 4.0;
     else value = 6.0;
-    return sign * value;
+    // Insert the sign bit explicitly so negative zero survives on GPUs that
+    // flush signed zero for multiplication.
+    uint magnitude = floatBitsToUint(value) & 0x7FFFFFFFu;
+    return uintBitsToFloat(magnitude | ((bits & 0x8u) << 28));
 }
 
 // fast_log2_ceil / fast_pow2 from the released kernel: ceil(log2(v)) by exponent

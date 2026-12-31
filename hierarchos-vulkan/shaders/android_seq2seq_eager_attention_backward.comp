@@ -1,0 +1,257 @@
+#version 450
+#extension GL_GOOGLE_include_directive : require
+#include "fp32_fma_exact.glsl"
+#include "fp32_sqrt_recip.glsl"
+#include "fp32_sleef_exp.glsl"
+
+// Exact Android backward for the measured seq-8, head-dim-8 Switch Transformer
+// eager attention geometry. One invocation owns one head and all batches so the
+// shared relative-bias gradient can follow the reference batch-then-query/key
+// accumulation order without atomics.
+layout(local_size_x = 1, local_size_y = 1, local_size_z = 1) in;
+
+layout(set = 0, binding = 0, std430) readonly buffer QBuffer { float q_values[]; };
+layout(set = 0, binding = 1, std430) readonly buffer KBuffer { float k_values[]; };
+layout(set = 0, binding = 2, std430) readonly buffer VBuffer { float v_values[]; };
+layout(set = 0, binding = 3, std430) readonly buffer QueryMaskBuffer { float query_mask[]; };
+layout(set = 0, binding = 4, std430) readonly buffer KeyMaskBuffer { float key_mask[]; };
+layout(set = 0, binding = 5, std430) readonly buffer AlibiPositionBuffer { float alibi_positions[]; };
+layout(set = 0, binding = 6, std430) readonly buffer GradOutputBuffer { float grad_output[]; };
+layout(set = 0, binding = 7, std430) writeonly buffer GradQBuffer { float grad_q[]; };
+layout(set = 0, binding = 8, std430) writeonly buffer GradKBuffer { float grad_k[]; };
+layout(set = 0, binding = 9, std430) writeonly buffer GradVBuffer { float grad_v[]; };
+layout(set = 0, binding = 10, std430) readonly buffer SinkBuffer { float sink_values[]; };
+layout(set = 0, binding = 11, std430) writeonly buffer GradSinkBuffer { float grad_sink[]; };
+layout(set = 0, binding = 12, std430) readonly buffer RelativeBiasBuffer { float relative_bias[]; };
+layout(set = 0, binding = 13, std430) buffer GradRelativeBiasBuffer { float grad_relative_bias[]; };
+layout(set = 0, binding = 14, std430) readonly buffer SparseMaskBuffer { float sparse_mask[]; };
+
+layout(push_constant) uniform Push {
+    uint batch_size;
+    uint query_seq_len;
+    uint key_value_seq_len;
+    uint query_hidden_size;
+    uint value_hidden_size;
+    uint num_heads;
+    uint num_key_value_heads;
+    uint window_size;
+    float scale;
+    float value_scale;
+    float softcap;
+    uint alibi_mode;
+    float alibi_bias_max;
+    float dropout_p;
+    uint rng_step;
+    uint rng_site;
+    uint rng_seed;
+    uint has_sink;
+    uint causal;
+    uint relative_bias_mode;
+    uint relative_bias_num_buckets;
+    uint relative_bias_max_distance;
+    uint query_position_offset;
+    uint has_sparse_mask;
+    uint compressed_key_count;
+    uint compressed_key_rate;
+    uint paged_kv;
+    uint kv_page_size;
+    uint kv_page_table_stride;
+    uint unfused_qk;
+    uint key_block_index;
+    uint key_block_count;
+} pc;
+
+uint t5_relative_position_bucket(uint query, uint key) {
+    int relative_position = int(key) - int(query);
+    uint num_buckets = pc.relative_bias_num_buckets;
+    uint bucket = 0u;
+    uint distance;
+    if (pc.causal == 0u) {
+        uint half_buckets = num_buckets / 2u;
+        if (relative_position > 0) bucket += half_buckets;
+        num_buckets = half_buckets;
+        distance = uint(abs(relative_position));
+    } else {
+        distance = uint(max(-relative_position, 0));
+    }
+    uint max_exact = num_buckets / 2u;
+    if (distance < max_exact) return bucket + distance;
+    float log_scale = log(float(distance) / float(max_exact))
+        / log(float(pc.relative_bias_max_distance) / float(max_exact));
+    uint large_bucket = max_exact
+        + uint(log_scale * float(num_buckets - max_exact));
+    return bucket + min(large_bucket, num_buckets - 1u);
+}
+
+float reduce_avx8(float p0, float p1, float p2, float p3,
+                  float p4, float p5, float p6, float p7) {
+    precise float a0 = p0 + p4;
+    precise float a1 = p1 + p5;
+    precise float a2 = p2 + p6;
+    precise float a3 = p3 + p7;
+    return (a0 + a2) + (a1 + a3);
+}
+
+float reduce_adj8(float p0, float p1, float p2, float p3,
+                  float p4, float p5, float p6, float p7) {
+    precise float a0 = p0 + p1;
+    precise float a1 = p2 + p3;
+    precise float a2 = p4 + p5;
+    precise float a3 = p6 + p7;
+    return (a0 + a1) + (a2 + a3);
+}
+
+void main() {
+    uint head = gl_GlobalInvocationID.x;
+    if (head >= pc.num_key_value_heads) return;
+    if (pc.query_seq_len != 8u || pc.key_value_seq_len != 8u
+        || pc.query_hidden_size != pc.num_heads * 8u
+        || pc.value_hidden_size != pc.num_key_value_heads * 8u
+        || pc.num_heads != pc.num_key_value_heads) return;
+    uint key_hidden_size = 8u * pc.num_key_value_heads;
+    precise float bias_ds[64];
+    for (uint idx = 0u; idx < 64u; ++idx) {
+        bias_ds[idx] = 0.0;
+    }
+    for (uint batch = 0u; batch < pc.batch_size; ++batch) {
+        precise float pmat[64];
+        precise float graw[64];
+        for (uint idx = 0u; idx < 64u; ++idx) {
+            pmat[idx] = 0.0;
+            graw[idx] = 0.0;
+        }
+        for (uint query = 0u; query < 8u; ++query) {
+            uint query_row = batch * 8u + query;
+            uint q_base = query_row * pc.query_hidden_size + head * 8u;
+            uint out_base = query_row * pc.value_hidden_size + head * 8u;
+            uint last_key = pc.causal != 0u ? query : 7u;
+            bool visible[8];
+            bool found = false;
+            for (uint key = 0u; key < 8u; ++key) {
+                visible[key] = key <= last_key && key_mask[batch * 8u + key] > 0.0;
+                found = found || visible[key];
+            }
+            bool all_keys = !found;
+
+            precise float scores[8];
+            precise float max_score = -3.402823466e+38;
+            bool max_found = false;
+            for (uint key = 0u; key < 8u; ++key) {
+                scores[key] = 0.0;
+                if (!visible[key]) continue;
+                uint k_base = (batch * 8u + key) * key_hidden_size + head * 8u;
+                precise float terms[8];
+                for (uint d = 0u; d < 8u; ++d) {
+                    terms[d] = q_values[q_base + d] * k_values[k_base + d];
+                }
+                precise float score = reduce_adj8(
+                    terms[0], terms[1], terms[2], terms[3],
+                    terms[4], terms[5], terms[6], terms[7]) * pc.scale;
+                if (pc.relative_bias_mode == 1u) {
+                    uint bucket = t5_relative_position_bucket(query, key);
+                    score = score + relative_bias[bucket * pc.num_heads + head];
+                }
+                scores[key] = score;
+                max_score = max_found ? max(max_score, score) : score;
+                max_found = true;
+            }
+            if (all_keys) {
+                for (uint key = 0u; key < 8u; ++key) {
+                    scores[key] = -3.402823466e+38;
+                }
+                max_score = -3.402823466e+38;
+            }
+            precise float exp_values[8];
+            precise float total = 0.0;
+            for (uint key = 0u; key < 8u; ++key) {
+                if (visible[key] || all_keys) {
+                    precise float difference = scores[key] - max_score;
+                    exp_values[key] = sleef_expf_u10(difference);
+                } else {
+                    exp_values[key] = 0.0;
+                }
+                total = total + exp_values[key];
+            }
+            precise float reciprocal = total > 0.0 ? fp32_div(1.0, total) : 0.0;
+            precise float probabilities[8];
+            for (uint key = 0u; key < 8u; ++key) {
+                probabilities[key] = exp_values[key] * reciprocal;
+                pmat[query * 8u + key] = probabilities[key];
+            }
+
+            precise float grad_probs[8];
+            for (uint key = 0u; key < 8u; ++key) {
+                uint k_base = (batch * 8u + key) * key_hidden_size + head * 8u;
+                precise float terms[8];
+                for (uint d = 0u; d < 8u; ++d) {
+                    terms[d] = grad_output[out_base + d] * v_values[k_base + d];
+                }
+                grad_probs[key] = reduce_avx8(
+                    terms[0], terms[1], terms[2], terms[3],
+                    terms[4], terms[5], terms[6], terms[7]);
+            }
+            precise float grad_dot = 0.0;
+            for (uint key = 0u; key < 8u; ++key) {
+                grad_dot = grad_dot + grad_probs[key] * probabilities[key];
+            }
+            for (uint key = 0u; key < 8u; ++key) {
+                precise float grad_logit = probabilities[key]
+                    * (grad_probs[key] - grad_dot);
+                // The boolean padding/causal mask disconnects position bias
+                // from masked entries, so only visible keys contribute to
+                // the relative-bias gradient (including all_keys rows).
+                if (pc.relative_bias_mode == 1u && visible[key]) {
+                    uint idx = query * 8u + key;
+                    bias_ds[idx] = batch == 0u ? grad_logit : bias_ds[idx] + grad_logit;
+                }
+                graw[query * 8u + key] = grad_logit * pc.scale;
+            }
+            for (uint d = 0u; d < 8u; ++d) {
+                precise float terms[8];
+                for (uint key = 0u; key < 8u; ++key) {
+                    uint k_base = (batch * 8u + key) * key_hidden_size + head * 8u;
+                    terms[key] = graw[query * 8u + key] * k_values[k_base + d];
+                }
+                grad_q[q_base + d] = reduce_avx8(
+                    terms[0], terms[1], terms[2], terms[3],
+                    terms[4], terms[5], terms[6], terms[7]);
+            }
+        }
+        for (uint key = 0u; key < 8u; ++key) {
+            uint v_base = (batch * 8u + key) * pc.value_hidden_size + head * 8u;
+            for (uint d = 0u; d < 8u; ++d) {
+                precise float terms[8];
+                for (uint query = 0u; query < 8u; ++query) {
+                    uint g_base = (batch * 8u + query) * pc.value_hidden_size + head * 8u;
+                    terms[query] = pmat[query * 8u + key] * grad_output[g_base + d];
+                }
+                grad_v[v_base + d] = reduce_adj8(
+                    terms[0], terms[1], terms[2], terms[3],
+                    terms[4], terms[5], terms[6], terms[7]);
+            }
+        }
+        for (uint key = 0u; key < 8u; ++key) {
+            uint k_base = (batch * 8u + key) * key_hidden_size + head * 8u;
+            for (uint d = 0u; d < 8u; ++d) {
+                precise float terms[8];
+                for (uint query = 0u; query < 8u; ++query) {
+                    uint q_base = (batch * 8u + query) * pc.query_hidden_size + head * 8u;
+                    terms[query] = graw[query * 8u + key] * q_values[q_base + d];
+                }
+                grad_k[k_base + d] = reduce_adj8(
+                    terms[0], terms[1], terms[2], terms[3],
+                    terms[4], terms[5], terms[6], terms[7]);
+            }
+        }
+    }
+    if (pc.relative_bias_mode == 1u) {
+        for (uint query = 0u; query < 8u; ++query) {
+            for (uint key = 0u; key < 8u; ++key) {
+                uint bucket = t5_relative_position_bucket(query, key);
+                uint index = bucket * pc.num_heads + head;
+                grad_relative_bias[index] = grad_relative_bias[index]
+                    + bias_ds[query * 8u + key];
+            }
+        }
+    }
+}

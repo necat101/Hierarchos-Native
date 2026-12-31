@@ -1,0 +1,80 @@
+#version 450
+// Match the serial FP32 reduction and affine order of math::layer_norm.
+// Each invocation owns a complete row. The output feeds the tied projection.
+layout(local_size_x = 1) in;
+layout(binding=0,std430) readonly buffer X { float x[]; };
+layout(binding=1,std430) readonly buffer W { float weight[]; };
+layout(binding=2,std430) readonly buffer B { float bias[]; };
+layout(binding=3,std430) writeonly buffer Y { float y[]; };
+layout(push_constant) uniform Params { uint width; float epsilon; float limit; uint probeBase; } pc;
+
+// Positive normal inputs only (finite clamped rows, variance + epsilon).
+// Vulkan permits approximate sqrt/div. Carry two binary digits at a time,
+// round the square root, then independently round the reciprocal.
+float roundedRoot(float x) {
+    uint u = floatBitsToUint(x);
+    int e = int(u >> 23) - 127;
+    uint digits = ((u & 0x7fffffu) | 0x800000u) << uint(7 + (e & 1));
+    uint r = 0u, q = 0u;
+    for (int i=0; i<24; ++i) {
+        r = (r << 2) | (digits >> 30);
+        digits <<= 2;
+        uint trial = 4u*q + 1u;
+        q <<= 1;
+        if (r >= trial) { r -= trial; ++q; }
+    }
+    q += uint(r > q);
+    return uintBitsToFloat((uint((e >> 1) + 126) << 23) + q);
+}
+
+float roundedInverse(float x) {
+    uint u = floatBitsToUint(x);
+    uint d = (u & 0x7fffffu) | 0x800000u;
+    uint r = 0x800000u, q = 0u;
+    for (int i=0; i<24; ++i) {
+        r <<= 1;
+        q <<= 1;
+        if (r >= d) { r -= d; ++q; }
+    }
+    q += uint(2u*r > d || (2u*r == d && (q & 1u) != 0u));
+    return uintBitsToFloat(((252u - (u >> 23)) << 23) + q);
+}
+
+void main() {
+    uint base = gl_GlobalInvocationID.x * pc.width;
+    precise float inv = roundedInverse(float(pc.width));
+    precise float mean = 0.0;
+    for (uint i=0; i<pc.width; ++i) mean += x[base+i];
+    mean *= inv;
+    precise float variance = 0.0;
+    for (uint i=0; i<pc.width; ++i) {
+        precise float d = x[base+i] - mean;
+        variance += d*d;
+    }
+    precise float arg = variance*inv + pc.epsilon;
+    precise float root = roundedRoot(arg);
+    precise float reciprocal = roundedInverse(root);
+    if (pc.probeBase != 0u) {
+        uint i = pc.probeBase + 10u*gl_GlobalInvocationID.x;
+        float contracted = 0.0;
+        for (uint j=0; j<pc.width; ++j) {
+            float d=x[base+j]-mean;
+            contracted=fma(d,d,contracted);
+        }
+        y[i]=mean;
+        y[i+1]=variance*inv;
+        y[i+2]=contracted*inv;
+        y[i+3]=arg;
+        y[i+4]=sqrt(arg);
+        y[i+5]=root;
+        y[i+6]=1.0/root;
+        y[i+7]=reciprocal;
+        y[i+8]=inversesqrt(arg);
+        y[i+9]=roundedInverse(sqrt(arg));
+    }
+    for (uint i=0; i<pc.width; ++i) {
+        precise float norm = (x[base+i] - mean)*reciprocal;
+        precise float affine = norm*weight[i] + bias[i];
+        y[base+i] = clamp(affine, -pc.limit, pc.limit);
+    }
+}

@@ -177,6 +177,54 @@ pub(super) fn export_norm(
     Ok(())
 }
 
+/// Collect every vision parameter before reading so the whole tower shares one
+/// device-to-host submission instead of one staging copy and fence per tensor.
+struct VisionExportBatch<'a> {
+    pending: Vec<(String, Vec<usize>, &'a TrainableParameter)>,
+}
+
+impl<'a> VisionExportBatch<'a> {
+    fn new() -> Self {
+        Self {
+            pending: Vec::new(),
+        }
+    }
+
+    fn add(&mut self, key: String, shape: Vec<usize>, parameter: &'a TrainableParameter) {
+        self.pending.push((key, shape, parameter));
+    }
+
+    fn add_linear(&mut self, prefix: &str, linear: &'a VulkanLinear) {
+        self.add(
+            format!("{prefix}.weight"),
+            vec![linear.output_dim, linear.input_dim],
+            &linear.weight,
+        );
+        if linear.has_bias {
+            self.add(
+                format!("{prefix}.bias"),
+                vec![linear.output_dim],
+                &linear.bias,
+            );
+        }
+    }
+
+    fn add_norm(&mut self, prefix: &str, norm: &'a VulkanLayerNorm) {
+        self.add(format!("{prefix}.weight"), vec![norm.dim], &norm.weight);
+        self.add(format!("{prefix}.bias"), vec![norm.dim], &norm.bias);
+    }
+
+    fn finish(self) -> Result<BTreeMap<String, (Vec<usize>, Vec<f32>)>> {
+        let parameters = self.pending.iter().map(|entry| entry.2).collect::<Vec<_>>();
+        let raw_values = super::read_parameter_values_batched(&parameters)?;
+        let mut values = BTreeMap::new();
+        for ((name, shape, _), raw) in self.pending.into_iter().zip(raw_values) {
+            values.insert(name, (shape, raw));
+        }
+        Ok(values)
+    }
+}
+
 pub(super) struct VisionKernels {
     pub(super) patch: vulkan::ComputeKernel,
     tokens: vulkan::ComputeKernel,
@@ -337,13 +385,28 @@ impl VisionKernels {
             )?,
             patch_linear: vulkan::ComputeKernel::new(
                 device,
-                include_bytes!("../../shaders/vision_patch_linear_cpu_avx2.spv"),
+                if cfg!(target_os = "android") {
+                    // Android admits no Float64 SPIR-V capability. The portable
+                    // module reconstructs the CPU FMA with exact FP32 error-free
+                    // transforms and has the same bindings and push layout.
+                    include_bytes!("../../shaders/vision_patch_linear_fp32_cpu.spv")
+                } else {
+                    include_bytes!("../../shaders/vision_patch_linear_cpu_avx2.spv")
+                },
                 3,
                 16,
             )?,
             gelu_cpu_forward: vulkan::ComputeKernel::new(
                 device,
-                include_bytes!("../../shaders/vision_gelu_erf_cpu_forward.spv"),
+                if cfg!(target_os = "android") {
+                    // The torch 2.15 CPU oracle selects oneDNN's AVX512 piecewise
+                    // minimax GELU forward. This portable module evaluates the same
+                    // coefficients with exact FP32 FMA emulation; desktop keeps the
+                    // committed oneDNN AVX2 module unchanged.
+                    include_bytes!("../../shaders/vision_gelu_avx512_cpu_forward.spv")
+                } else {
+                    include_bytes!("../../shaders/vision_gelu_erf_cpu_forward.spv")
+                },
                 2,
                 4,
             )?,
@@ -361,7 +424,11 @@ impl VisionKernels {
             )?,
             cpu_avx2_attention_seq5: vulkan::ComputeKernel::new(
                 device,
-                include_bytes!("../../shaders/seq5_attention_cpu_avx2.spv"),
+                if cfg!(target_os = "android") {
+                    include_bytes!("../../shaders/seq5_attention_fp32_cpu.spv")
+                } else {
+                    include_bytes!("../../shaders/seq5_attention_cpu_avx2.spv")
+                },
                 4,
                 20,
             )?,
@@ -1106,6 +1173,21 @@ impl ClipLayer {
         export_norm(values, &format!("{}.layer_norm1", self.prefix), &self.ln1)?;
         export_norm(values, &format!("{}.layer_norm2", self.prefix), &self.ln2)
     }
+
+    pub(super) fn queue_export<'a>(&'a self, batch: &mut VisionExportBatch<'a>) {
+        for (suffix, linear) in [
+            ("self_attn.q_proj", &self.q),
+            ("self_attn.k_proj", &self.key),
+            ("self_attn.v_proj", &self.v),
+            ("self_attn.out_proj", &self.out),
+            ("mlp.fc1", &self.fc1),
+            ("mlp.fc2", &self.fc2),
+        ] {
+            batch.add_linear(&format!("{}.{suffix}", self.prefix), linear);
+        }
+        batch.add_norm(&format!("{}.layer_norm1", self.prefix), &self.ln1);
+        batch.add_norm(&format!("{}.layer_norm2", self.prefix), &self.ln2);
+    }
 }
 
 #[derive(Debug, Serialize)]
@@ -1138,6 +1220,9 @@ pub(super) struct ClipAdapterGradients {
 }
 
 impl VulkanLlava {
+    pub fn step(&self) -> u32 { self.language.step() }
+    pub fn dropout_seed(&self) -> u32 { self.language.dropout_seed() }
+
     pub fn from_hf_package(
         device: VulkanDevice,
         directory: impl AsRef<Path>,
@@ -1387,6 +1472,36 @@ pub(super) struct VulkanClipImageAdapter {
 }
 
 impl VulkanClipImageAdapter {
+    fn export_batch(&self) -> VisionExportBatch<'_> {
+        let prefix = &self.vision_prefix;
+        let mut batch = VisionExportBatch::new();
+        batch.add(
+            format!("{prefix}.embeddings.class_embedding"),
+            vec![self.dim],
+            &self.cls,
+        );
+        batch.add(
+            format!("{prefix}.embeddings.position_embedding.weight"),
+            vec![self.seq, self.dim],
+            &self.position,
+        );
+        batch.add(
+            format!("{prefix}.embeddings.patch_embedding.weight"),
+            vec![self.dim, self.channels, self.patch_size, self.patch_size],
+            &self.patch.weight,
+        );
+        batch.add_norm(&format!("{prefix}.pre_layrnorm"), &self.pre_norm);
+        for layer in &self.layers {
+            layer.queue_export(&mut batch);
+        }
+        batch.add_linear(&format!("{}.linear_1", self.projector_prefix), &self.projector1);
+        batch.add_linear(&format!("{}.linear_2", self.projector_prefix), &self.projector2);
+        batch
+    }
+    pub(super) fn checkpoint_parameters(&self) -> Vec<(String, Vec<usize>, &TrainableParameter)> {
+        self.export_batch().pending
+    }
+
     fn vision_heads(&self) -> u32 {
         self.heads
     }
@@ -1407,7 +1522,11 @@ impl VulkanClipImageAdapter {
         ) {
             bail!("image adapter requires llava or hierarchos_clip_adapter metadata");
         }
-        let cpu_reference_math = config["model_type"].as_str() == Some("hierarchos_clip_adapter");
+        // The CPU-parity vision path uses portable exact-FP32 shader variants on
+        // Android (no Float64 capability), and the original AVX2 modules on
+        // desktop. Both paths implement the same arithmetic contract.
+        let cpu_reference_math =
+            config["model_type"].as_str() == Some("hierarchos_clip_adapter");
         if cpu_reference_math && aten_vector_width() == 8 {
             kernels.cpu_layer_norm_adjoint = true;
             kernels.bias_grad = vulkan::ComputeKernel::new(
@@ -2183,8 +2302,83 @@ impl VulkanClipImageAdapter {
                 serde_json::json!(incoming.read_f32(rows * self.dim)?),
             );
         }
+        let mut parameter_gradients = serde_json::Map::new();
+        fn add_parameter_gradient(
+            out: &mut serde_json::Map<String, serde_json::Value>,
+            name: String,
+            parameter: &TrainableParameter,
+        ) -> Result<()> {
+            out.insert(
+                name,
+                serde_json::json!(parameter.grad_buffer()?.read_f32(parameter.len)?),
+            );
+            Ok(())
+        }
+        fn add_linear_gradients(
+            out: &mut serde_json::Map<String, serde_json::Value>,
+            prefix: &str,
+            linear: &VulkanLinear,
+        ) -> Result<()> {
+            add_parameter_gradient(out, format!("{prefix}.weight"), &linear.weight)?;
+            if linear.has_bias {
+                add_parameter_gradient(out, format!("{prefix}.bias"), &linear.bias)?;
+            }
+            Ok(())
+        }
+        fn add_norm_gradients(
+            out: &mut serde_json::Map<String, serde_json::Value>,
+            prefix: &str,
+            norm: &VulkanLayerNorm,
+        ) -> Result<()> {
+            add_parameter_gradient(out, format!("{prefix}.weight"), &norm.weight)?;
+            if norm.has_bias {
+                add_parameter_gradient(out, format!("{prefix}.bias"), &norm.bias)?;
+            }
+            Ok(())
+        }
+        add_parameter_gradient(
+            &mut parameter_gradients,
+            format!("{}.embeddings.class_embedding", self.vision_prefix),
+            &self.cls,
+        )?;
+        add_parameter_gradient(
+            &mut parameter_gradients,
+            format!("{}.embeddings.position_embedding.weight", self.vision_prefix),
+            &self.position,
+        )?;
+        add_linear_gradients(
+            &mut parameter_gradients,
+            &format!("{}.embeddings.patch_embedding", self.vision_prefix),
+            &self.patch,
+        )?;
+        add_norm_gradients(
+            &mut parameter_gradients,
+            &format!("{}.pre_layrnorm", self.vision_prefix),
+            &self.pre_norm,
+        )?;
+        for (index, layer) in self.layers.iter().enumerate() {
+            let prefix = format!("{}.encoder.layers.{index}", self.vision_prefix);
+            add_norm_gradients(&mut parameter_gradients, &format!("{prefix}.layer_norm1"), &layer.ln1)?;
+            add_norm_gradients(&mut parameter_gradients, &format!("{prefix}.layer_norm2"), &layer.ln2)?;
+            add_linear_gradients(&mut parameter_gradients, &format!("{prefix}.self_attn.q_proj"), &layer.q)?;
+            add_linear_gradients(&mut parameter_gradients, &format!("{prefix}.self_attn.k_proj"), &layer.key)?;
+            add_linear_gradients(&mut parameter_gradients, &format!("{prefix}.self_attn.v_proj"), &layer.v)?;
+            add_linear_gradients(&mut parameter_gradients, &format!("{prefix}.self_attn.out_proj"), &layer.out)?;
+            add_linear_gradients(&mut parameter_gradients, &format!("{prefix}.mlp.fc1"), &layer.fc1)?;
+            add_linear_gradients(&mut parameter_gradients, &format!("{prefix}.mlp.fc2"), &layer.fc2)?;
+        }
+        add_linear_gradients(
+            &mut parameter_gradients,
+            &format!("{}.linear_1", self.projector_prefix),
+            &self.projector1,
+        )?;
+        add_linear_gradients(
+            &mut parameter_gradients,
+            &format!("{}.linear_2", self.projector_prefix),
+            &self.projector2,
+        )?;
         Ok(
-            serde_json::json!({"stages":stages,"gradients":gradients,"pixel_gradient":self.grad_pixels.read_f32(self.image_count*self.channels*self.side*self.side)?}),
+            serde_json::json!({"stages":stages,"gradients":gradients,"parameter_gradients":parameter_gradients,"pixel_gradient":self.grad_pixels.read_f32(self.image_count*self.channels*self.side*self.side)?}),
         )
     }
     pub(super) fn export_image_parameters(&self, source: &Path, destination: &Path) -> Result<()> {
@@ -2194,41 +2388,8 @@ impl VulkanClipImageAdapter {
                 destination.join("preprocessor_config.json"),
             )?;
         }
-        let mut values = BTreeMap::new();
-        let prefix = &self.vision_prefix;
-        values.insert(
-            format!("{prefix}.embeddings.class_embedding"),
-            (vec![self.dim], self.cls.read()?),
-        );
-        values.insert(
-            format!("{prefix}.embeddings.position_embedding.weight"),
-            (vec![self.seq, self.dim], self.position.read()?),
-        );
-        values.insert(
-            format!("{prefix}.embeddings.patch_embedding.weight"),
-            (
-                vec![self.dim, self.channels, self.patch_size, self.patch_size],
-                self.patch.weight.read()?,
-            ),
-        );
-        export_norm(
-            &mut values,
-            &format!("{prefix}.pre_layrnorm"),
-            &self.pre_norm,
-        )?;
-        for layer in &self.layers {
-            layer.export(&mut values)?;
-        }
-        export_linear(
-            &mut values,
-            &format!("{}.linear_1", self.projector_prefix),
-            &self.projector1,
-        )?;
-        export_linear(
-            &mut values,
-            &format!("{}.linear_2", self.projector_prefix),
-            &self.projector2,
-        )?;
+        let batch = self.export_batch();
+        let values = batch.finish()?;
         let replacements = values
             .iter()
             .map(|(name, (shape, values))| (name.as_str(), shape.as_slice(), values.as_slice()))

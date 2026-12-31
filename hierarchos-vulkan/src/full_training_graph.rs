@@ -57,6 +57,7 @@ use crate::{
     VulkanMemoryStats, VulkanParameterStorageFormat, VulkanSubmissionArenaStats,
 };
 
+const TRAINING_REQUIRED: &str = "training operation rejected on inference-only graph";
 const VECTOR_ADD_SPV: &[u8] = include_bytes!("../shaders/vector_add.spv");
 const VECTOR_ADD3_SPV: &[u8] = include_bytes!("../shaders/vector_add3.spv");
 const GRADIENT_ACCUMULATE_SPV: &[u8] = include_bytes!("../shaders/gradient_accumulate.spv");
@@ -430,12 +431,39 @@ impl HierarchosTrainingPrecisionPolicy {
     }
 }
 
+/// Resource policy for the shared coherent-v9 graph constructor.
+///
+/// `Training` is the historical constructor and remains the default for every
+/// existing entry point. `Inference` keeps the same forward graph, token
+/// frontend and recurrent/LTM/ROSA state, with a forward-only output head.
+/// Mode-specific graph and tape owners are checked before any training calls.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum HierarchosGraphExecutionMode {
+    Training,
+    Inference,
+}
+
+impl HierarchosGraphExecutionMode {
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Training => "training",
+            Self::Inference => "inference",
+        }
+    }
+
+    pub const fn allocates_optimizer_state(self) -> bool {
+        matches!(self, Self::Training)
+    }
+}
+
 /// Construction-time summary for the first full Hierarchos Vulkan training
 /// graph owner. This intentionally reports ownership facts rather than
 /// pretending the graph is already one end-to-end submission: the recurrent
 /// schedulers still need caller-owned recording APIs before that final fusion.
 #[derive(Clone, Debug)]
 pub struct HierarchosTrainingGraphSummary {
+    pub execution_mode: HierarchosGraphExecutionMode,
+    pub optimizer_state_allocated: bool,
     pub device: String,
     pub mixed_precision_capabilities: vulkan::VulkanMixedPrecisionCapabilities,
     pub training_precision_policy: HierarchosTrainingPrecisionPolicy,
@@ -711,7 +739,7 @@ pub struct HierarchosTrainingWorkingSetSlot {
 /// `planned_bytes` is the sum of the physical alias slots after lifetime
 /// coloring. This object is runtime-only and never enters SafeTensors or the
 /// portable PyTorch/CUDA interchange contract.
-#[derive(Clone, Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub struct HierarchosTrainingWorkingSetPlan {
     pub entries: Vec<HierarchosTrainingWorkingSetEntry>,
     pub slots: Vec<HierarchosTrainingWorkingSetSlot>,
@@ -3476,6 +3504,39 @@ pub struct HierarchosRawTokenTapeStepInput<'a> {
 /// commitment cap remains gradient-transparent because PyTorch applies it with
 /// `preserve_gradient=True`: it changes the reported scalar through a
 /// straight-through expression but leaves every optimizer adjoint unchanged.
+/// Result of the inference-only coherent-v9 forward sweep.
+#[derive(Clone, Debug)]
+pub struct HierarchosForwardOutput {
+    /// Last-token row-major frontend operands, available only with explicit capture.
+    pub projection: Vec<(&'static str, Vec<f32>)>,
+    pub pre_norm_hidden: Vec<f32>,
+    pub row_losses: Vec<f32>,
+    pub h_packed_state: Vec<f32>,
+    pub l_packed_state: Vec<f32>,
+    pub previous_context: Vec<f32>,
+    pub target_context: Vec<f32>,
+    /// Hard-ACT selected h candidate output for the last token. This is not
+    /// the CPU `h_out_real` stage unless the selector chose candidate step 0,
+    /// so diagnostics also return the first candidate and the selector state.
+    pub h_output: Vec<f32>,
+    /// Candidate h output at refinement step 0. This is the direct Vulkan
+    /// counterpart of the CPU `h_out_real` stage.
+    pub h_first_candidate_output: Vec<f32>,
+    /// Clamped H input (residual plus L feedback) for the last token. This is
+    /// the direct Vulkan counterpart of the CPU `enc_with_feedback` stage.
+    pub h_input: Vec<f32>,
+    /// Unclamped H input and its two operands: the frontend `enc` residual and
+    /// the projected L feedback. These split the H-input boundary.
+    pub h_input_raw: Vec<f32>,
+    pub h_enc: Vec<f32>,
+    pub l_feedback: Vec<f32>,
+    /// Selected h refinement step and executed-step count for the last token.
+    pub h_selected_index: Vec<f32>,
+    pub h_executed_steps: Vec<f32>,
+    pub ltm_fast_vals: Vec<f32>,
+    pub rosa_token_histories: Vec<Vec<u32>>,
+}
+
 #[derive(Clone, Copy, Debug)]
 pub struct HierarchosLabeledSequenceObjective {
     pub z_loss_weight: f32,
@@ -3736,13 +3797,17 @@ pub struct HierarchosTokenTape {
     l_states: Vec<GpuBuffer>,
     previous_context_states: Vec<GpuBuffer>,
     target_context_states: Vec<GpuBuffer>,
-    previous_context_adjoints: Vec<GpuBuffer>,
-    target_context_adjoints: Vec<GpuBuffer>,
-    token_active_rows: Vec<GpuBuffer>,
     controls: Vec<HierarchosTokenControlCheckpoint>,
     rosa_prediction_ids: Vec<GpuBuffer>,
     rosa_prediction_valid: Vec<GpuBuffer>,
     loss_readbacks: Vec<GpuBuffer>,
+    reverse: Option<Box<TokenReverseTape>>,
+}
+
+struct TokenReverseTape {
+    previous_context_adjoints: Vec<GpuBuffer>,
+    target_context_adjoints: Vec<GpuBuffer>,
+    token_active_rows: Vec<GpuBuffer>,
     h_adjoint: GpuBuffer,
     l_adjoint: GpuBuffer,
     h_future_grad_candidate: GpuBuffer,
@@ -3766,6 +3831,10 @@ pub struct HierarchosTokenTape {
 }
 
 impl HierarchosTokenTape {
+    fn reverse(&self) -> Result<&TokenReverseTape> {
+        self.reverse.as_deref().context("training requires a reverse-capable token tape")
+    }
+
     pub fn upload_arena_buffer_count(&self) -> Result<usize> {
         self.upload_arena.buffer_count()
     }
@@ -8033,19 +8102,87 @@ struct RawTokenFrontendCheckpointSink<'a> {
     valid: &'a GpuBuffer,
 }
 
-/// Shared ownership root for the Vulkan training graph above an individual
-/// recurrent cell.
-///
-/// This is the first object that constructs H-RWKV, L-RWKV, the six learned
-/// manager/worker projection seams, out_norm/loss, and both DeepEmbed consumers
-/// from one model package while threading one `SharedLmHeadParameter` through
-/// all three `lm_head.weight` uses. Projection tensors are also registered in
-/// one persistent optimizer state instead of six separately stepped trainers.
-///
-/// The next execution refactor is deliberately explicit: `RwkvTbpttSequenceOp`
-/// must expose caller-owned forward/backward recording so this ownership graph
-/// can zero once, record both recurrent branches plus the output loss, and step
-/// all optimizer state in one queue submission.
+/// Fallible field access. An inference graph never creates a training owner.
+struct TrainingCapability(Option<Box<GraphTrainingResources>>);
+
+impl TrainingCapability {
+    fn available(&self) -> bool { self.0.is_some() }
+
+    fn read(&self) -> Result<&GraphTrainingResources> {
+        self.0.as_deref().context(TRAINING_REQUIRED)
+    }
+
+    fn write(&mut self) -> Result<&mut GraphTrainingResources> {
+        self.0.as_deref_mut().context(TRAINING_REQUIRED)
+    }
+}
+
+struct GraphTrainingResources {
+    output: HierarchosOutNormHeadTrainer,
+    full_model_optimizer: RwkvPersistentAdamW,
+    dynamic_loss_scale_control: VulkanDynamicLossScaleController,
+    optimizer_transport_upload_slots: Vec<GpuBuffer>,
+    optimizer_transport_scratch_slots: Vec<GpuBuffer>,
+    ltm_alignment_device_control: VulkanLtmAlignmentController,
+    ltm_alignment_cost_accum: GpuBuffer,
+    ltm_alignment_cost_sum_reducer: Option<VulkanOrderedF32SumReducer>,
+    ltm_alignment_writer_norm_reducer: Option<VulkanGradientL2NormReducer>,
+    h_to_context_grad: GpuBuffer,
+    h_halt_grad: GpuBuffer,
+    h_depth_grad: GpuBuffer,
+    h_recurrent_grad: GpuBuffer,
+    h_grad_clamped_output: GpuBuffer,
+    h_grad_residual_with_feedback_raw: GpuBuffer,
+    h_grad_input_accum: GpuBuffer,
+    h_vector_sum_scratch: GpuBuffer,
+    h_grad_candidate_outputs: GpuBuffer,
+    h_grad_candidate_states: GpuBuffer,
+    h_grad_candidate_halt_logits: GpuBuffer,
+    h_grad_candidate_output_step: GpuBuffer,
+    h_grad_candidate_state_step: GpuBuffer,
+    h_grad_candidate_halt_step: GpuBuffer,
+    h_selected_state_grad: GpuBuffer,
+    h_state_grad_sum_scratch: GpuBuffer,
+    h_to_context_clamped_grad: GpuBuffer,
+    h_candidate_halt_probabilities_readback: GpuBuffer,
+    h_selected_index_readback: GpuBuffer,
+    h_executed_steps_readback: GpuBuffer,
+    h_selected_output_readback: GpuBuffer,
+    h_selected_state_readback: GpuBuffer,
+    context_drift_grad: GpuBuffer,
+    l_to_out_grad: GpuBuffer,
+    l_recurrent_grad: GpuBuffer,
+    worker_grad_l_input_raw: GpuBuffer,
+    worker_grad_l_output_raw: GpuBuffer,
+    worker_grad_drift_history: Vec<GpuBuffer>,
+    worker_grad_drift_from_input: GpuBuffer,
+    worker_grad_candidate_drift: GpuBuffer,
+    worker_grad_drift_passthrough: GpuBuffer,
+    worker_grad_commitment_drift: GpuBuffer,
+    worker_grad_projected: GpuBuffer,
+    worker_final_drift_grad: GpuBuffer,
+    worker_commitment_cost_grad: GpuBuffer,
+    worker_grad_enc_step: GpuBuffer,
+    worker_grad_previous_step: GpuBuffer,
+    worker_grad_target_step: GpuBuffer,
+    worker_grad_enc_accum: GpuBuffer,
+    worker_grad_previous_accum: GpuBuffer,
+    worker_grad_target_accum: GpuBuffer,
+    worker_vector_sum_scratch: GpuBuffer,
+    worker_l_state_grad_candidate: GpuBuffer,
+    worker_l_state_grad_passthrough: GpuBuffer,
+    worker_l_state_grad_combined: GpuBuffer,
+    worker_l_final_state_grad: GpuBuffer,
+    worker_final_drift_readback: GpuBuffer,
+    worker_commitment_cost_readback: GpuBuffer,
+    worker_effective_l_steps_readback: GpuBuffer,
+    worker_grad_enc_readback: GpuBuffer,
+    worker_grad_previous_readback: GpuBuffer,
+    worker_grad_target_readback: GpuBuffer,
+    gradient_accumulate: vulkan::ComputeKernel,
+    gradient_accumulate_scaled: vulkan::ComputeKernel,
+}
+
 pub struct HierarchosTrainingGraph {
     device: VulkanDevice,
     config: ModelConfig,
@@ -8065,20 +8202,12 @@ pub struct HierarchosTrainingGraph {
     context_drift: ContextDriftVulkanOp,
     row_keep: RowKeepVulkanOp,
     worker_control: WorkerRefinementControlVulkanOp,
-    output: HierarchosOutNormHeadTrainer,
     token_frontend: Option<HierarchosTokenFrontendOp>,
-    full_model_optimizer: RwkvPersistentAdamW,
-    dynamic_loss_scale_control: VulkanDynamicLossScaleController,
+    execution_mode: HierarchosGraphExecutionMode,
     training_working_set_plan: HierarchosTrainingWorkingSetPlan,
     optimizer_transport_chunk_values: usize,
-    optimizer_transport_upload_slots: Vec<GpuBuffer>,
-    optimizer_transport_scratch_slots: Vec<GpuBuffer>,
     opaque_external_gradient_transports: Vec<OpaqueExternalGradientTransport>,
     ltm_alignment_controller: HierarchosLtmAlignmentControllerState,
-    ltm_alignment_device_control: VulkanLtmAlignmentController,
-    ltm_alignment_cost_accum: GpuBuffer,
-    ltm_alignment_cost_sum_reducer: Option<VulkanOrderedF32SumReducer>,
-    ltm_alignment_writer_norm_reducer: Option<VulkanGradientL2NormReducer>,
     ltm_alignment_readback_pending: bool,
     pending_dynamic_loss_scale_observation: Option<HierarchosLossScaleStepDecision>,
     pending_dynamic_loss_scale_observation_wait: Option<vulkan::SubmissionTimelineWait>,
@@ -8090,50 +8219,23 @@ pub struct HierarchosTrainingGraph {
     h_base_residual: GpuBuffer,
     h_residual_with_feedback: GpuBuffer,
     l_input_source: GpuBuffer,
-    h_to_context_grad: GpuBuffer,
-    h_halt_grad: GpuBuffer,
-    h_depth_grad: GpuBuffer,
-    h_recurrent_grad: GpuBuffer,
     h_initial_state_raw: GpuBuffer,
     h_initial_state_clamped: GpuBuffer,
     h_clamped_output: GpuBuffer,
-    h_grad_clamped_output: GpuBuffer,
     h_residual_with_feedback_raw: GpuBuffer,
-    h_grad_residual_with_feedback_raw: GpuBuffer,
-    h_grad_input_accum: GpuBuffer,
-    h_vector_sum_scratch: GpuBuffer,
     h_candidate_outputs: GpuBuffer,
     h_candidate_states: GpuBuffer,
     h_candidate_halt_logits: GpuBuffer,
-    h_grad_candidate_outputs: GpuBuffer,
-    h_grad_candidate_states: GpuBuffer,
-    h_grad_candidate_halt_logits: GpuBuffer,
-    h_grad_candidate_output_step: GpuBuffer,
-    h_grad_candidate_state_step: GpuBuffer,
-    h_grad_candidate_halt_step: GpuBuffer,
-    h_selected_state_grad: GpuBuffer,
-    h_state_grad_sum_scratch: GpuBuffer,
     h_to_context_clamped_output: GpuBuffer,
-    h_to_context_clamped_grad: GpuBuffer,
     h_candidate_halt_probabilities: GpuBuffer,
     h_selected_index: GpuBuffer,
     h_executed_steps: GpuBuffer,
     h_selected_output: GpuBuffer,
     h_selected_state: GpuBuffer,
-    h_candidate_halt_probabilities_readback: GpuBuffer,
-    h_selected_index_readback: GpuBuffer,
-    h_executed_steps_readback: GpuBuffer,
-    h_selected_output_readback: GpuBuffer,
-    h_selected_state_readback: GpuBuffer,
-    context_drift_grad: GpuBuffer,
-    l_to_out_grad: GpuBuffer,
-    l_recurrent_grad: GpuBuffer,
     l_initial_state_raw: GpuBuffer,
     l_initial_state_clamped: GpuBuffer,
     worker_l_input_clamped: GpuBuffer,
     worker_l_output_clamped: GpuBuffer,
-    worker_grad_l_input_raw: GpuBuffer,
-    worker_grad_l_output_raw: GpuBuffer,
     final_pre_norm_hidden_raw: GpuBuffer,
     final_pre_norm_hidden: GpuBuffer,
     worker_previous_context: GpuBuffer,
@@ -8142,46 +8244,21 @@ pub struct HierarchosTrainingGraph {
     worker_drift_history: Vec<GpuBuffer>,
     worker_candidate_drift_history: Vec<GpuBuffer>,
     worker_active_history: Vec<GpuBuffer>,
-    worker_grad_drift_history: Vec<GpuBuffer>,
-    worker_grad_drift_from_update: GpuBuffer,
-    worker_grad_drift_from_input: GpuBuffer,
-    worker_grad_candidate_drift: GpuBuffer,
-    worker_grad_drift_passthrough: GpuBuffer,
-    worker_grad_commitment_drift: GpuBuffer,
-    worker_grad_projected: GpuBuffer,
-    worker_final_drift_grad: GpuBuffer,
+    worker_drift_seed_or_update: GpuBuffer,
     worker_commitment_cost_sum: GpuBuffer,
     worker_commitment_cost_count: GpuBuffer,
     worker_commitment_cost: GpuBuffer,
-    worker_commitment_cost_grad: GpuBuffer,
     worker_effective_l_steps: GpuBuffer,
-    worker_grad_enc_step: GpuBuffer,
-    worker_grad_previous_step: GpuBuffer,
-    worker_grad_target_step: GpuBuffer,
-    worker_grad_enc_accum: GpuBuffer,
-    worker_grad_previous_accum: GpuBuffer,
-    worker_grad_target_accum: GpuBuffer,
-    worker_vector_sum_scratch: GpuBuffer,
     worker_l_state_masked: GpuBuffer,
-    worker_l_state_grad_candidate: GpuBuffer,
-    worker_l_state_grad_passthrough: GpuBuffer,
-    worker_l_state_grad_combined: GpuBuffer,
-    worker_l_final_state_grad: GpuBuffer,
     token_h_state_masked: GpuBuffer,
     token_l_state_masked: GpuBuffer,
     token_previous_context_masked: GpuBuffer,
     token_target_context_masked: GpuBuffer,
-    worker_final_drift_readback: GpuBuffer,
-    worker_commitment_cost_readback: GpuBuffer,
-    worker_effective_l_steps_readback: GpuBuffer,
-    worker_grad_enc_readback: GpuBuffer,
-    worker_grad_previous_readback: GpuBuffer,
-    worker_grad_target_readback: GpuBuffer,
     vector_add: vulkan::ComputeKernel,
     vector_add3: vulkan::ComputeKernel,
-    gradient_accumulate: vulkan::ComputeKernel,
-    gradient_accumulate_scaled: vulkan::ComputeKernel,
     worker_drift_fanin_fusion: bool,
+    training: TrainingCapability,
+    inference_head: Option<crate::inference_head::InferenceHead>,
 }
 
 impl HierarchosTrainingGraph {
@@ -8882,7 +8959,7 @@ impl HierarchosTrainingGraph {
         max_l_recurrent_steps: usize,
         max_loss_rows: usize,
     ) -> Result<Self> {
-        Self::from_model_package_internal(
+        Self::build_shared_graph(
             device,
             model_dir,
             max_batch,
@@ -8891,6 +8968,7 @@ impl HierarchosTrainingGraph {
             max_loss_rows,
             None,
             HIERARCHOS_DEFAULT_OPTIMIZER_TRANSPORT_CHUNK_VALUES,
+            HierarchosGraphExecutionMode::Training,
         )
     }
 
@@ -8914,7 +8992,7 @@ impl HierarchosTrainingGraph {
                 "token frontend capacity {max_token_frontend_rows} is smaller than max_batch {max_batch}"
             );
         }
-        Self::from_model_package_internal(
+        Self::build_shared_graph(
             device,
             model_dir,
             max_batch,
@@ -8923,6 +9001,38 @@ impl HierarchosTrainingGraph {
             max_loss_rows,
             Some(max_token_frontend_rows),
             HIERARCHOS_DEFAULT_OPTIMIZER_TRANSPORT_CHUNK_VALUES,
+            HierarchosGraphExecutionMode::Training,
+        )
+    }
+
+    /// Build the shared coherent-v9 graph for forward-only execution.
+    ///
+    /// FP32 only. Training resources are never constructed on this route.
+    #[allow(clippy::too_many_arguments)]
+    pub fn from_model_package_with_token_frontend_for_inference(
+        device: VulkanDevice,
+        model_dir: impl AsRef<Path>,
+        max_batch: usize,
+        max_h_recurrent_steps: usize,
+        max_l_recurrent_steps: usize,
+        max_loss_rows: usize,
+        max_token_frontend_rows: usize,
+    ) -> Result<Self> {
+        if max_token_frontend_rows < max_batch {
+            bail!(
+                "token frontend capacity {max_token_frontend_rows} is smaller than max_batch {max_batch}"
+            );
+        }
+        Self::build_shared_graph(
+            device,
+            model_dir,
+            max_batch,
+            max_h_recurrent_steps,
+            max_l_recurrent_steps,
+            max_loss_rows,
+            Some(max_token_frontend_rows),
+            HIERARCHOS_DEFAULT_OPTIMIZER_TRANSPORT_CHUNK_VALUES,
+            HierarchosGraphExecutionMode::Inference,
         )
     }
 
@@ -8949,7 +9059,7 @@ impl HierarchosTrainingGraph {
         if optimizer_transport_chunk_values == 0 {
             bail!("optimizer transport staging capacity must be positive");
         }
-        Self::from_model_package_internal(
+        Self::build_shared_graph(
             device,
             model_dir,
             max_batch,
@@ -8958,11 +9068,12 @@ impl HierarchosTrainingGraph {
             max_loss_rows,
             Some(max_token_frontend_rows),
             optimizer_transport_chunk_values,
+            HierarchosGraphExecutionMode::Training,
         )
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn from_model_package_internal(
+    fn build_shared_graph(
         device: VulkanDevice,
         model_dir: impl AsRef<Path>,
         max_batch: usize,
@@ -8971,6 +9082,7 @@ impl HierarchosTrainingGraph {
         max_loss_rows: usize,
         token_frontend_max_rows: Option<usize>,
         optimizer_transport_chunk_values: usize,
+        execution_mode: HierarchosGraphExecutionMode,
     ) -> Result<Self> {
         if max_batch == 0
             || max_h_recurrent_steps == 0
@@ -8985,6 +9097,11 @@ impl HierarchosTrainingGraph {
             .context("validating full Vulkan training graph model contract")?;
         let ltm_alignment_controller = HierarchosLtmAlignmentControllerState::from_config(&config)?;
         let training_precision_policy = training_precision_policy_from_env()?;
+        let inference = execution_mode == HierarchosGraphExecutionMode::Inference;
+        if inference && training_precision_policy != HierarchosTrainingPrecisionPolicy::Fp32 {
+            bail!("inference-only graphs require FP32");
+        }
+        let device = if inference { device.into_forward_only() } else { device };
         let state_mode = parse_state_mode(&config.rwkv_state_readout_mode)?;
         let shared_lm_head = SharedLmHeadParameter::from_model_package(device.clone(), model_dir)?;
 
@@ -9051,13 +9168,6 @@ impl HierarchosTrainingGraph {
                 "out_norm tensors have shapes weight={norm_weight_shape:?} bias={norm_bias_shape:?}; expected {expected_norm:?}"
             );
         }
-        let mut output = HierarchosOutNormHeadTrainer::from_shared_lm_head(
-            shared_lm_head.clone(),
-            max_loss_rows,
-            &norm_weight,
-            &norm_bias,
-        )?;
-        output.set_activation_clamp(config.activation_clamp)?;
         let token_frontend = token_frontend_max_rows
             .map(|max_rows| {
                 HierarchosTokenFrontendOp::from_shared_lm_head(
@@ -9067,92 +9177,6 @@ impl HierarchosTrainingGraph {
                 )
             })
             .transpose()?;
-        let mut full_model_optimizer = {
-            let full_model_registry = full_model_named_trainables(
-                &h_recurrent,
-                &l_recurrent,
-                &mut projections,
-                token_frontend.as_ref(),
-                &output,
-            )?;
-            let full_model_trainables = full_model_registry
-                .iter()
-                .map(NamedTrainable::as_trainable)
-                .collect::<Vec<_>>();
-            RwkvPersistentAdamW::new(device.clone(), &full_model_trainables)?
-        };
-        if training_precision_policy.uses_fp16_parameter_storage() {
-            configure_fp16_parameter_storage(
-                &mut full_model_optimizer,
-                &mut h_recurrent,
-                &mut l_recurrent,
-                &shared_lm_head,
-                &mut projections,
-                token_frontend.as_ref(),
-                &mut output,
-            )?;
-        }
-        if matches!(
-            training_precision_policy,
-            HierarchosTrainingPrecisionPolicy::Fp16StorageParity
-                | HierarchosTrainingPrecisionPolicy::Fp16StorageFp16LmBackward
-        ) {
-            output.enable_native_fp16_lm_backward_compute(
-                training_precision_policy
-                    == HierarchosTrainingPrecisionPolicy::Fp16StorageFp16LmBackward,
-            )?;
-        }
-        if training_precision_policy == HierarchosTrainingPrecisionPolicy::Fp16StorageFp16LmBackward
-        {
-            if native_fp16_backward_feature_enabled(
-                HIERARCHOS_VULKAN_NATIVE_FP16_OUT_NORM_BACKWARD_ENV,
-                true,
-            )? {
-                output.enable_native_fp16_out_norm_backward_compute()?;
-            }
-            if native_fp16_backward_feature_enabled(
-                HIERARCHOS_VULKAN_NATIVE_FP16_PROJECTION_BACKWARD_ENV,
-                true,
-            )? {
-                projections.enable_native_fp16_backward_compute()?;
-            }
-            if native_fp16_backward_feature_enabled(
-                HIERARCHOS_VULKAN_NATIVE_FP16_LOW_RANK_BACKWARD_ENV,
-                true,
-            )? {
-                h_recurrent.enable_low_rank_native_fp16_backward_compute()?;
-                l_recurrent.enable_low_rank_native_fp16_backward_compute()?;
-                if native_fp16_backward_feature_enabled(
-                    HIERARCHOS_VULKAN_NATIVE_FP16_LOW_RANK_PARAMETER_GRAD_ENV,
-                    false,
-                )? {
-                    let widen_product = native_fp16_backward_feature_enabled(
-                        HIERARCHOS_VULKAN_NATIVE_FP16_LOW_RANK_PARAMETER_GRAD_WIDEN_PRODUCT_ENV,
-                        false,
-                    )?;
-                    let compensated_operands = native_fp16_backward_feature_enabled(
-                        HIERARCHOS_VULKAN_NATIVE_FP16_LOW_RANK_PARAMETER_GRAD_COMPENSATED_ENV,
-                        false,
-                    )?;
-                    h_recurrent.enable_low_rank_native_fp16_parameter_grad_compute(
-                        widen_product,
-                        compensated_operands,
-                    )?;
-                    l_recurrent.enable_low_rank_native_fp16_parameter_grad_compute(
-                        widen_product,
-                        compensated_operands,
-                    )?;
-                }
-            }
-            if native_fp16_backward_feature_enabled(
-                HIERARCHOS_VULKAN_NATIVE_FP16_RECURRENT_PROJECTION_BACKWARD_ENV,
-                false,
-            )? {
-                h_recurrent.enable_projection_native_fp16_backward_compute()?;
-                l_recurrent.enable_projection_native_fp16_backward_compute()?;
-            }
-        }
-
         let h_vector_capacity = max_batch
             .checked_mul(config.h_hidden)
             .context("full graph H scratch capacity overflow")?;
@@ -9180,74 +9204,6 @@ impl HierarchosTrainingGraph {
         let l_state_capacity = l_vector_capacity
             .checked_mul(l_recurrent.state_size())
             .context("full graph L-state scratch capacity overflow")?;
-        let training_working_set_plan = HierarchosTrainingWorkingSetPlan::full_graph_scratch(
-            h_vector_capacity,
-            h_state_capacity,
-            l_vector_capacity,
-            l_state_capacity,
-            context_capacity,
-            optimizer_transport_chunk_values,
-        )?;
-        let training_working_set_slots = training_working_set_plan.allocate_slots(&device)?;
-        let worker_l_input_clamped = training_working_set_plan
-            .bind("worker.l_input_clamped", &training_working_set_slots)?;
-        let worker_l_state_masked =
-            training_working_set_plan.bind("worker.l_state_masked", &training_working_set_slots)?;
-        let worker_grad_l_output_raw = training_working_set_plan
-            .bind("worker.l_output_adjoint", &training_working_set_slots)?;
-        let worker_grad_l_input_raw = training_working_set_plan
-            .bind("worker.l_input_adjoint", &training_working_set_slots)?;
-        let worker_grad_candidate_drift = training_working_set_plan
-            .bind("worker.drift_candidate", &training_working_set_slots)?;
-        let worker_grad_drift_passthrough = training_working_set_plan
-            .bind("worker.drift_passthrough", &training_working_set_slots)?;
-        let worker_grad_commitment_drift = training_working_set_plan
-            .bind("worker.drift_commitment", &training_working_set_slots)?;
-        let worker_grad_projected = training_working_set_plan
-            .bind("worker.drift_projected", &training_working_set_slots)?;
-        let worker_grad_drift_from_update = training_working_set_plan
-            .bind("worker.drift_from_update", &training_working_set_slots)?;
-        let worker_grad_drift_from_input = training_working_set_plan
-            .bind("worker.drift_from_input", &training_working_set_slots)?;
-        let h_clamped_output = training_working_set_plan
-            .bind("manager.h_clamped_output", &training_working_set_slots)?;
-        let h_grad_candidate_output_step = training_working_set_plan.bind(
-            "manager.h_candidate_output_step",
-            &training_working_set_slots,
-        )?;
-        let h_recurrent_grad = training_working_set_plan
-            .bind("manager.h_recurrent_adjoint", &training_working_set_slots)?;
-        let h_selected_state_grad = training_working_set_plan.bind(
-            "manager.h_selected_state_adjoint",
-            &training_working_set_slots,
-        )?;
-        let h_grad_candidate_state_step = training_working_set_plan.bind(
-            "manager.h_candidate_state_step",
-            &training_working_set_slots,
-        )?;
-        let h_vector_sum_scratch =
-            training_working_set_plan.bind("manager.vector_sum", &training_working_set_slots)?;
-        let h_state_grad_sum_scratch = training_working_set_plan
-            .bind("manager.state_grad_sum", &training_working_set_slots)?;
-        let worker_vector_sum_scratch =
-            training_working_set_plan.bind("worker.vector_sum", &training_working_set_slots)?;
-        let optimizer_nonfinite_flag = training_working_set_plan
-            .bind("optimizer.nonfinite_flag", &training_working_set_slots)?;
-        full_model_optimizer.bind_nonfinite_flag_buffer(optimizer_nonfinite_flag)?;
-        let optimizer_transport_upload_slots = [
-            "optimizer.transport_upload.0",
-            "optimizer.transport_upload.1",
-        ]
-        .into_iter()
-        .map(|name| training_working_set_plan.bind(name, &training_working_set_slots))
-        .collect::<Result<Vec<_>>>()?;
-        let optimizer_transport_scratch_slots = [
-            "optimizer.transport_scratch.0",
-            "optimizer.transport_scratch.1",
-        ]
-        .into_iter()
-        .map(|name| training_working_set_plan.bind(name, &training_working_set_slots))
-        .collect::<Result<Vec<_>>>()?;
         let worker_drift_history = (0..=max_l_recurrent_steps)
             .map(|_| GpuBuffer::zeros_f32(&device, context_capacity))
             .collect::<Result<Vec<_>>>()?;
@@ -9257,43 +9213,308 @@ impl HierarchosTrainingGraph {
         let worker_active_history = (0..=max_l_recurrent_steps)
             .map(|_| GpuBuffer::zeros_f32(&device, max_batch))
             .collect::<Result<Vec<_>>>()?;
-        let worker_grad_drift_history = (0..=max_l_recurrent_steps)
-            .map(|_| GpuBuffer::zeros_f32(&device, context_capacity))
-            .collect::<Result<Vec<_>>>()?;
-
-        let token_tape_profile_load =
-            if std::env::var_os(HIERARCHOS_TOKEN_TAPE_ONLINE_AUTOTUNE_DISABLE_ENV).is_some() {
-                HierarchosTokenTapeProfileDatabase::load_default()
-            } else {
-                HierarchosTokenTapeProfileDatabase::open_default_for_online()
+        // These four forward buffers overlap adjoints only on the training schedule.
+        let (training, inference_head, training_working_set_plan, token_tape_profiles,
+             worker_l_input_clamped, worker_l_state_masked, h_clamped_output,
+             worker_drift_seed_or_update) = if inference {
+            let head = crate::inference_head::InferenceHead::new(
+                &device, shared_lm_head.clone(), &norm_weight, &norm_bias, config.vocab_size,
+                max_batch, config.activation_clamp,
+            )?;
+            (None, Some(head), HierarchosTrainingWorkingSetPlan::default(), None,
+             GpuBuffer::zeros_f32(&device, l_vector_capacity)?,
+             GpuBuffer::zeros_f32(&device, l_state_capacity)?,
+             GpuBuffer::zeros_f32(&device, h_vector_capacity)?,
+             GpuBuffer::zeros_f32(&device, context_capacity)?)
+        } else {
+            let mut output = HierarchosOutNormHeadTrainer::from_shared_lm_head(
+                shared_lm_head.clone(),
+                max_loss_rows,
+                &norm_weight,
+                &norm_bias,
+            )?;
+            output.set_activation_clamp(config.activation_clamp)?;
+            let mut full_model_optimizer = {
+                let full_model_registry = full_model_named_trainables(
+                    &h_recurrent,
+                    &l_recurrent,
+                    &mut projections,
+                    token_frontend.as_ref(),
+                    &output,
+                )?;
+                let full_model_trainables = full_model_registry
+                    .iter()
+                    .map(NamedTrainable::as_trainable)
+                    .collect::<Vec<_>>();
+                RwkvPersistentAdamW::new(device.clone(), &full_model_trainables)?
             };
-        let token_tape_profiles = match token_tape_profile_load {
-            Ok(database) => database,
-            Err(err) => {
-                eprintln!(
-                    "Vulkan token-tape profile database load failed: {err:#}; using memory-only planning"
-                );
-                None
+            if training_precision_policy.uses_fp16_parameter_storage() {
+                configure_fp16_parameter_storage(
+                    &mut full_model_optimizer,
+                    &mut h_recurrent,
+                    &mut l_recurrent,
+                    &shared_lm_head,
+                    &mut projections,
+                    token_frontend.as_ref(),
+                    &mut output,
+                )?;
             }
-        };
-        let ltm_alignment_writer_norm_reducer =
-            if ltm_alignment_controller.enabled() && token_frontend.is_some() {
-                let frontend = token_frontend
-                    .as_ref()
-                    .expect("frontend presence checked above");
-                Some(VulkanGradientL2NormReducer::new(
-                    &device,
-                    &[frontend.val_proj_weight_buffer().f32_capacity()],
-                )?)
-            } else {
-                None
+            if matches!(
+                training_precision_policy,
+                HierarchosTrainingPrecisionPolicy::Fp16StorageParity
+                    | HierarchosTrainingPrecisionPolicy::Fp16StorageFp16LmBackward
+            ) {
+                output.enable_native_fp16_lm_backward_compute(
+                    training_precision_policy
+                        == HierarchosTrainingPrecisionPolicy::Fp16StorageFp16LmBackward,
+                )?;
+            }
+            if training_precision_policy == HierarchosTrainingPrecisionPolicy::Fp16StorageFp16LmBackward
+            {
+                if native_fp16_backward_feature_enabled(
+                    HIERARCHOS_VULKAN_NATIVE_FP16_OUT_NORM_BACKWARD_ENV,
+                    true,
+                )? {
+                    output.enable_native_fp16_out_norm_backward_compute()?;
+                }
+                if native_fp16_backward_feature_enabled(
+                    HIERARCHOS_VULKAN_NATIVE_FP16_PROJECTION_BACKWARD_ENV,
+                    true,
+                )? {
+                    projections.enable_native_fp16_backward_compute()?;
+                }
+                if native_fp16_backward_feature_enabled(
+                    HIERARCHOS_VULKAN_NATIVE_FP16_LOW_RANK_BACKWARD_ENV,
+                    true,
+                )? {
+                    h_recurrent.enable_low_rank_native_fp16_backward_compute()?;
+                    l_recurrent.enable_low_rank_native_fp16_backward_compute()?;
+                    if native_fp16_backward_feature_enabled(
+                        HIERARCHOS_VULKAN_NATIVE_FP16_LOW_RANK_PARAMETER_GRAD_ENV,
+                        false,
+                    )? {
+                        let widen_product = native_fp16_backward_feature_enabled(
+                            HIERARCHOS_VULKAN_NATIVE_FP16_LOW_RANK_PARAMETER_GRAD_WIDEN_PRODUCT_ENV,
+                            false,
+                        )?;
+                        let compensated_operands = native_fp16_backward_feature_enabled(
+                            HIERARCHOS_VULKAN_NATIVE_FP16_LOW_RANK_PARAMETER_GRAD_COMPENSATED_ENV,
+                            false,
+                        )?;
+                        h_recurrent.enable_low_rank_native_fp16_parameter_grad_compute(
+                            widen_product,
+                            compensated_operands,
+                        )?;
+                        l_recurrent.enable_low_rank_native_fp16_parameter_grad_compute(
+                            widen_product,
+                            compensated_operands,
+                        )?;
+                    }
+                }
+                if native_fp16_backward_feature_enabled(
+                    HIERARCHOS_VULKAN_NATIVE_FP16_RECURRENT_PROJECTION_BACKWARD_ENV,
+                    false,
+                )? {
+                    h_recurrent.enable_projection_native_fp16_backward_compute()?;
+                    l_recurrent.enable_projection_native_fp16_backward_compute()?;
+                }
+            }
+
+            let training_working_set_plan = HierarchosTrainingWorkingSetPlan::full_graph_scratch(
+                h_vector_capacity,
+                h_state_capacity,
+                l_vector_capacity,
+                l_state_capacity,
+                context_capacity,
+                optimizer_transport_chunk_values,
+            )?;
+            let training_working_set_slots = training_working_set_plan.allocate_slots(&device)?;
+            let worker_l_input_clamped = training_working_set_plan
+                .bind("worker.l_input_clamped", &training_working_set_slots)?;
+            let worker_l_state_masked =
+                training_working_set_plan.bind("worker.l_state_masked", &training_working_set_slots)?;
+            let worker_grad_l_output_raw = training_working_set_plan
+                .bind("worker.l_output_adjoint", &training_working_set_slots)?;
+            let worker_grad_l_input_raw = training_working_set_plan
+                .bind("worker.l_input_adjoint", &training_working_set_slots)?;
+            let worker_grad_candidate_drift = training_working_set_plan
+                .bind("worker.drift_candidate", &training_working_set_slots)?;
+            let worker_grad_drift_passthrough = training_working_set_plan
+                .bind("worker.drift_passthrough", &training_working_set_slots)?;
+            let worker_grad_commitment_drift = training_working_set_plan
+                .bind("worker.drift_commitment", &training_working_set_slots)?;
+            let worker_grad_projected = training_working_set_plan
+                .bind("worker.drift_projected", &training_working_set_slots)?;
+            let worker_drift_seed_or_update = training_working_set_plan
+                .bind("worker.drift_from_update", &training_working_set_slots)?;
+            let worker_grad_drift_from_input = training_working_set_plan
+                .bind("worker.drift_from_input", &training_working_set_slots)?;
+            let h_clamped_output = training_working_set_plan
+                .bind("manager.h_clamped_output", &training_working_set_slots)?;
+            let h_grad_candidate_output_step = training_working_set_plan.bind(
+                "manager.h_candidate_output_step",
+                &training_working_set_slots,
+            )?;
+            let h_recurrent_grad = training_working_set_plan
+                .bind("manager.h_recurrent_adjoint", &training_working_set_slots)?;
+            let h_selected_state_grad = training_working_set_plan.bind(
+                "manager.h_selected_state_adjoint",
+                &training_working_set_slots,
+            )?;
+            let h_grad_candidate_state_step = training_working_set_plan.bind(
+                "manager.h_candidate_state_step",
+                &training_working_set_slots,
+            )?;
+            let h_vector_sum_scratch =
+                training_working_set_plan.bind("manager.vector_sum", &training_working_set_slots)?;
+            let h_state_grad_sum_scratch = training_working_set_plan
+                .bind("manager.state_grad_sum", &training_working_set_slots)?;
+            let worker_vector_sum_scratch =
+                training_working_set_plan.bind("worker.vector_sum", &training_working_set_slots)?;
+            let optimizer_nonfinite_flag = training_working_set_plan
+                .bind("optimizer.nonfinite_flag", &training_working_set_slots)?;
+            full_model_optimizer.bind_nonfinite_flag_buffer(optimizer_nonfinite_flag)?;
+            let optimizer_transport_upload_slots = [
+                "optimizer.transport_upload.0",
+                "optimizer.transport_upload.1",
+            ]
+            .into_iter()
+            .map(|name| training_working_set_plan.bind(name, &training_working_set_slots))
+            .collect::<Result<Vec<_>>>()?;
+            let optimizer_transport_scratch_slots = [
+                "optimizer.transport_scratch.0",
+                "optimizer.transport_scratch.1",
+            ]
+            .into_iter()
+            .map(|name| training_working_set_plan.bind(name, &training_working_set_slots))
+            .collect::<Result<Vec<_>>>()?;
+            let worker_grad_drift_history = (0..=max_l_recurrent_steps)
+                .map(|_| GpuBuffer::zeros_f32(&device, context_capacity))
+                .collect::<Result<Vec<_>>>()?;
+
+            let token_tape_profile_load =
+                if std::env::var_os(HIERARCHOS_TOKEN_TAPE_ONLINE_AUTOTUNE_DISABLE_ENV).is_some() {
+                    HierarchosTokenTapeProfileDatabase::load_default()
+                } else {
+                    HierarchosTokenTapeProfileDatabase::open_default_for_online()
+                };
+            let token_tape_profiles = match token_tape_profile_load {
+                Ok(database) => database,
+                Err(err) => {
+                    eprintln!(
+                        "Vulkan token-tape profile database load failed: {err:#}; using memory-only planning"
+                    );
+                    None
+                }
             };
-        let ltm_alignment_cost_sum_reducer = ltm_alignment_controller
-            .enabled()
-            .then(|| VulkanOrderedF32SumReducer::new(&device))
-            .transpose()?;
+            let ltm_alignment_writer_norm_reducer =
+                if ltm_alignment_controller.enabled() && token_frontend.is_some() {
+                    let frontend = token_frontend
+                        .as_ref()
+                        .expect("frontend presence checked above");
+                    Some(VulkanGradientL2NormReducer::new(
+                        &device,
+                        &[frontend.val_proj_weight_buffer().f32_capacity()],
+                    )?)
+                } else {
+                    None
+                };
+            let ltm_alignment_cost_sum_reducer = ltm_alignment_controller
+                .enabled()
+                .then(|| VulkanOrderedF32SumReducer::new(&device))
+                .transpose()?;
+            let resources = GraphTrainingResources {
+                output,
+                full_model_optimizer,
+                dynamic_loss_scale_control: VulkanDynamicLossScaleController::new(&device)?,
+                optimizer_transport_upload_slots,
+                optimizer_transport_scratch_slots,
+                ltm_alignment_device_control: VulkanLtmAlignmentController::new(&device)?,
+                ltm_alignment_cost_accum: GpuBuffer::zeros_f32(&device, max_batch)?,
+                ltm_alignment_cost_sum_reducer,
+                ltm_alignment_writer_norm_reducer,
+                h_to_context_grad: GpuBuffer::zeros_f32(&device, context_capacity)?,
+                h_halt_grad: GpuBuffer::zeros_f32(&device, max_batch)?,
+                h_depth_grad: GpuBuffer::zeros_f32(&device, max_batch)?,
+                h_recurrent_grad,
+                h_grad_clamped_output: GpuBuffer::zeros_f32(&device, h_vector_capacity)?,
+                h_grad_residual_with_feedback_raw: GpuBuffer::zeros_f32(&device, h_vector_capacity)?,
+                h_grad_input_accum: GpuBuffer::zeros_f32(&device, h_vector_capacity)?,
+                h_vector_sum_scratch,
+                h_grad_candidate_outputs: GpuBuffer::zeros_f32(&device, h_candidate_output_capacity)?,
+                h_grad_candidate_states: GpuBuffer::zeros_f32(&device, h_candidate_state_capacity)?,
+                h_grad_candidate_halt_logits: GpuBuffer::zeros_f32(&device, h_candidate_halt_capacity)?,
+                h_grad_candidate_output_step,
+                h_grad_candidate_state_step,
+                h_grad_candidate_halt_step: GpuBuffer::zeros_f32(&device, max_batch)?,
+                h_selected_state_grad,
+                h_state_grad_sum_scratch,
+                h_to_context_clamped_grad: GpuBuffer::zeros_f32(&device, context_capacity)?,
+                h_candidate_halt_probabilities_readback: GpuBuffer::zeros_host_f32(
+                    &device,
+                    h_candidate_halt_capacity,
+                )?,
+                h_selected_index_readback: GpuBuffer::zeros_host_f32(&device, max_batch)?,
+                h_executed_steps_readback: GpuBuffer::zeros_host_f32(&device, max_batch)?,
+                h_selected_output_readback: GpuBuffer::zeros_host_f32(&device, h_vector_capacity)?,
+                h_selected_state_readback: GpuBuffer::zeros_host_f32(&device, h_state_capacity)?,
+                context_drift_grad: GpuBuffer::zeros_f32(&device, context_capacity)?,
+                l_to_out_grad: GpuBuffer::zeros_f32(&device, context_capacity)?,
+                l_recurrent_grad: GpuBuffer::zeros_f32(&device, l_vector_capacity)?,
+                worker_grad_l_input_raw,
+                worker_grad_l_output_raw,
+                worker_grad_drift_history,
+                worker_grad_drift_from_input,
+                worker_grad_candidate_drift,
+                worker_grad_drift_passthrough,
+                worker_grad_commitment_drift,
+                worker_grad_projected,
+                worker_final_drift_grad: GpuBuffer::zeros_f32(&device, context_capacity)?,
+                worker_commitment_cost_grad: GpuBuffer::zeros_f32(&device, max_batch)?,
+                worker_grad_enc_step: GpuBuffer::zeros_f32(&device, context_capacity)?,
+                worker_grad_previous_step: GpuBuffer::zeros_f32(&device, context_capacity)?,
+                worker_grad_target_step: GpuBuffer::zeros_f32(&device, context_capacity)?,
+                worker_grad_enc_accum: GpuBuffer::zeros_f32(&device, context_capacity)?,
+                worker_grad_previous_accum: GpuBuffer::zeros_f32(&device, context_capacity)?,
+                worker_grad_target_accum: GpuBuffer::zeros_f32(&device, context_capacity)?,
+                worker_vector_sum_scratch,
+                worker_l_state_grad_candidate: GpuBuffer::zeros_f32(&device, l_state_capacity)?,
+                worker_l_state_grad_passthrough: GpuBuffer::zeros_f32(&device, l_state_capacity)?,
+                worker_l_state_grad_combined: GpuBuffer::zeros_f32(&device, l_state_capacity)?,
+                worker_l_final_state_grad: GpuBuffer::zeros_f32(&device, l_state_capacity)?,
+                worker_final_drift_readback: GpuBuffer::zeros_host_f32(&device, context_capacity)?,
+                worker_commitment_cost_readback: GpuBuffer::zeros_host_f32(&device, max_batch)?,
+                worker_effective_l_steps_readback: GpuBuffer::zeros_host_f32(&device, max_batch)?,
+                worker_grad_enc_readback: GpuBuffer::zeros_host_f32(&device, context_capacity)?,
+                worker_grad_previous_readback: GpuBuffer::zeros_host_f32(&device, context_capacity)?,
+                worker_grad_target_readback: GpuBuffer::zeros_host_f32(&device, context_capacity)?,
+                gradient_accumulate: vulkan::ComputeKernel::new_with_access(
+                    &device,
+                    GRADIENT_ACCUMULATE_SPV,
+                    &[
+                        vulkan::BindingAccess::ReadWrite,
+                        vulkan::BindingAccess::ReadOnly,
+                    ],
+                    std::mem::size_of::<LenPush>() as u32,
+                )?,
+                gradient_accumulate_scaled: vulkan::ComputeKernel::new_with_access(
+                    &device,
+                    GRADIENT_ACCUMULATE_SCALED_SPV,
+                    &[
+                        vulkan::BindingAccess::ReadWrite,
+                        vulkan::BindingAccess::ReadOnly,
+                    ],
+                    std::mem::size_of::<LenScalePush>() as u32,
+                )?,
+            };
+            (Some(Box::new(resources)), None, training_working_set_plan, token_tape_profiles,
+             worker_l_input_clamped, worker_l_state_masked, h_clamped_output,
+             worker_drift_seed_or_update)
+        };
         let graph = Self {
             device: device.clone(),
+            training: TrainingCapability(training),
+            inference_head,
             config,
             training_precision_policy,
             token_tape_profiles,
@@ -9311,19 +9532,11 @@ impl HierarchosTrainingGraph {
             context_drift,
             row_keep,
             worker_control,
-            output,
             token_frontend,
-            full_model_optimizer,
-            dynamic_loss_scale_control: VulkanDynamicLossScaleController::new(&device)?,
+            execution_mode,
             training_working_set_plan,
             optimizer_transport_chunk_values,
-            optimizer_transport_upload_slots,
-            optimizer_transport_scratch_slots,
             ltm_alignment_controller,
-            ltm_alignment_device_control: VulkanLtmAlignmentController::new(&device)?,
-            ltm_alignment_cost_accum: GpuBuffer::zeros_f32(&device, max_batch)?,
-            ltm_alignment_cost_sum_reducer,
-            ltm_alignment_writer_norm_reducer,
             ltm_alignment_readback_pending: false,
             pending_dynamic_loss_scale_observation: None,
             pending_dynamic_loss_scale_observation_wait: None,
@@ -9335,31 +9548,14 @@ impl HierarchosTrainingGraph {
             h_base_residual: GpuBuffer::zeros_f32(&device, h_vector_capacity)?,
             h_residual_with_feedback: GpuBuffer::zeros_f32(&device, h_vector_capacity)?,
             l_input_source: GpuBuffer::zeros_f32(&device, l_input_capacity)?,
-            h_to_context_grad: GpuBuffer::zeros_f32(&device, context_capacity)?,
-            h_halt_grad: GpuBuffer::zeros_f32(&device, max_batch)?,
-            h_depth_grad: GpuBuffer::zeros_f32(&device, max_batch)?,
-            h_recurrent_grad,
             h_initial_state_raw: GpuBuffer::zeros_f32(&device, h_state_capacity)?,
             h_initial_state_clamped: GpuBuffer::zeros_f32(&device, h_state_capacity)?,
             h_clamped_output,
-            h_grad_clamped_output: GpuBuffer::zeros_f32(&device, h_vector_capacity)?,
             h_residual_with_feedback_raw: GpuBuffer::zeros_f32(&device, h_vector_capacity)?,
-            h_grad_residual_with_feedback_raw: GpuBuffer::zeros_f32(&device, h_vector_capacity)?,
-            h_grad_input_accum: GpuBuffer::zeros_f32(&device, h_vector_capacity)?,
-            h_vector_sum_scratch,
             h_candidate_outputs: GpuBuffer::zeros_f32(&device, h_candidate_output_capacity)?,
             h_candidate_states: GpuBuffer::zeros_f32(&device, h_candidate_state_capacity)?,
             h_candidate_halt_logits: GpuBuffer::zeros_f32(&device, h_candidate_halt_capacity)?,
-            h_grad_candidate_outputs: GpuBuffer::zeros_f32(&device, h_candidate_output_capacity)?,
-            h_grad_candidate_states: GpuBuffer::zeros_f32(&device, h_candidate_state_capacity)?,
-            h_grad_candidate_halt_logits: GpuBuffer::zeros_f32(&device, h_candidate_halt_capacity)?,
-            h_grad_candidate_output_step,
-            h_grad_candidate_state_step,
-            h_grad_candidate_halt_step: GpuBuffer::zeros_f32(&device, max_batch)?,
-            h_selected_state_grad,
-            h_state_grad_sum_scratch,
             h_to_context_clamped_output: GpuBuffer::zeros_f32(&device, context_capacity)?,
-            h_to_context_clamped_grad: GpuBuffer::zeros_f32(&device, context_capacity)?,
             h_candidate_halt_probabilities: GpuBuffer::zeros_f32(
                 &device,
                 h_candidate_halt_capacity,
@@ -9368,23 +9564,10 @@ impl HierarchosTrainingGraph {
             h_executed_steps: GpuBuffer::zeros_f32(&device, max_batch)?,
             h_selected_output: GpuBuffer::zeros_f32(&device, h_vector_capacity)?,
             h_selected_state: GpuBuffer::zeros_f32(&device, h_state_capacity)?,
-            h_candidate_halt_probabilities_readback: GpuBuffer::zeros_host_f32(
-                &device,
-                h_candidate_halt_capacity,
-            )?,
-            h_selected_index_readback: GpuBuffer::zeros_host_f32(&device, max_batch)?,
-            h_executed_steps_readback: GpuBuffer::zeros_host_f32(&device, max_batch)?,
-            h_selected_output_readback: GpuBuffer::zeros_host_f32(&device, h_vector_capacity)?,
-            h_selected_state_readback: GpuBuffer::zeros_host_f32(&device, h_state_capacity)?,
-            context_drift_grad: GpuBuffer::zeros_f32(&device, context_capacity)?,
-            l_to_out_grad: GpuBuffer::zeros_f32(&device, context_capacity)?,
-            l_recurrent_grad: GpuBuffer::zeros_f32(&device, l_vector_capacity)?,
             l_initial_state_raw: GpuBuffer::zeros_f32(&device, l_state_capacity)?,
             l_initial_state_clamped: GpuBuffer::zeros_f32(&device, l_state_capacity)?,
             worker_l_input_clamped,
             worker_l_output_clamped: GpuBuffer::zeros_f32(&device, l_vector_capacity)?,
-            worker_grad_l_input_raw,
-            worker_grad_l_output_raw,
             final_pre_norm_hidden_raw: GpuBuffer::zeros_f32(&device, context_capacity)?,
             final_pre_norm_hidden: GpuBuffer::zeros_f32(&device, context_capacity)?,
             worker_previous_context: GpuBuffer::zeros_f32(&device, context_capacity)?,
@@ -9393,41 +9576,16 @@ impl HierarchosTrainingGraph {
             worker_drift_history,
             worker_candidate_drift_history,
             worker_active_history,
-            worker_grad_drift_history,
-            worker_grad_drift_from_update,
-            worker_grad_drift_from_input,
-            worker_grad_candidate_drift,
-            worker_grad_drift_passthrough,
-            worker_grad_commitment_drift,
-            worker_grad_projected,
-            worker_final_drift_grad: GpuBuffer::zeros_f32(&device, context_capacity)?,
+            worker_drift_seed_or_update,
             worker_commitment_cost_sum: GpuBuffer::zeros_f32(&device, max_batch)?,
             worker_commitment_cost_count: GpuBuffer::zeros_f32(&device, max_batch)?,
             worker_commitment_cost: GpuBuffer::zeros_f32(&device, max_batch)?,
-            worker_commitment_cost_grad: GpuBuffer::zeros_f32(&device, max_batch)?,
             worker_effective_l_steps: GpuBuffer::zeros_f32(&device, max_batch)?,
-            worker_grad_enc_step: GpuBuffer::zeros_f32(&device, context_capacity)?,
-            worker_grad_previous_step: GpuBuffer::zeros_f32(&device, context_capacity)?,
-            worker_grad_target_step: GpuBuffer::zeros_f32(&device, context_capacity)?,
-            worker_grad_enc_accum: GpuBuffer::zeros_f32(&device, context_capacity)?,
-            worker_grad_previous_accum: GpuBuffer::zeros_f32(&device, context_capacity)?,
-            worker_grad_target_accum: GpuBuffer::zeros_f32(&device, context_capacity)?,
-            worker_vector_sum_scratch,
             worker_l_state_masked,
-            worker_l_state_grad_candidate: GpuBuffer::zeros_f32(&device, l_state_capacity)?,
-            worker_l_state_grad_passthrough: GpuBuffer::zeros_f32(&device, l_state_capacity)?,
-            worker_l_state_grad_combined: GpuBuffer::zeros_f32(&device, l_state_capacity)?,
-            worker_l_final_state_grad: GpuBuffer::zeros_f32(&device, l_state_capacity)?,
             token_h_state_masked: GpuBuffer::zeros_f32(&device, h_state_capacity)?,
             token_l_state_masked: GpuBuffer::zeros_f32(&device, l_state_capacity)?,
             token_previous_context_masked: GpuBuffer::zeros_f32(&device, context_capacity)?,
             token_target_context_masked: GpuBuffer::zeros_f32(&device, context_capacity)?,
-            worker_final_drift_readback: GpuBuffer::zeros_host_f32(&device, context_capacity)?,
-            worker_commitment_cost_readback: GpuBuffer::zeros_host_f32(&device, max_batch)?,
-            worker_effective_l_steps_readback: GpuBuffer::zeros_host_f32(&device, max_batch)?,
-            worker_grad_enc_readback: GpuBuffer::zeros_host_f32(&device, context_capacity)?,
-            worker_grad_previous_readback: GpuBuffer::zeros_host_f32(&device, context_capacity)?,
-            worker_grad_target_readback: GpuBuffer::zeros_host_f32(&device, context_capacity)?,
             vector_add: vulkan::ComputeKernel::new_with_access(
                 &device,
                 VECTOR_ADD_SPV,
@@ -9449,24 +9607,6 @@ impl HierarchosTrainingGraph {
                 ],
                 std::mem::size_of::<LenPush>() as u32,
             )?,
-            gradient_accumulate: vulkan::ComputeKernel::new_with_access(
-                &device,
-                GRADIENT_ACCUMULATE_SPV,
-                &[
-                    vulkan::BindingAccess::ReadWrite,
-                    vulkan::BindingAccess::ReadOnly,
-                ],
-                std::mem::size_of::<LenPush>() as u32,
-            )?,
-            gradient_accumulate_scaled: vulkan::ComputeKernel::new_with_access(
-                &device,
-                GRADIENT_ACCUMULATE_SCALED_SPV,
-                &[
-                    vulkan::BindingAccess::ReadWrite,
-                    vulkan::BindingAccess::ReadOnly,
-                ],
-                std::mem::size_of::<LenScalePush>() as u32,
-            )?,
             opaque_external_gradient_transports: Vec::new(),
             worker_drift_fanin_fusion: std::env::var_os(
                 "HIERARCHOS_VULKAN_DISABLE_WORKER_DRIFT_FANIN_FUSION",
@@ -9486,25 +9626,24 @@ impl HierarchosTrainingGraph {
             .l_recurrent
             .shared_lm_head()
             .is_some_and(|parameter| self.shared_lm_head.shares_identity_with(&parameter));
-        let output_identity = self
-            .shared_lm_head
-            .shares_identity_with(&self.output.shared_lm_head());
+        let output = self.training.0.as_deref().map(|t| &t.output);
+        let output_identity = match (&self.inference_head, output) {
+            (Some(head), None) => self.shared_lm_head.shares_identity_with(&head.lm_head),
+            (None, Some(trainer)) => self.shared_lm_head.shares_identity_with(&trainer.shared_lm_head()),
+            _ => false,
+        };
         HierarchosTrainingGraphSummary {
+            execution_mode: self.execution_mode,
+            optimizer_state_allocated: self.optimizer_state_allocated(),
             device: self.device.name().to_string(),
             mixed_precision_capabilities: self.device.mixed_precision_capabilities(),
             training_precision_policy: self.training_precision_policy,
-            lm_head_execution_arm: self.output.lm_execution_arm(),
-            lm_head_weight_grad_topology: self.output.lm_weight_grad_topology(),
-            lm_head_fused_adjoint_topology: self.output.lm_fused_adjoint_topology_label(),
-            lm_head_native_fp16_backward_compute_active: self
-                .output
-                .native_fp16_lm_backward_compute_active(),
-            lm_head_native_fp16_input_grad_compute_active: self
-                .output
-                .native_fp16_lm_input_grad_compute_active(),
-            out_norm_native_fp16_backward_compute_active: self
-                .output
-                .native_fp16_out_norm_backward_compute_active(),
+            lm_head_execution_arm: output.map_or(crate::HierarchosLmExecutionArm::Fp32, |h| h.lm_execution_arm()),
+            lm_head_weight_grad_topology: output.and_then(|h| h.lm_weight_grad_topology()),
+            lm_head_fused_adjoint_topology: output.and_then(|h| h.lm_fused_adjoint_topology_label()),
+            lm_head_native_fp16_backward_compute_active: output.is_some_and(|h| h.native_fp16_lm_backward_compute_active()),
+            lm_head_native_fp16_input_grad_compute_active: output.is_some_and(|h| h.native_fp16_lm_input_grad_compute_active()),
+            out_norm_native_fp16_backward_compute_active: output.is_some_and(|h| h.native_fp16_out_norm_backward_compute_active()),
             h_low_rank_fp16_parameter_storage_active: self
                 .h_recurrent
                 .low_rank_fp16_parameter_storage_active(),
@@ -9574,6 +9713,38 @@ impl HierarchosTrainingGraph {
         self.training_precision_policy
     }
 
+    /// Resource policy this graph was constructed with.
+    pub fn execution_mode(&self) -> HierarchosGraphExecutionMode {
+        self.execution_mode
+    }
+
+    #[cfg(target_os = "android")]
+    pub fn enable_experimental_host_order_frontend(&mut self) -> Result<()> {
+        if self.inference_head.is_none() { bail!("host-order frontend requires FP32 inference"); }
+        self.token_frontend.as_mut().context("missing token frontend")?.enable_host_order_projection()
+    }
+
+    #[cfg(target_os = "android")]
+    pub fn enable_portable_device_projection(&mut self) -> Result<()> {
+        self.inference_head.as_mut().context("requires inference graph")?
+            .enable_portable_dot(&self.device)
+    }
+
+    pub fn device_head_available(&self) -> bool {
+        self.device.supports_storage_buffer_bindings(8)
+    }
+
+    pub fn optimizer_state_allocated(&self) -> bool {
+        self.shared_lm_head.training_state_bytes().map_or(true, |bytes| bytes != 0)
+            || self.training.0.as_deref().is_some_and(|t| t.full_model_optimizer.tensor_count() != 0)
+            || self.h_recurrent.has_optimizer() || self.l_recurrent.has_optimizer()
+            || self.projections.optimizer.is_some()
+    }
+
+    fn require_training(&self) -> Result<()> {
+        self.training.read().map(|_| ())
+    }
+
     /// Freeze every optimizer slot except tensors selected by canonical-name
     /// prefix. The full Vulkan forward/backward graph still executes so frozen
     /// parameters participate normally in inference and gradient propagation;
@@ -9583,7 +9754,8 @@ impl HierarchosTrainingGraph {
         &mut self,
         prefixes: &[String],
     ) -> Result<(usize, usize)> {
-        self.full_model_optimizer
+        self.require_training()?;
+        self.training.write()?.full_model_optimizer
             .set_active_parameter_prefixes(prefixes)
     }
 
@@ -9612,6 +9784,7 @@ impl HierarchosTrainingGraph {
     /// automatic tape scheduler. This is useful for a long-running process that
     /// collects fresh profiles after the graph was constructed.
     pub fn load_token_tape_profiles(&mut self, path: impl AsRef<Path>) -> Result<usize> {
+        self.require_training()?;
         let database = HierarchosTokenTapeProfileDatabase::load(path)?;
         let observation_count = database.observation_count();
         self.token_tape_profiles = Some(database);
@@ -12240,6 +12413,25 @@ impl HierarchosTrainingGraph {
         self.shared_lm_head.clone()
     }
 
+    /// Packed state geometry of one batch row for the running-state APIs.
+    pub fn running_state_geometry(&self, batch: usize) -> Result<(usize, usize, usize)> {
+        if batch == 0 {
+            bail!("running-state batch must be positive");
+        }
+        let h = batch
+            .checked_mul(self.config.h_hidden)
+            .and_then(|value| value.checked_mul(self.h_recurrent.state_size()))
+            .context("running-state H packed length overflow")?;
+        let l = batch
+            .checked_mul(self.config.l_hidden)
+            .and_then(|value| value.checked_mul(self.l_recurrent.state_size()))
+            .context("running-state L packed length overflow")?;
+        let context = batch
+            .checked_mul(self.config.context_dim)
+            .context("running-state context length overflow")?;
+        Ok((h, l, context))
+    }
+
     /// Allocate the rolling H/L state boundary once and seed it from the host.
     /// Subsequent token ownership is expected to use device-to-device copies;
     /// this upload is the sequence-start boundary rather than a per-token seam.
@@ -12249,6 +12441,7 @@ impl HierarchosTrainingGraph {
         h_initial_packed_state: &[f32],
         l_initial_packed_state: &[f32],
     ) -> Result<HierarchosSequenceStateArena> {
+        self.require_training()?;
         if batch == 0 {
             bail!("sequence-state batch must be positive");
         }
@@ -12368,16 +12561,6 @@ impl HierarchosTrainingGraph {
         let target_context_states = (0..=capacity)
             .map(|_| GpuBuffer::zeros_f32(&self.device, context_len))
             .collect::<Result<Vec<_>>>()?;
-        let previous_context_adjoints = (0..=capacity)
-            .map(|_| GpuBuffer::zeros_f32(&self.device, context_len))
-            .collect::<Result<Vec<_>>>()?;
-        let target_context_adjoints = (0..=capacity)
-            .map(|_| GpuBuffer::zeros_f32(&self.device, context_len))
-            .collect::<Result<Vec<_>>>()?;
-        let token_active_rows = (0..capacity)
-            .map(|_| GpuBuffer::zeros_f32(&self.device, batch))
-            .collect::<Result<Vec<_>>>()?;
-
         let mut controls = Vec::with_capacity(capacity);
         for _ in 0..capacity {
             let worker_active_history = (0..=self.config.max_l_steps)
@@ -12390,7 +12573,7 @@ impl HierarchosTrainingGraph {
                 worker_active_history,
             });
         }
-        let loss_readbacks = (0..capacity)
+        let loss_readbacks = (0..if self.training.available() { capacity } else { 0 })
             .map(|_| GpuBuffer::zeros_host_f32(&self.device, batch))
             .collect::<Result<Vec<_>>>()?;
         let rosa_prediction_ids = (0..capacity)
@@ -12400,6 +12583,55 @@ impl HierarchosTrainingGraph {
             .map(|_| GpuBuffer::zeros_u32(&self.device, batch))
             .collect::<Result<Vec<_>>>()?;
 
+        let reverse = if self.training.available() {
+            let previous_context_adjoints = (0..=capacity)
+                .map(|_| GpuBuffer::zeros_f32(&self.device, context_len))
+                .collect::<Result<Vec<_>>>()?;
+            let target_context_adjoints = (0..=capacity)
+                .map(|_| GpuBuffer::zeros_f32(&self.device, context_len))
+                .collect::<Result<Vec<_>>>()?;
+            let token_active_rows = (0..capacity)
+                .map(|_| GpuBuffer::zeros_f32(&self.device, batch))
+                .collect::<Result<Vec<_>>>()?;
+
+            Some(Box::new(TokenReverseTape {
+                previous_context_adjoints,
+                target_context_adjoints,
+                token_active_rows,
+                h_adjoint: GpuBuffer::zeros_f32(&self.device, h_state_len)?,
+                l_adjoint: GpuBuffer::zeros_f32(&self.device, l_state_len)?,
+                h_future_grad_candidate: GpuBuffer::zeros_f32(&self.device, h_state_len)?,
+                h_future_grad_passthrough: GpuBuffer::zeros_f32(&self.device, h_state_len)?,
+                l_future_grad_candidate: GpuBuffer::zeros_f32(&self.device, l_state_len)?,
+                l_future_grad_passthrough: GpuBuffer::zeros_f32(&self.device, l_state_len)?,
+                h_initial_grad_candidate: GpuBuffer::zeros_f32(&self.device, h_state_len)?,
+                l_initial_grad_candidate: GpuBuffer::zeros_f32(&self.device, l_state_len)?,
+                previous_context_future_grad_candidate: GpuBuffer::zeros_f32(
+                    &self.device,
+                    context_len,
+                )?,
+                previous_context_future_grad_passthrough: GpuBuffer::zeros_f32(
+                    &self.device,
+                    context_len,
+                )?,
+                target_context_future_grad_candidate: GpuBuffer::zeros_f32(&self.device, context_len)?,
+                target_context_future_grad_passthrough: GpuBuffer::zeros_f32(
+                    &self.device,
+                    context_len,
+                )?,
+                previous_context_initial_grad_candidate: GpuBuffer::zeros_f32(
+                    &self.device,
+                    context_len,
+                )?,
+                target_context_initial_grad_candidate: GpuBuffer::zeros_f32(&self.device, context_len)?,
+                h_final_state_readback: GpuBuffer::zeros_host_f32(&self.device, h_state_len)?,
+                l_final_state_readback: GpuBuffer::zeros_host_f32(&self.device, l_state_len)?,
+                previous_context_final_readback: GpuBuffer::zeros_host_f32(&self.device, context_len)?,
+                target_context_final_readback: GpuBuffer::zeros_host_f32(&self.device, context_len)?,
+                h_initial_adjoint_readback: GpuBuffer::zeros_host_f32(&self.device, h_state_len)?,
+                l_initial_adjoint_readback: GpuBuffer::zeros_host_f32(&self.device, l_state_len)?,
+            }))
+        } else { None };
         Ok(HierarchosTokenTape {
             batch,
             capacity,
@@ -12411,45 +12643,11 @@ impl HierarchosTrainingGraph {
             l_states,
             previous_context_states,
             target_context_states,
-            previous_context_adjoints,
-            target_context_adjoints,
-            token_active_rows,
             controls,
             rosa_prediction_ids,
             rosa_prediction_valid,
             loss_readbacks,
-            h_adjoint: GpuBuffer::zeros_f32(&self.device, h_state_len)?,
-            l_adjoint: GpuBuffer::zeros_f32(&self.device, l_state_len)?,
-            h_future_grad_candidate: GpuBuffer::zeros_f32(&self.device, h_state_len)?,
-            h_future_grad_passthrough: GpuBuffer::zeros_f32(&self.device, h_state_len)?,
-            l_future_grad_candidate: GpuBuffer::zeros_f32(&self.device, l_state_len)?,
-            l_future_grad_passthrough: GpuBuffer::zeros_f32(&self.device, l_state_len)?,
-            h_initial_grad_candidate: GpuBuffer::zeros_f32(&self.device, h_state_len)?,
-            l_initial_grad_candidate: GpuBuffer::zeros_f32(&self.device, l_state_len)?,
-            previous_context_future_grad_candidate: GpuBuffer::zeros_f32(
-                &self.device,
-                context_len,
-            )?,
-            previous_context_future_grad_passthrough: GpuBuffer::zeros_f32(
-                &self.device,
-                context_len,
-            )?,
-            target_context_future_grad_candidate: GpuBuffer::zeros_f32(&self.device, context_len)?,
-            target_context_future_grad_passthrough: GpuBuffer::zeros_f32(
-                &self.device,
-                context_len,
-            )?,
-            previous_context_initial_grad_candidate: GpuBuffer::zeros_f32(
-                &self.device,
-                context_len,
-            )?,
-            target_context_initial_grad_candidate: GpuBuffer::zeros_f32(&self.device, context_len)?,
-            h_final_state_readback: GpuBuffer::zeros_host_f32(&self.device, h_state_len)?,
-            l_final_state_readback: GpuBuffer::zeros_host_f32(&self.device, l_state_len)?,
-            previous_context_final_readback: GpuBuffer::zeros_host_f32(&self.device, context_len)?,
-            target_context_final_readback: GpuBuffer::zeros_host_f32(&self.device, context_len)?,
-            h_initial_adjoint_readback: GpuBuffer::zeros_host_f32(&self.device, h_state_len)?,
-            l_initial_adjoint_readback: GpuBuffer::zeros_host_f32(&self.device, l_state_len)?,
+            reverse,
         })
     }
 
@@ -12681,6 +12879,7 @@ impl HierarchosTrainingGraph {
         final_l_packed_state_adjoint: Option<&[f32]>,
         hyper: AdamWHyperParams,
     ) -> Result<HierarchosTokenTapeTrainResult> {
+        self.require_training()?;
         self.train_token_tape_with_normalization(
             tape,
             steps,
@@ -12711,6 +12910,8 @@ impl HierarchosTrainingGraph {
         hyper: AdamWHyperParams,
         normalization: HierarchosSequenceGradientNormalization,
     ) -> Result<HierarchosTokenTapeTrainResult> {
+        tape.reverse()?;
+        self.require_training()?;
         hyper.validate()?;
         if steps.is_empty() {
             bail!("token tape requires at least one token");
@@ -12790,12 +12991,12 @@ impl HierarchosTrainingGraph {
             let h_future_state_adjoint = if reverse_rank == 0 {
                 final_h_packed_state_adjoint.map(PackedStateSource::Host)
             } else {
-                Some(PackedStateSource::Device(&tape.h_adjoint))
+                Some(PackedStateSource::Device(&tape.reverse()?.h_adjoint))
             };
             let l_future_state_adjoint = if reverse_rank == 0 {
                 final_l_packed_state_adjoint.map(PackedStateSource::Host)
             } else {
-                Some(PackedStateSource::Device(&tape.l_adjoint))
+                Some(PackedStateSource::Device(&tape.reverse()?.l_adjoint))
             };
             let boundary = WorkerRefinementDeviceBoundary {
                 h_initial_state: PackedStateSource::Device(&tape.h_states[token_index]),
@@ -12803,8 +13004,8 @@ impl HierarchosTrainingGraph {
                 h_future_state_adjoint,
                 l_future_state_adjoint,
                 checkpoint: None,
-                h_initial_state_adjoint_out: Some(&tape.h_adjoint),
-                l_initial_state_adjoint_out: Some(&tape.l_adjoint),
+                h_initial_state_adjoint_out: Some(&tape.reverse()?.h_adjoint),
+                l_initial_state_adjoint_out: Some(&tape.reverse()?.l_adjoint),
                 sequence_context: None,
             };
             let update_mode = if steps.len() == 1 {
@@ -12839,7 +13040,7 @@ impl HierarchosTrainingGraph {
         commands.submit()?;
         tape.len = steps.len();
         let optimizer = optimizer.context("token tape produced no optimizer result")?;
-        self.output.finalize_external_optimizer_step(optimizer.step);
+        self.training.write()?.output.finalize_external_optimizer_step(optimizer.step);
         let (losses, language_loss) = read_token_tape_losses(
             &tape.loss_readbacks[..steps.len()],
             tape.batch,
@@ -12851,15 +13052,13 @@ impl HierarchosTrainingGraph {
             losses,
             language_loss,
             controls,
-            final_h_packed_state: tape.h_final_state_readback.read_f32(tape.h_state_len)?,
-            final_l_packed_state: tape.l_final_state_readback.read_f32(tape.l_state_len)?,
+            final_h_packed_state: tape.reverse()?.h_final_state_readback.read_f32(tape.h_state_len)?,
+            final_l_packed_state: tape.reverse()?.l_final_state_readback.read_f32(tape.l_state_len)?,
             final_previous_context: None,
             final_target_context: None,
-            grad_initial_h_packed_state: tape
-                .h_initial_adjoint_readback
+            grad_initial_h_packed_state: tape.reverse()?.h_initial_adjoint_readback
                 .read_f32(tape.h_state_len)?,
-            grad_initial_l_packed_state: tape
-                .l_initial_adjoint_readback
+            grad_initial_l_packed_state: tape.reverse()?.l_initial_adjoint_readback
                 .read_f32(tape.l_state_len)?,
             full_model_optimizer: optimizer,
             queue_submissions: 1,
@@ -12887,6 +13086,7 @@ impl HierarchosTrainingGraph {
         objective: HierarchosLabeledSequenceObjective,
         hyper: AdamWHyperParams,
     ) -> Result<HierarchosTokenTapeTrainResult> {
+        self.require_training()?;
         self.train_raw_token_labeled_sequence_with_update_mode(
             tape,
             input,
@@ -12910,6 +13110,7 @@ impl HierarchosTrainingGraph {
         hyper: AdamWHyperParams,
         accumulation_mode: HierarchosTokenTapeUpdateMode,
     ) -> Result<HierarchosTokenTapeTrainResult> {
+        self.require_training()?;
         self.train_raw_token_labeled_sequence_with_source_scale(
             tape,
             input,
@@ -12919,6 +13120,278 @@ impl HierarchosTrainingGraph {
             1.0,
             false,
         )
+    }
+
+    /// Inference-only forward sweep over the shared coherent-v9 graph.
+    ///
+    /// This reuses the exact forward recording path that training executes
+    /// before reverse-mode replay: raw-token frontend (ROSA/LTM read), hard-ACT
+    /// manager, worker refinement, context recurrence and out-norm input
+    /// assembly. It records no backward kernel, no optimizer step and no
+    /// gradient buffer write. The final pre-norm hidden state of the last
+    /// token is returned together with the recurrent, context, LTM and ROSA
+    /// state needed to continue the sequence on a later call.
+    pub fn forward_raw_token_labeled_sequence(
+        &mut self,
+        tape: &mut HierarchosTokenTape,
+        input: &HierarchosRawTokenLabeledSequenceInput<'_>,
+    ) -> Result<HierarchosForwardOutput> {
+        self.forward_raw_token_labeled_sequence_impl(tape, input, true, false)
+    }
+
+    /// Forward sweep that keeps the final pre-norm hidden state on the device.
+    ///
+    /// The returned `pre_norm_hidden` is empty and the state is consumed by
+    /// [`Self::device_logits_from_final_hidden`] instead, so a device-resident
+    /// output head never pays a hidden-state host round trip.
+    pub fn forward_raw_token_labeled_sequence_keeping_hidden(
+        &mut self,
+        tape: &mut HierarchosTokenTape,
+        input: &HierarchosRawTokenLabeledSequenceInput<'_>,
+    ) -> Result<HierarchosForwardOutput> {
+        self.forward_raw_token_labeled_sequence_impl(tape, input, false, false)
+    }
+
+    /// Read back only the last token's diagnostics before any scratch is reused.
+    pub fn forward_raw_token_captured(
+        &mut self, tape: &mut HierarchosTokenTape,
+        input: &HierarchosRawTokenLabeledSequenceInput<'_>, read_hidden: bool,
+    ) -> Result<HierarchosForwardOutput> {
+        self.forward_raw_token_labeled_sequence_impl(tape, input, read_hidden, true)
+    }
+
+    fn forward_raw_token_labeled_sequence_impl(
+        &mut self,
+        tape: &mut HierarchosTokenTape,
+        input: &HierarchosRawTokenLabeledSequenceInput<'_>,
+        read_hidden: bool,
+        capture: bool,
+    ) -> Result<HierarchosForwardOutput> {
+        if self.training.available() != tape.reverse.is_some() {
+            bail!("token tape and graph capabilities differ");
+        }
+        let zero_objective = HierarchosLabeledSequenceObjective {
+            z_loss_weight: 0.0,
+            ponder_loss_weight: 0.0,
+            commitment_loss_weight: 0.0,
+            max_ce_loss_for_backward: 0.0,
+            max_ponder_cost_for_backward: 0.0,
+            max_commitment_cost_for_backward: 0.0,
+        };
+        let prepared = self.prepare_raw_token_labeled_sequence(tape.batch, input, zero_objective)?;
+        let owned_steps = prepared.steps;
+        let steps = owned_steps
+            .iter()
+            .map(OwnedLabeledRawTokenTapeStep::as_raw_step)
+            .collect::<Vec<_>>();
+        if steps.is_empty() || steps.len() > tape.capacity {
+            bail!(
+                "forward tape requires 1..={} tokens; got {}",
+                tape.capacity,
+                steps.len()
+            );
+        }
+        let expected_h_state_len = tape
+            .batch
+            .checked_mul(self.config.h_hidden)
+            .and_then(|value| value.checked_mul(self.h_recurrent.state_size()))
+            .context("forward tape H shape overflow")?;
+        let expected_l_state_len = tape
+            .batch
+            .checked_mul(self.config.l_hidden)
+            .and_then(|value| value.checked_mul(self.l_recurrent.state_size()))
+            .context("forward tape L shape overflow")?;
+        if tape.h_state_len != expected_h_state_len || tape.l_state_len != expected_l_state_len {
+            bail!("forward tape shape does not match this graph");
+        }
+        let context_len = tape
+            .batch
+            .checked_mul(self.config.context_dim)
+            .context("forward tape context shape overflow")?;
+        validate_f32_input(
+            "forward initial previous_context",
+            input.initial_previous_context,
+            context_len,
+        )?;
+        validate_f32_input(
+            "forward initial target_context",
+            input.initial_target_context,
+            context_len,
+        )?;
+
+        let mut commands = vulkan::ComputeBatch::new_with_persistent_upload_arena(
+            &self.device,
+            Arc::clone(&tape.upload_arena),
+        )?;
+        commands.upload_f32(&tape.previous_context_states[0], input.initial_previous_context)?;
+        commands.upload_f32(&tape.target_context_states[0], input.initial_target_context)?;
+        let hyper = AdamWHyperParams {
+            lr: 1.0e-4,
+            ..Default::default()
+        };
+        for (token_index, step) in steps.iter().enumerate() {
+            let input = raw_token_tape_worker_input(tape.batch, step);
+            let control = &tape.controls[token_index];
+            let boundary = WorkerRefinementDeviceBoundary {
+                h_initial_state: PackedStateSource::Device(&tape.h_states[token_index]),
+                l_initial_state: PackedStateSource::Device(&tape.l_states[token_index]),
+                h_future_state_adjoint: None,
+                l_future_state_adjoint: None,
+                checkpoint: Some(WorkerRefinementCheckpointSink {
+                    h_committed_state: &tape.h_states[token_index + 1],
+                    l_committed_state: &tape.l_states[token_index + 1],
+                    h_selected_index: &control.h_selected_index,
+                    h_executed_steps: &control.h_executed_steps,
+                    worker_effective_l_steps: &control.worker_effective_l_steps,
+                    worker_active_history: &control.worker_active_history,
+                }),
+                h_initial_state_adjoint_out: None,
+                l_initial_state_adjoint_out: None,
+                sequence_context: Some(SequenceContextDeviceBoundary {
+                    previous_context: &tape.previous_context_states[token_index],
+                    target_context: &tape.target_context_states[token_index],
+                    next_previous_context: Some(&tape.previous_context_states[token_index + 1]),
+                    next_target_context: Some(&tape.target_context_states[token_index + 1]),
+                    future_previous_context_adjoint: None,
+                    future_target_context_adjoint: None,
+                    previous_context_adjoint_out: None,
+                    target_context_adjoint_out: None,
+                    manager_step: step.ltm_value_alignment_position
+                        % self.config.h_stride as u64
+                        == 0,
+                    z_loss_weight: 0.0,
+                }),
+            };
+            let frontend = RawTokenFrontendBatchInput {
+                memory: HierarchosTokenMemoryFrontendInput {
+                    token_ids: step.token_ids,
+                    prev_context: step.previous_context,
+                },
+                device_previous_context: Some(&tape.previous_context_states[token_index]),
+                device_auxiliary_grad_mask: None,
+                mode: RawTokenFrontendMode::Advance {
+                    reset_lanes: step.rosa_reset_lanes,
+                    active_lanes: step.pytorch_tbptt_token_mask,
+                    checkpoint: Some(RawTokenFrontendCheckpointSink {
+                        prediction_ids: &tape.rosa_prediction_ids[token_index],
+                        valid: &tape.rosa_prediction_valid[token_index],
+                    }),
+                },
+                ltm_value_alignment_position: step.ltm_value_alignment_position,
+                ltm_value_alignment_mask: step.ltm_value_alignment_mask,
+                ltm_value_alignment_grad: step.ltm_value_alignment_grad,
+                pytorch_tbptt_ltm_weighting: false,
+                ltm_value_alignment_loss_scale: 1.0,
+                ltm_value_alignment_loss_normalizer: 1.0,
+                ltm_value_alignment_controller_scale: 1.0,
+                loss_source_scale: 1.0,
+                ce_objective_source_scale: 1.0,
+                source_scaled_backward_domain: false,
+            };
+            // Inference materializes the pre-norm row without recording loss.
+            self.record_raw_worker_refinement_checkpoint_forward_with_loss_preflight(
+                &mut commands,
+                &input,
+                hyper,
+                boundary,
+                frontend,
+                tape.loss_readbacks.get(token_index),
+            )?;
+        }
+        tape.len = steps.len();
+        let mut snapshots = Vec::new();
+        if capture {
+            let frontend = self.token_frontend.as_ref().context("missing frontend")?;
+            let names = ["mac_input", "in_proj.weight", "in_proj.bias", "in_proj", "gelu"];
+            for (name, (source, len)) in names.into_iter().zip(frontend.projection_tensors(tape.batch)?) {
+                if len > 1_048_576 { bail!("projection exceeds diagnostic budget"); }
+                let buffer = GpuBuffer::zeros_host_f32(&self.device, len)?;
+                commands.readback_f32(source, &buffer, len)?;
+                snapshots.push((name, buffer, len));
+            }
+        }
+        let hidden_readback = read_hidden
+            .then(|| GpuBuffer::zeros_host_f32(&self.device, context_len))
+            .transpose()?;
+        let h_readback = GpuBuffer::zeros_host_f32(&self.device, tape.h_state_len)?;
+        let l_readback = GpuBuffer::zeros_host_f32(&self.device, tape.l_state_len)?;
+        let previous_context_readback = GpuBuffer::zeros_host_f32(&self.device, context_len)?;
+        let target_context_readback = GpuBuffer::zeros_host_f32(&self.device, context_len)?;
+        if let Some(readback) = &hidden_readback {
+            commands.readback_f32(&self.final_pre_norm_hidden, readback, context_len)?;
+        }
+        commands.readback_f32(
+            &tape.h_states[steps.len()],
+            &h_readback,
+            tape.h_state_len,
+        )?;
+        commands.readback_f32(
+            &tape.l_states[steps.len()],
+            &l_readback,
+            tape.l_state_len,
+        )?;
+        commands.readback_f32(
+            &tape.previous_context_states[steps.len()],
+            &previous_context_readback,
+            context_len,
+        )?;
+        commands.readback_f32(
+            &tape.target_context_states[steps.len()],
+            &target_context_readback,
+            context_len,
+        )?;
+        commands.submit()?;
+        let row_losses = tape.loss_readbacks.iter().take(steps.len())
+            .map(|slot| slot.read_f32(tape.batch))
+            .collect::<Result<Vec<_>>>()?
+            .into_iter()
+            .flatten()
+            .collect::<Vec<_>>();
+        let (ltm_fast_vals, rosa_token_histories) =
+            self.snapshot_portable_frontend_state(tape.batch)?;
+        let diagnostic = |source: &GpuBuffer, len| {
+            if capture { source.read_f32(len) } else { Ok(Vec::new()) }
+        };
+        Ok(HierarchosForwardOutput {
+            projection: snapshots.into_iter().map(|(name, buffer, len)| {
+                Ok((name, buffer.read_f32(len)?))
+            }).collect::<Result<_>>()?,
+            pre_norm_hidden: match &hidden_readback {
+                Some(readback) => readback.read_f32(context_len)?,
+                None => Vec::new(),
+            },
+            row_losses,
+            h_packed_state: h_readback.read_f32(tape.h_state_len)?,
+            l_packed_state: l_readback.read_f32(tape.l_state_len)?,
+            previous_context: previous_context_readback.read_f32(context_len)?,
+            target_context: target_context_readback.read_f32(context_len)?,
+            h_output: diagnostic(&self.h_selected_output, tape.batch * self.config.h_hidden)?,
+            h_first_candidate_output: diagnostic(&self.h_candidate_outputs, tape.batch * self.config.h_hidden)?,
+            h_input: diagnostic(&self.h_residual_with_feedback, tape.batch * self.config.h_hidden)?,
+            h_input_raw: diagnostic(&self.h_residual_with_feedback_raw, tape.batch * self.config.h_hidden)?,
+            h_enc: diagnostic(&self.h_base_residual, tape.batch * self.config.h_hidden)?,
+            l_feedback: diagnostic(self.projections.l_feedback_proj.output_buffer(), tape.batch * self.config.h_hidden)?,
+            h_selected_index: diagnostic(&self.h_selected_index, tape.batch)?,
+            h_executed_steps: diagnostic(&self.h_executed_steps, tape.batch)?,
+            ltm_fast_vals,
+            rosa_token_histories,
+        })
+    }
+
+    /// Restore the Vulkan-owned coherent-v9 running state captured by
+    /// `snapshot_portable_frontend_state`. H/L/context state is seeded through
+    /// `create_token_tape`.
+    pub fn restore_frontend_running_state(
+        &mut self,
+        ltm_fast_vals: &[f32],
+        rosa_token_histories: &[Vec<u32>],
+    ) -> Result<()> {
+        let frontend = self
+            .token_frontend
+            .as_mut()
+            .context("frontend restore requires the coherent-v9 token frontend")?;
+        frontend.restore_ltm_fast_vals(ltm_fast_vals)?;
+        frontend.restore_rosa_token_histories(rosa_token_histories)
     }
 
     /// Record one canonical labeled-sequence microbatch with GradScaler-style
@@ -12937,7 +13410,8 @@ impl HierarchosTrainingGraph {
         accumulation_mode: HierarchosTokenTapeUpdateMode,
         loss_scaling: &mut HierarchosLossScalingState,
     ) -> Result<HierarchosTokenTapeTrainResult> {
-        if self.dynamic_loss_scale_control.host_scale_metadata_stale() {
+        self.require_training()?;
+        if self.training.read()?.dynamic_loss_scale_control.host_scale_metadata_stale() {
             bail!(
                 "dynamic loss-scale host metadata is stale; synchronize device scaler metadata before using the host-scaled backward path"
             );
@@ -12979,7 +13453,8 @@ impl HierarchosTrainingGraph {
         accumulation_mode: HierarchosTokenTapeUpdateMode,
         loss_scaling: &mut HierarchosLossScalingState,
     ) -> Result<HierarchosTokenTapeTrainResult> {
-        if !self.dynamic_loss_scale_control.host_scale_metadata_stale() {
+        self.require_training()?;
+        if !self.training.read()?.dynamic_loss_scale_control.host_scale_metadata_stale() {
             bail!(
                 "device-resident dynamic backward requires a device-authoritative scaler; bootstrap one host-scaled window and close it with a device-resident dynamic wavefront finisher first"
             );
@@ -13055,6 +13530,7 @@ impl HierarchosTrainingGraph {
         final_l_packed_state_adjoint: Option<&[f32]>,
         hyper: AdamWHyperParams,
     ) -> Result<HierarchosTokenTapeTrainResult> {
+        self.require_training()?;
         self.train_raw_token_tape_with_normalization(
             tape,
             steps,
@@ -13080,6 +13556,7 @@ impl HierarchosTrainingGraph {
         hyper: AdamWHyperParams,
         normalization: HierarchosSequenceGradientNormalization,
     ) -> Result<HierarchosTokenTapeTrainResult> {
+        self.require_training()?;
         self.train_raw_token_tape_with_normalization_internal(
             tape,
             steps,
@@ -13116,6 +13593,7 @@ impl HierarchosTrainingGraph {
         source_scaled_backward_domain: bool,
         backward_cap_objective: Option<HierarchosLabeledSequenceObjective>,
     ) -> Result<HierarchosTokenTapeTrainResult> {
+        tape.reverse()?;
         hyper.validate()?;
         if !loss_source_scale.is_finite() || loss_source_scale <= 0.0 {
             bail!("raw-token tape loss source scale must be finite and positive");
@@ -13279,16 +13757,16 @@ impl HierarchosTrainingGraph {
             commands.upload_f32(&tape.target_context_states[0], initial_target_context)?;
             for token_boundary in 0..=steps.len() {
                 commands
-                    .fill_zero_f32(&tape.previous_context_adjoints[token_boundary], context_len)?;
+                    .fill_zero_f32(&tape.reverse()?.previous_context_adjoints[token_boundary], context_len)?;
                 commands
-                    .fill_zero_f32(&tape.target_context_adjoints[token_boundary], context_len)?;
+                    .fill_zero_f32(&tape.reverse()?.target_context_adjoints[token_boundary], context_len)?;
             }
         }
         if uses_outer_row_mask {
             let all_active_rows = vec![1.0f32; tape.batch];
             for (token_index, step) in steps.iter().enumerate() {
                 commands.upload_f32(
-                    &tape.token_active_rows[token_index],
+                    &tape.reverse()?.token_active_rows[token_index],
                     step.pytorch_tbptt_token_mask.unwrap_or(&all_active_rows),
                 )?;
             }
@@ -13378,7 +13856,7 @@ impl HierarchosTrainingGraph {
                 )?;
             }
             if uses_outer_row_mask {
-                let active_rows = &tape.token_active_rows[token_index];
+                let active_rows = &tape.reverse()?.token_active_rows[token_index];
                 self.row_keep.record_forward(
                     &mut commands,
                     tape.batch,
@@ -13472,14 +13950,14 @@ impl HierarchosTrainingGraph {
 
         if uses_outer_row_mask {
             if let Some(values) = final_h_packed_state_adjoint {
-                commands.upload_f32(&tape.h_adjoint, values)?;
+                commands.upload_f32(&tape.reverse()?.h_adjoint, values)?;
             } else {
-                commands.fill_zero_f32(&tape.h_adjoint, tape.h_state_len)?;
+                commands.fill_zero_f32(&tape.reverse()?.h_adjoint, tape.h_state_len)?;
             }
             if let Some(values) = final_l_packed_state_adjoint {
-                commands.upload_f32(&tape.l_adjoint, values)?;
+                commands.upload_f32(&tape.reverse()?.l_adjoint, values)?;
             } else {
-                commands.fill_zero_f32(&tape.l_adjoint, tape.l_state_len)?;
+                commands.fill_zero_f32(&tape.reverse()?.l_adjoint, tape.l_state_len)?;
             }
         }
         if tbptt_auxiliary_weights
@@ -13489,8 +13967,8 @@ impl HierarchosTrainingGraph {
         {
             self.ltm_alignment_controller.begin_controller_microbatch();
             commands.fill_zero_f32(
-                &self.ltm_alignment_cost_accum,
-                self.ltm_alignment_cost_accum.f32_capacity(),
+                &self.training.read()?.ltm_alignment_cost_accum,
+                self.training.read()?.ltm_alignment_cost_accum.f32_capacity(),
             )?;
         }
 
@@ -13504,82 +13982,83 @@ impl HierarchosTrainingGraph {
                 boundary < steps.len() && boundary % chunk_size == 0
             });
             if detach_future_boundary {
-                commands.fill_zero_f32(&tape.h_adjoint, tape.h_state_len)?;
-                commands.fill_zero_f32(&tape.l_adjoint, tape.l_state_len)?;
+                commands.fill_zero_f32(&tape.reverse()?.h_adjoint, tape.h_state_len)?;
+                commands.fill_zero_f32(&tape.reverse()?.l_adjoint, tape.l_state_len)?;
                 if initial_contexts.is_some() {
                     commands.fill_zero_f32(
-                        &tape.previous_context_adjoints[token_index + 1],
+                        &tape.reverse()?.previous_context_adjoints[token_index + 1],
                         context_len,
                     )?;
                     commands.fill_zero_f32(
-                        &tape.target_context_adjoints[token_index + 1],
+                        &tape.reverse()?.target_context_adjoints[token_index + 1],
                         context_len,
                     )?;
                 }
             }
             if uses_outer_row_mask {
-                let active_rows = &tape.token_active_rows[token_index];
+                let active_rows = &tape.reverse()?.token_active_rows[token_index];
                 self.row_keep.record_backward(
                     &mut commands,
                     tape.batch,
                     self.config.h_hidden * self.h_recurrent.state_size(),
-                    &tape.h_adjoint,
+                    &tape.reverse()?.h_adjoint,
                     active_rows,
-                    &tape.h_future_grad_candidate,
-                    &tape.h_future_grad_passthrough,
+                    &tape.reverse()?.h_future_grad_candidate,
+                    &tape.reverse()?.h_future_grad_passthrough,
                 )?;
                 self.row_keep.record_backward(
                     &mut commands,
                     tape.batch,
                     self.config.l_hidden * self.l_recurrent.state_size(),
-                    &tape.l_adjoint,
+                    &tape.reverse()?.l_adjoint,
                     active_rows,
-                    &tape.l_future_grad_candidate,
-                    &tape.l_future_grad_passthrough,
+                    &tape.reverse()?.l_future_grad_candidate,
+                    &tape.reverse()?.l_future_grad_passthrough,
                 )?;
-                commands.fill_zero_f32(&tape.h_initial_grad_candidate, tape.h_state_len)?;
-                commands.fill_zero_f32(&tape.l_initial_grad_candidate, tape.l_state_len)?;
+                commands.fill_zero_f32(&tape.reverse()?.h_initial_grad_candidate, tape.h_state_len)?;
+                commands.fill_zero_f32(&tape.reverse()?.l_initial_grad_candidate, tape.l_state_len)?;
                 if initial_contexts.is_some() {
                     self.row_keep.record_backward(
                         &mut commands,
                         tape.batch,
                         self.config.context_dim,
-                        &tape.previous_context_adjoints[token_index + 1],
+                        &tape.reverse()?.previous_context_adjoints[token_index + 1],
                         active_rows,
-                        &tape.previous_context_future_grad_candidate,
-                        &tape.previous_context_future_grad_passthrough,
+                        &tape.reverse()?.previous_context_future_grad_candidate,
+                        &tape.reverse()?.previous_context_future_grad_passthrough,
                     )?;
                     self.row_keep.record_backward(
                         &mut commands,
                         tape.batch,
                         self.config.context_dim,
-                        &tape.target_context_adjoints[token_index + 1],
+                        &tape.reverse()?.target_context_adjoints[token_index + 1],
                         active_rows,
-                        &tape.target_context_future_grad_candidate,
-                        &tape.target_context_future_grad_passthrough,
+                        &tape.reverse()?.target_context_future_grad_candidate,
+                        &tape.reverse()?.target_context_future_grad_passthrough,
                     )?;
                     commands.fill_zero_f32(
-                        &tape.previous_context_initial_grad_candidate,
+                        &tape.reverse()?.previous_context_initial_grad_candidate,
                         context_len,
                     )?;
                     commands
-                        .fill_zero_f32(&tape.target_context_initial_grad_candidate, context_len)?;
+                        .fill_zero_f32(&tape.reverse()?.target_context_initial_grad_candidate, context_len)?;
                 }
             }
             let h_future_state_adjoint = if uses_outer_row_mask {
-                Some(PackedStateSource::Device(&tape.h_future_grad_candidate))
+                Some(PackedStateSource::Device(&tape.reverse()?.h_future_grad_candidate))
             } else if reverse_rank == 0 {
                 final_h_packed_state_adjoint.map(PackedStateSource::Host)
             } else {
-                Some(PackedStateSource::Device(&tape.h_adjoint))
+                Some(PackedStateSource::Device(&tape.reverse()?.h_adjoint))
             };
             let l_future_state_adjoint = if uses_outer_row_mask {
-                Some(PackedStateSource::Device(&tape.l_future_grad_candidate))
+                Some(PackedStateSource::Device(&tape.reverse()?.l_future_grad_candidate))
             } else if reverse_rank == 0 {
                 final_l_packed_state_adjoint.map(PackedStateSource::Host)
             } else {
-                Some(PackedStateSource::Device(&tape.l_adjoint))
+                Some(PackedStateSource::Device(&tape.reverse()?.l_adjoint))
             };
+            let reverse = tape.reverse()?;
             let boundary = WorkerRefinementDeviceBoundary {
                 h_initial_state: PackedStateSource::Device(&tape.h_states[token_index]),
                 l_initial_state: PackedStateSource::Device(&tape.l_states[token_index]),
@@ -13587,14 +14066,14 @@ impl HierarchosTrainingGraph {
                 l_future_state_adjoint,
                 checkpoint: None,
                 h_initial_state_adjoint_out: Some(if uses_outer_row_mask {
-                    &tape.h_initial_grad_candidate
+                    &reverse.h_initial_grad_candidate
                 } else {
-                    &tape.h_adjoint
+                    &reverse.h_adjoint
                 }),
                 l_initial_state_adjoint_out: Some(if uses_outer_row_mask {
-                    &tape.l_initial_grad_candidate
+                    &reverse.l_initial_grad_candidate
                 } else {
-                    &tape.l_adjoint
+                    &reverse.l_adjoint
                 }),
                 sequence_context: initial_contexts.map(|_| SequenceContextDeviceBoundary {
                     previous_context: &tape.previous_context_states[token_index],
@@ -13602,24 +14081,24 @@ impl HierarchosTrainingGraph {
                     next_previous_context: None,
                     next_target_context: None,
                     future_previous_context_adjoint: Some(if uses_outer_row_mask {
-                        &tape.previous_context_future_grad_candidate
+                        &reverse.previous_context_future_grad_candidate
                     } else {
-                        &tape.previous_context_adjoints[token_index + 1]
+                        &reverse.previous_context_adjoints[token_index + 1]
                     }),
                     future_target_context_adjoint: Some(if uses_outer_row_mask {
-                        &tape.target_context_future_grad_candidate
+                        &reverse.target_context_future_grad_candidate
                     } else {
-                        &tape.target_context_adjoints[token_index + 1]
+                        &reverse.target_context_adjoints[token_index + 1]
                     }),
                     previous_context_adjoint_out: Some(if uses_outer_row_mask {
-                        &tape.previous_context_initial_grad_candidate
+                        &reverse.previous_context_initial_grad_candidate
                     } else {
-                        &tape.previous_context_adjoints[token_index]
+                        &reverse.previous_context_adjoints[token_index]
                     }),
                     target_context_adjoint_out: Some(if uses_outer_row_mask {
-                        &tape.target_context_initial_grad_candidate
+                        &reverse.target_context_initial_grad_candidate
                     } else {
-                        &tape.target_context_adjoints[token_index]
+                        &reverse.target_context_adjoints[token_index]
                     }),
                     manager_step: step.ltm_value_alignment_position % self.config.h_stride as u64
                         == 0,
@@ -13657,7 +14136,7 @@ impl HierarchosTrainingGraph {
                     (
                         ponder_source_scale,
                         token_auxiliary_source_scale,
-                        Some(&tape.token_active_rows[token_index]),
+                        Some(&tape.reverse()?.token_active_rows[token_index]),
                     )
                 } else {
                     (1.0, 1.0, None)
@@ -13711,31 +14190,31 @@ impl HierarchosTrainingGraph {
             if uses_outer_row_mask {
                 self.record_vector_add(
                     &mut commands,
-                    &tape.h_initial_grad_candidate,
-                    &tape.h_future_grad_passthrough,
-                    &tape.h_adjoint,
+                    &tape.reverse()?.h_initial_grad_candidate,
+                    &tape.reverse()?.h_future_grad_passthrough,
+                    &tape.reverse()?.h_adjoint,
                     tape.h_state_len,
                 )?;
                 self.record_vector_add(
                     &mut commands,
-                    &tape.l_initial_grad_candidate,
-                    &tape.l_future_grad_passthrough,
-                    &tape.l_adjoint,
+                    &tape.reverse()?.l_initial_grad_candidate,
+                    &tape.reverse()?.l_future_grad_passthrough,
+                    &tape.reverse()?.l_adjoint,
                     tape.l_state_len,
                 )?;
                 if initial_contexts.is_some() {
                     self.record_vector_add(
                         &mut commands,
-                        &tape.previous_context_initial_grad_candidate,
-                        &tape.previous_context_future_grad_passthrough,
-                        &tape.previous_context_adjoints[token_index],
+                        &tape.reverse()?.previous_context_initial_grad_candidate,
+                        &tape.reverse()?.previous_context_future_grad_passthrough,
+                        &tape.reverse()?.previous_context_adjoints[token_index],
                         context_len,
                     )?;
                     self.record_vector_add(
                         &mut commands,
-                        &tape.target_context_initial_grad_candidate,
-                        &tape.target_context_future_grad_passthrough,
-                        &tape.target_context_adjoints[token_index],
+                        &tape.reverse()?.target_context_initial_grad_candidate,
+                        &tape.reverse()?.target_context_future_grad_passthrough,
+                        &tape.reverse()?.target_context_adjoints[token_index],
                         context_len,
                     )?;
                 }
@@ -13755,12 +14234,12 @@ impl HierarchosTrainingGraph {
         if initial_contexts.is_some() {
             commands.readback_f32(
                 &tape.previous_context_states[steps.len()],
-                &tape.previous_context_final_readback,
+                &tape.reverse()?.previous_context_final_readback,
                 context_len,
             )?;
             commands.readback_f32(
                 &tape.target_context_states[steps.len()],
-                &tape.target_context_final_readback,
+                &tape.reverse()?.target_context_final_readback,
                 context_len,
             )?;
         }
@@ -13769,7 +14248,7 @@ impl HierarchosTrainingGraph {
         let optimizer = optimizer.context("raw-token tape produced no optimizer result")?;
         if accumulation_mode.step_after() {
             self.reset_ltm_alignment_window_bookkeeping();
-            self.output.finalize_external_optimizer_step(optimizer.step);
+            self.training.write()?.output.finalize_external_optimizer_step(optimizer.step);
         }
         let (losses, language_loss) = read_token_tape_losses(
             &tape.loss_readbacks[..steps.len()],
@@ -13783,19 +14262,17 @@ impl HierarchosTrainingGraph {
             losses,
             language_loss,
             controls,
-            final_h_packed_state: tape.h_final_state_readback.read_f32(tape.h_state_len)?,
-            final_l_packed_state: tape.l_final_state_readback.read_f32(tape.l_state_len)?,
+            final_h_packed_state: tape.reverse()?.h_final_state_readback.read_f32(tape.h_state_len)?,
+            final_l_packed_state: tape.reverse()?.l_final_state_readback.read_f32(tape.l_state_len)?,
             final_previous_context: initial_contexts
-                .map(|_| tape.previous_context_final_readback.read_f32(context_len))
+                .map(|_| tape.reverse()?.previous_context_final_readback.read_f32(context_len))
                 .transpose()?,
             final_target_context: initial_contexts
-                .map(|_| tape.target_context_final_readback.read_f32(context_len))
+                .map(|_| tape.reverse()?.target_context_final_readback.read_f32(context_len))
                 .transpose()?,
-            grad_initial_h_packed_state: tape
-                .h_initial_adjoint_readback
+            grad_initial_h_packed_state: tape.reverse()?.h_initial_adjoint_readback
                 .read_f32(tape.h_state_len)?,
-            grad_initial_l_packed_state: tape
-                .l_initial_adjoint_readback
+            grad_initial_l_packed_state: tape.reverse()?.l_initial_adjoint_readback
                 .read_f32(tape.l_state_len)?,
             full_model_optimizer: optimizer,
             queue_submissions: if backward_cap_preflight { 2 } else { 1 },
@@ -13811,6 +14288,7 @@ impl HierarchosTrainingGraph {
         sequences: &[HierarchosTokenTapeMicrobatchInput<'_>],
         hyper: AdamWHyperParams,
     ) -> Result<HierarchosTokenTapeMicrobatchTrainResult> {
+        self.require_training()?;
         self.train_token_tape_microbatch_with_normalization(
             arena,
             sequences,
@@ -13834,6 +14312,7 @@ impl HierarchosTrainingGraph {
         hyper: AdamWHyperParams,
         normalization: HierarchosSequenceGradientNormalization,
     ) -> Result<HierarchosTokenTapeMicrobatchTrainResult> {
+        self.require_training()?;
         self.train_token_tape_microbatch_with_update_mode(
             arena,
             sequences,
@@ -13865,6 +14344,7 @@ impl HierarchosTrainingGraph {
         accumulation_mode: HierarchosTokenTapeUpdateMode,
         normalization_token_count: Option<usize>,
     ) -> Result<HierarchosTokenTapeMicrobatchTrainResult> {
+        self.require_training()?;
         self.train_token_tape_microbatch_with_update_mode_and_supervision_mass(
             arena,
             sequences,
@@ -14020,14 +14500,14 @@ impl HierarchosTrainingGraph {
                         .final_h_packed_state_adjoint
                         .map(PackedStateSource::Host)
                 } else {
-                    Some(PackedStateSource::Device(&tape.h_adjoint))
+                    Some(PackedStateSource::Device(&tape.reverse()?.h_adjoint))
                 };
                 let l_future_state_adjoint = if reverse_rank == 0 {
                     sequence
                         .final_l_packed_state_adjoint
                         .map(PackedStateSource::Host)
                 } else {
-                    Some(PackedStateSource::Device(&tape.l_adjoint))
+                    Some(PackedStateSource::Device(&tape.reverse()?.l_adjoint))
                 };
                 let boundary = WorkerRefinementDeviceBoundary {
                     h_initial_state: PackedStateSource::Device(&tape.h_states[token_index]),
@@ -14035,8 +14515,8 @@ impl HierarchosTrainingGraph {
                     h_future_state_adjoint,
                     l_future_state_adjoint,
                     checkpoint: None,
-                    h_initial_state_adjoint_out: Some(&tape.h_adjoint),
-                    l_initial_state_adjoint_out: Some(&tape.l_adjoint),
+                    h_initial_state_adjoint_out: Some(&tape.reverse()?.h_adjoint),
+                    l_initial_state_adjoint_out: Some(&tape.reverse()?.l_adjoint),
                     sequence_context: None,
                 };
                 let first_reverse = reverse_ordinal == 0;
@@ -14088,7 +14568,7 @@ impl HierarchosTrainingGraph {
 
         let optimizer = optimizer.context("token-tape microbatch produced no optimizer result")?;
         if accumulation_mode.step_after() {
-            self.output.finalize_external_optimizer_step(optimizer.step);
+            self.training.write()?.output.finalize_external_optimizer_step(optimizer.step);
         }
         let mut results = Vec::with_capacity(sequences.len());
         for ((tape, sequence), readback) in arena.tapes.iter_mut().zip(sequences).zip(readbacks) {
@@ -14105,15 +14585,13 @@ impl HierarchosTrainingGraph {
                 losses,
                 language_loss,
                 controls,
-                final_h_packed_state: tape.h_final_state_readback.read_f32(tape.h_state_len)?,
-                final_l_packed_state: tape.l_final_state_readback.read_f32(tape.l_state_len)?,
+                final_h_packed_state: tape.reverse()?.h_final_state_readback.read_f32(tape.h_state_len)?,
+                final_l_packed_state: tape.reverse()?.l_final_state_readback.read_f32(tape.l_state_len)?,
                 final_previous_context: None,
                 final_target_context: None,
-                grad_initial_h_packed_state: tape
-                    .h_initial_adjoint_readback
+                grad_initial_h_packed_state: tape.reverse()?.h_initial_adjoint_readback
                     .read_f32(tape.h_state_len)?,
-                grad_initial_l_packed_state: tape
-                    .l_initial_adjoint_readback
+                grad_initial_l_packed_state: tape.reverse()?.l_initial_adjoint_readback
                     .read_f32(tape.l_state_len)?,
                 full_model_optimizer: optimizer,
                 queue_submissions: 1,
@@ -14146,6 +14624,7 @@ impl HierarchosTrainingGraph {
         sequences: &[HierarchosRawTokenTapeMicrobatchInput<'_>],
         hyper: AdamWHyperParams,
     ) -> Result<HierarchosTokenTapeMicrobatchTrainResult> {
+        self.require_training()?;
         self.train_raw_token_tape_microbatch_with_normalization(
             arena,
             sequences,
@@ -14166,6 +14645,7 @@ impl HierarchosTrainingGraph {
         hyper: AdamWHyperParams,
         normalization: HierarchosSequenceGradientNormalization,
     ) -> Result<HierarchosTokenTapeMicrobatchTrainResult> {
+        self.require_training()?;
         self.train_raw_token_tape_microbatch_with_readback_policy(
             arena,
             sequences,
@@ -14186,6 +14666,7 @@ impl HierarchosTrainingGraph {
         normalization: HierarchosSequenceGradientNormalization,
         readback_policy: HierarchosTokenTapeReadbackPolicy,
     ) -> Result<HierarchosTokenTapeMicrobatchTrainResult> {
+        self.require_training()?;
         self.train_raw_token_tape_microbatch_with_update_mode_and_readback_policy(
             arena,
             sequences,
@@ -14211,6 +14692,7 @@ impl HierarchosTrainingGraph {
         accumulation_mode: HierarchosTokenTapeUpdateMode,
         normalization_token_count: Option<usize>,
     ) -> Result<HierarchosTokenTapeMicrobatchTrainResult> {
+        self.require_training()?;
         self.train_raw_token_tape_microbatch_with_update_mode_and_readback_policy(
             arena,
             sequences,
@@ -14421,7 +14903,7 @@ impl HierarchosTrainingGraph {
                 let all_active_rows = vec![1.0f32; tape.batch];
                 for (token_index, step) in sequence.steps.iter().enumerate() {
                     commands.upload_f32(
-                        &tape.token_active_rows[token_index],
+                        &tape.reverse()?.token_active_rows[token_index],
                         step.pytorch_tbptt_token_mask.unwrap_or(&all_active_rows),
                     )?;
                 }
@@ -14437,11 +14919,11 @@ impl HierarchosTrainingGraph {
                 )?;
                 for token_boundary in 0..=sequence.steps.len() {
                     commands.fill_zero_f32(
-                        &tape.previous_context_adjoints[token_boundary],
+                        &tape.reverse()?.previous_context_adjoints[token_boundary],
                         context_len,
                     )?;
                     commands.fill_zero_f32(
-                        &tape.target_context_adjoints[token_boundary],
+                        &tape.reverse()?.target_context_adjoints[token_boundary],
                         context_len,
                     )?;
                 }
@@ -14538,7 +15020,7 @@ impl HierarchosTrainingGraph {
                     )?;
                 }
                 if uses_outer_row_mask {
-                    let active_rows = &tape.token_active_rows[token_index];
+                    let active_rows = &tape.reverse()?.token_active_rows[token_index];
                     self.row_keep.record_forward(
                         &mut commands,
                         tape.batch,
@@ -14652,14 +15134,14 @@ impl HierarchosTrainingGraph {
                 .any(|step| step.pytorch_tbptt_token_mask.is_some());
             if uses_outer_row_mask {
                 if let Some(values) = sequence.final_h_packed_state_adjoint {
-                    commands.upload_f32(&tape.h_adjoint, values)?;
+                    commands.upload_f32(&tape.reverse()?.h_adjoint, values)?;
                 } else {
-                    commands.fill_zero_f32(&tape.h_adjoint, tape.h_state_len)?;
+                    commands.fill_zero_f32(&tape.reverse()?.h_adjoint, tape.h_state_len)?;
                 }
                 if let Some(values) = sequence.final_l_packed_state_adjoint {
-                    commands.upload_f32(&tape.l_adjoint, values)?;
+                    commands.upload_f32(&tape.reverse()?.l_adjoint, values)?;
                 } else {
-                    commands.fill_zero_f32(&tape.l_adjoint, tape.l_state_len)?;
+                    commands.fill_zero_f32(&tape.reverse()?.l_adjoint, tape.l_state_len)?;
                 }
             }
             let auxiliary_weights = pytorch_tbptt_raw_auxiliary_weights(
@@ -14680,8 +15162,8 @@ impl HierarchosTrainingGraph {
             if ltm_alignment_enabled && auxiliary_weights.token_weights.is_some() {
                 self.ltm_alignment_controller.begin_controller_microbatch();
                 commands.fill_zero_f32(
-                    &self.ltm_alignment_cost_accum,
-                    self.ltm_alignment_cost_accum.f32_capacity(),
+                    &self.training.read()?.ltm_alignment_cost_accum,
+                    self.training.read()?.ltm_alignment_cost_accum.f32_capacity(),
                 )?;
             }
             for reverse_rank in 0..sequence.steps.len() {
@@ -14693,64 +15175,64 @@ impl HierarchosTrainingGraph {
                         boundary < sequence.steps.len() && boundary % chunk_size == 0
                     });
                 if detach_future_boundary {
-                    commands.fill_zero_f32(&tape.h_adjoint, tape.h_state_len)?;
-                    commands.fill_zero_f32(&tape.l_adjoint, tape.l_state_len)?;
+                    commands.fill_zero_f32(&tape.reverse()?.h_adjoint, tape.h_state_len)?;
+                    commands.fill_zero_f32(&tape.reverse()?.l_adjoint, tape.l_state_len)?;
                     commands.fill_zero_f32(
-                        &tape.previous_context_adjoints[token_index + 1],
+                        &tape.reverse()?.previous_context_adjoints[token_index + 1],
                         context_len,
                     )?;
                     commands.fill_zero_f32(
-                        &tape.target_context_adjoints[token_index + 1],
+                        &tape.reverse()?.target_context_adjoints[token_index + 1],
                         context_len,
                     )?;
                 }
                 if uses_outer_row_mask {
-                    let active_rows = &tape.token_active_rows[token_index];
+                    let active_rows = &tape.reverse()?.token_active_rows[token_index];
                     self.row_keep.record_backward(
                         &mut commands,
                         tape.batch,
                         self.config.h_hidden * self.h_recurrent.state_size(),
-                        &tape.h_adjoint,
+                        &tape.reverse()?.h_adjoint,
                         active_rows,
-                        &tape.h_future_grad_candidate,
-                        &tape.h_future_grad_passthrough,
+                        &tape.reverse()?.h_future_grad_candidate,
+                        &tape.reverse()?.h_future_grad_passthrough,
                     )?;
                     self.row_keep.record_backward(
                         &mut commands,
                         tape.batch,
                         self.config.l_hidden * self.l_recurrent.state_size(),
-                        &tape.l_adjoint,
+                        &tape.reverse()?.l_adjoint,
                         active_rows,
-                        &tape.l_future_grad_candidate,
-                        &tape.l_future_grad_passthrough,
+                        &tape.reverse()?.l_future_grad_candidate,
+                        &tape.reverse()?.l_future_grad_passthrough,
                     )?;
-                    commands.fill_zero_f32(&tape.h_initial_grad_candidate, tape.h_state_len)?;
-                    commands.fill_zero_f32(&tape.l_initial_grad_candidate, tape.l_state_len)?;
+                    commands.fill_zero_f32(&tape.reverse()?.h_initial_grad_candidate, tape.h_state_len)?;
+                    commands.fill_zero_f32(&tape.reverse()?.l_initial_grad_candidate, tape.l_state_len)?;
                     if sequence.sequence_context.is_some() {
                         self.row_keep.record_backward(
                             &mut commands,
                             tape.batch,
                             self.config.context_dim,
-                            &tape.previous_context_adjoints[token_index + 1],
+                            &tape.reverse()?.previous_context_adjoints[token_index + 1],
                             active_rows,
-                            &tape.previous_context_future_grad_candidate,
-                            &tape.previous_context_future_grad_passthrough,
+                            &tape.reverse()?.previous_context_future_grad_candidate,
+                            &tape.reverse()?.previous_context_future_grad_passthrough,
                         )?;
                         self.row_keep.record_backward(
                             &mut commands,
                             tape.batch,
                             self.config.context_dim,
-                            &tape.target_context_adjoints[token_index + 1],
+                            &tape.reverse()?.target_context_adjoints[token_index + 1],
                             active_rows,
-                            &tape.target_context_future_grad_candidate,
-                            &tape.target_context_future_grad_passthrough,
+                            &tape.reverse()?.target_context_future_grad_candidate,
+                            &tape.reverse()?.target_context_future_grad_passthrough,
                         )?;
                         commands.fill_zero_f32(
-                            &tape.previous_context_initial_grad_candidate,
+                            &tape.reverse()?.previous_context_initial_grad_candidate,
                             context_len,
                         )?;
                         commands.fill_zero_f32(
-                            &tape.target_context_initial_grad_candidate,
+                            &tape.reverse()?.target_context_initial_grad_candidate,
                             context_len,
                         )?;
                     }
@@ -14789,7 +15271,7 @@ impl HierarchosTrainingGraph {
                         (
                             base_ponder_source_scale * ponder_input_scale,
                             base_token_auxiliary_source_scale * commitment_input_scale,
-                            Some(&tape.token_active_rows[token_index]),
+                            Some(&tape.reverse()?.token_active_rows[token_index]),
                         )
                     } else {
                         (
@@ -14805,23 +15287,24 @@ impl HierarchosTrainingGraph {
                     .map_or(1.0, |scales| scales.ce_by_token[token_index]);
                 let input = raw_token_tape_worker_input(tape.batch, step);
                 let h_future_state_adjoint = if uses_outer_row_mask {
-                    Some(PackedStateSource::Device(&tape.h_future_grad_candidate))
+                    Some(PackedStateSource::Device(&tape.reverse()?.h_future_grad_candidate))
                 } else if reverse_rank == 0 {
                     sequence
                         .final_h_packed_state_adjoint
                         .map(PackedStateSource::Host)
                 } else {
-                    Some(PackedStateSource::Device(&tape.h_adjoint))
+                    Some(PackedStateSource::Device(&tape.reverse()?.h_adjoint))
                 };
                 let l_future_state_adjoint = if uses_outer_row_mask {
-                    Some(PackedStateSource::Device(&tape.l_future_grad_candidate))
+                    Some(PackedStateSource::Device(&tape.reverse()?.l_future_grad_candidate))
                 } else if reverse_rank == 0 {
                     sequence
                         .final_l_packed_state_adjoint
                         .map(PackedStateSource::Host)
                 } else {
-                    Some(PackedStateSource::Device(&tape.l_adjoint))
+                    Some(PackedStateSource::Device(&tape.reverse()?.l_adjoint))
                 };
+                let reverse = tape.reverse()?;
                 let boundary = WorkerRefinementDeviceBoundary {
                     h_initial_state: PackedStateSource::Device(&tape.h_states[token_index]),
                     l_initial_state: PackedStateSource::Device(&tape.l_states[token_index]),
@@ -14829,14 +15312,14 @@ impl HierarchosTrainingGraph {
                     l_future_state_adjoint,
                     checkpoint: None,
                     h_initial_state_adjoint_out: Some(if uses_outer_row_mask {
-                        &tape.h_initial_grad_candidate
+                        &reverse.h_initial_grad_candidate
                     } else {
-                        &tape.h_adjoint
+                        &reverse.h_adjoint
                     }),
                     l_initial_state_adjoint_out: Some(if uses_outer_row_mask {
-                        &tape.l_initial_grad_candidate
+                        &reverse.l_initial_grad_candidate
                     } else {
-                        &tape.l_adjoint
+                        &reverse.l_adjoint
                     }),
                     sequence_context: sequence.sequence_context.map(|sequence_context| {
                         SequenceContextDeviceBoundary {
@@ -14845,24 +15328,24 @@ impl HierarchosTrainingGraph {
                             next_previous_context: None,
                             next_target_context: None,
                             future_previous_context_adjoint: Some(if uses_outer_row_mask {
-                                &tape.previous_context_future_grad_candidate
+                                &reverse.previous_context_future_grad_candidate
                             } else {
-                                &tape.previous_context_adjoints[token_index + 1]
+                                &reverse.previous_context_adjoints[token_index + 1]
                             }),
                             future_target_context_adjoint: Some(if uses_outer_row_mask {
-                                &tape.target_context_future_grad_candidate
+                                &reverse.target_context_future_grad_candidate
                             } else {
-                                &tape.target_context_adjoints[token_index + 1]
+                                &reverse.target_context_adjoints[token_index + 1]
                             }),
                             previous_context_adjoint_out: Some(if uses_outer_row_mask {
-                                &tape.previous_context_initial_grad_candidate
+                                &reverse.previous_context_initial_grad_candidate
                             } else {
-                                &tape.previous_context_adjoints[token_index]
+                                &reverse.previous_context_adjoints[token_index]
                             }),
                             target_context_adjoint_out: Some(if uses_outer_row_mask {
-                                &tape.target_context_initial_grad_candidate
+                                &reverse.target_context_initial_grad_candidate
                             } else {
-                                &tape.target_context_adjoints[token_index]
+                                &reverse.target_context_adjoints[token_index]
                             }),
                             manager_step: step.ltm_value_alignment_position
                                 % self.config.h_stride as u64
@@ -14926,31 +15409,31 @@ impl HierarchosTrainingGraph {
                 if uses_outer_row_mask {
                     self.record_vector_add(
                         &mut commands,
-                        &tape.h_initial_grad_candidate,
-                        &tape.h_future_grad_passthrough,
-                        &tape.h_adjoint,
+                        &tape.reverse()?.h_initial_grad_candidate,
+                        &tape.reverse()?.h_future_grad_passthrough,
+                        &tape.reverse()?.h_adjoint,
                         tape.h_state_len,
                     )?;
                     self.record_vector_add(
                         &mut commands,
-                        &tape.l_initial_grad_candidate,
-                        &tape.l_future_grad_passthrough,
-                        &tape.l_adjoint,
+                        &tape.reverse()?.l_initial_grad_candidate,
+                        &tape.reverse()?.l_future_grad_passthrough,
+                        &tape.reverse()?.l_adjoint,
                         tape.l_state_len,
                     )?;
                     if sequence.sequence_context.is_some() {
                         self.record_vector_add(
                             &mut commands,
-                            &tape.previous_context_initial_grad_candidate,
-                            &tape.previous_context_future_grad_passthrough,
-                            &tape.previous_context_adjoints[token_index],
+                            &tape.reverse()?.previous_context_initial_grad_candidate,
+                            &tape.reverse()?.previous_context_future_grad_passthrough,
+                            &tape.reverse()?.previous_context_adjoints[token_index],
                             context_len,
                         )?;
                         self.record_vector_add(
                             &mut commands,
-                            &tape.target_context_initial_grad_candidate,
-                            &tape.target_context_future_grad_passthrough,
-                            &tape.target_context_adjoints[token_index],
+                            &tape.reverse()?.target_context_initial_grad_candidate,
+                            &tape.reverse()?.target_context_future_grad_passthrough,
+                            &tape.reverse()?.target_context_adjoints[token_index],
                             context_len,
                         )?;
                     }
@@ -14987,12 +15470,12 @@ impl HierarchosTrainingGraph {
                 if sequence.sequence_context.is_some() {
                     commands.readback_f32(
                         &tape.previous_context_states[sequence.steps.len()],
-                        &tape.previous_context_final_readback,
+                        &tape.reverse()?.previous_context_final_readback,
                         context_len,
                     )?;
                     commands.readback_f32(
                         &tape.target_context_states[sequence.steps.len()],
-                        &tape.target_context_final_readback,
+                        &tape.reverse()?.target_context_final_readback,
                         context_len,
                     )?;
                 }
@@ -15014,7 +15497,7 @@ impl HierarchosTrainingGraph {
             optimizer.context("raw-token tape microbatch produced no optimizer result")?;
         if accumulation_mode.step_after() {
             self.reset_ltm_alignment_window_bookkeeping();
-            self.output.finalize_external_optimizer_step(optimizer.step);
+            self.training.write()?.output.finalize_external_optimizer_step(optimizer.step);
         }
         let mut results = Vec::with_capacity(sequences.len());
         let mut readback_iter = readbacks.into_iter().flatten();
@@ -15041,10 +15524,10 @@ impl HierarchosTrainingGraph {
                         sequence.steps.len(),
                         readback,
                     )?,
-                    tape.h_final_state_readback.read_f32(tape.h_state_len)?,
-                    tape.l_final_state_readback.read_f32(tape.l_state_len)?,
-                    tape.h_initial_adjoint_readback.read_f32(tape.h_state_len)?,
-                    tape.l_initial_adjoint_readback.read_f32(tape.l_state_len)?,
+                    tape.reverse()?.h_final_state_readback.read_f32(tape.h_state_len)?,
+                    tape.reverse()?.l_final_state_readback.read_f32(tape.l_state_len)?,
+                    tape.reverse()?.h_initial_adjoint_readback.read_f32(tape.h_state_len)?,
+                    tape.reverse()?.l_initial_adjoint_readback.read_f32(tape.l_state_len)?,
                 )
             } else {
                 (Vec::new(), Vec::new(), Vec::new(), Vec::new(), Vec::new())
@@ -15060,14 +15543,14 @@ impl HierarchosTrainingGraph {
                     == HierarchosTokenTapeReadbackPolicy::Full
                     && sequence.sequence_context.is_some()
                 {
-                    Some(tape.previous_context_final_readback.read_f32(context_len)?)
+                    Some(tape.reverse()?.previous_context_final_readback.read_f32(context_len)?)
                 } else {
                     None
                 },
                 final_target_context: if readback_policy == HierarchosTokenTapeReadbackPolicy::Full
                     && sequence.sequence_context.is_some()
                 {
-                    Some(tape.target_context_final_readback.read_f32(context_len)?)
+                    Some(tape.reverse()?.target_context_final_readback.read_f32(context_len)?)
                 } else {
                     None
                 },
@@ -15116,6 +15599,7 @@ impl HierarchosTrainingGraph {
         normalization: HierarchosSequenceGradientNormalization,
         state_checkpoint_stride: usize,
     ) -> Result<HierarchosTokenTapeMicrobatchTrainResult> {
+        self.require_training()?;
         if sequences.is_empty() {
             bail!("sparse token-tape microbatch requires at least one sequence");
         }
@@ -15174,6 +15658,7 @@ impl HierarchosTrainingGraph {
         normalization: HierarchosSequenceGradientNormalization,
         state_checkpoint_stride: usize,
     ) -> Result<HierarchosTokenTapeMicrobatchTrainResult> {
+        self.require_training()?;
         if sequences.is_empty() {
             bail!("raw sparse token-tape microbatch requires at least one sequence");
         }
@@ -15541,7 +16026,7 @@ impl HierarchosTrainingGraph {
         let optimizer =
             optimizer.context("sparse token-tape microbatch produced no optimizer result")?;
         if accumulation_mode.step_after() {
-            self.output.finalize_external_optimizer_step(optimizer.step);
+            self.training.write()?.output.finalize_external_optimizer_step(optimizer.step);
         }
         let mut results = Vec::with_capacity(sequences.len());
         for ((tape, sequence), readback) in arena.tapes.iter_mut().zip(sequences).zip(readbacks) {
@@ -16095,8 +16580,8 @@ impl HierarchosTrainingGraph {
             if ltm_alignment_enabled && auxiliary_weights.token_weights.is_some() {
                 self.ltm_alignment_controller.begin_controller_microbatch();
                 commands.fill_zero_f32(
-                    &self.ltm_alignment_cost_accum,
-                    self.ltm_alignment_cost_accum.f32_capacity(),
+                    &self.training.read()?.ltm_alignment_cost_accum,
+                    self.training.read()?.ltm_alignment_cost_accum.f32_capacity(),
                 )?;
             }
             let segment_count = sequence.steps.len().div_ceil(tape.checkpoint_stride);
@@ -16655,7 +17140,7 @@ impl HierarchosTrainingGraph {
             optimizer.context("raw sparse token-tape microbatch produced no optimizer result")?;
         if accumulation_mode.step_after() {
             self.reset_ltm_alignment_window_bookkeeping();
-            self.output.finalize_external_optimizer_step(optimizer.step);
+            self.training.write()?.output.finalize_external_optimizer_step(optimizer.step);
         }
         let mut results = Vec::with_capacity(sequences.len());
         let mut readback_iter = readbacks.into_iter().flatten();
@@ -16758,6 +17243,7 @@ impl HierarchosTrainingGraph {
         normalization: HierarchosSequenceGradientNormalization,
         policy: HierarchosTapeMemoryPolicy,
     ) -> Result<HierarchosBudgetedTokenTapeTrainResult> {
+        self.require_training()?;
         if sequences.is_empty() {
             bail!("budgeted token-tape training requires at least one sequence");
         }
@@ -16927,6 +17413,7 @@ impl HierarchosTrainingGraph {
         hyper: AdamWHyperParams,
         policy: HierarchosTapeMemoryPolicy,
     ) -> Result<HierarchosBudgetedTokenTapeTrainResult> {
+        self.require_training()?;
         self.train_raw_token_labeled_sequences_budgeted_with_readback_policy(
             batch,
             h_initial_packed_states,
@@ -16951,6 +17438,7 @@ impl HierarchosTrainingGraph {
         policy: HierarchosTapeMemoryPolicy,
         readback_policy: HierarchosTokenTapeReadbackPolicy,
     ) -> Result<HierarchosBudgetedTokenTapeTrainResult> {
+        self.require_training()?;
         self.train_raw_token_labeled_sequences_budgeted_with_update_mode_and_readback_policy(
             batch,
             h_initial_packed_states,
@@ -16982,6 +17470,7 @@ impl HierarchosTrainingGraph {
         policy: HierarchosTapeMemoryPolicy,
         readback_policy: HierarchosTokenTapeReadbackPolicy,
     ) -> Result<HierarchosBudgetedTokenTapeTrainResult> {
+        self.require_training()?;
         self.train_raw_token_labeled_sequences_budgeted_with_source_scale_and_readback_policy(
             batch,
             h_initial_packed_states,
@@ -17016,7 +17505,8 @@ impl HierarchosTrainingGraph {
         readback_policy: HierarchosTokenTapeReadbackPolicy,
         loss_scaling: &mut HierarchosLossScalingState,
     ) -> Result<HierarchosBudgetedTokenTapeTrainResult> {
-        if self.dynamic_loss_scale_control.host_scale_metadata_stale() {
+        self.require_training()?;
+        if self.training.read()?.dynamic_loss_scale_control.host_scale_metadata_stale() {
             bail!(
                 "dynamic loss-scale host metadata is stale; synchronize device scaler metadata before using the host-scaled backward path"
             );
@@ -17059,7 +17549,8 @@ impl HierarchosTrainingGraph {
         readback_policy: HierarchosTokenTapeReadbackPolicy,
         loss_scaling: &mut HierarchosLossScalingState,
     ) -> Result<HierarchosBudgetedTokenTapeTrainResult> {
-        if !self.dynamic_loss_scale_control.host_scale_metadata_stale() {
+        self.require_training()?;
+        if !self.training.read()?.dynamic_loss_scale_control.host_scale_metadata_stale() {
             bail!(
                 "device-resident budgeted dynamic backward requires a device-authoritative scaler; bootstrap one host-scaled window and close it with a device-resident dynamic wavefront finisher first"
             );
@@ -17190,6 +17681,7 @@ impl HierarchosTrainingGraph {
         policy: HierarchosTapeMemoryPolicy,
         readback_policy: HierarchosTokenTapeReadbackPolicy,
     ) -> Result<HierarchosBudgetedTokenTapeTrainResult> {
+        self.require_training()?;
         self.train_raw_token_labeled_sequences_with_plan_and_source_scale_and_readback_policy(
             batch,
             h_initial_packed_states,
@@ -17226,7 +17718,8 @@ impl HierarchosTrainingGraph {
         readback_policy: HierarchosTokenTapeReadbackPolicy,
         loss_scaling: &mut HierarchosLossScalingState,
     ) -> Result<HierarchosBudgetedTokenTapeTrainResult> {
-        if self.dynamic_loss_scale_control.host_scale_metadata_stale() {
+        self.require_training()?;
+        if self.training.read()?.dynamic_loss_scale_control.host_scale_metadata_stale() {
             bail!(
                 "dynamic loss-scale host metadata is stale; synchronize device scaler metadata before using the host-scaled backward path"
             );
@@ -17272,7 +17765,8 @@ impl HierarchosTrainingGraph {
         readback_policy: HierarchosTokenTapeReadbackPolicy,
         loss_scaling: &mut HierarchosLossScalingState,
     ) -> Result<HierarchosBudgetedTokenTapeTrainResult> {
-        if !self.dynamic_loss_scale_control.host_scale_metadata_stale() {
+        self.require_training()?;
+        if !self.training.read()?.dynamic_loss_scale_control.host_scale_metadata_stale() {
             bail!(
                 "device-resident planned dynamic backward requires a device-authoritative scaler; bootstrap one host-scaled window and close it with a device-resident dynamic wavefront finisher first"
             );
@@ -17403,6 +17897,7 @@ impl HierarchosTrainingGraph {
         policy: HierarchosTapeMemoryPolicy,
         readback_policy: HierarchosTokenTapeReadbackPolicy,
     ) -> Result<HierarchosBudgetedTokenTapeTrainResult> {
+        self.require_training()?;
         self.train_zero_state_raw_token_labeled_sequences_budgeted_with_update_mode(
             batch,
             inputs,
@@ -17429,6 +17924,7 @@ impl HierarchosTrainingGraph {
         policy: HierarchosTapeMemoryPolicy,
         readback_policy: HierarchosTokenTapeReadbackPolicy,
     ) -> Result<HierarchosBudgetedTokenTapeTrainResult> {
+        self.require_training()?;
         if batch == 0 {
             bail!("zero-state budgeted labeled raw-token batch must be positive");
         }
@@ -17478,6 +17974,7 @@ impl HierarchosTrainingGraph {
         readback_policy: HierarchosTokenTapeReadbackPolicy,
         loss_scaling: &mut HierarchosLossScalingState,
     ) -> Result<HierarchosBudgetedTokenTapeTrainResult> {
+        self.require_training()?;
         if batch == 0 {
             bail!("zero-state budgeted dynamic labeled raw-token batch must be positive");
         }
@@ -17526,6 +18023,7 @@ impl HierarchosTrainingGraph {
         readback_policy: HierarchosTokenTapeReadbackPolicy,
         loss_scaling: &mut HierarchosLossScalingState,
     ) -> Result<HierarchosBudgetedTokenTapeTrainResult> {
+        self.require_training()?;
         if batch == 0 {
             bail!("zero-state budgeted device-resident dynamic labeled raw-token batch must be positive");
         }
@@ -17579,6 +18077,7 @@ impl HierarchosTrainingGraph {
         policy: HierarchosTapeMemoryPolicy,
         readback_policy: HierarchosTokenTapeReadbackPolicy,
     ) -> Result<HierarchosBudgetedTokenTapeTrainResult> {
+        self.require_training()?;
         if batch == 0 {
             bail!("zero-state planned labeled raw-token batch must be positive");
         }
@@ -17630,6 +18129,7 @@ impl HierarchosTrainingGraph {
         readback_policy: HierarchosTokenTapeReadbackPolicy,
         loss_scaling: &mut HierarchosLossScalingState,
     ) -> Result<HierarchosBudgetedTokenTapeTrainResult> {
+        self.require_training()?;
         if batch == 0 {
             bail!("zero-state planned dynamic labeled raw-token batch must be positive");
         }
@@ -17683,6 +18183,7 @@ impl HierarchosTrainingGraph {
         readback_policy: HierarchosTokenTapeReadbackPolicy,
         loss_scaling: &mut HierarchosLossScalingState,
     ) -> Result<HierarchosBudgetedTokenTapeTrainResult> {
+        self.require_training()?;
         if batch == 0 {
             bail!("zero-state planned device-resident dynamic labeled raw-token batch must be positive");
         }
@@ -17738,6 +18239,7 @@ impl HierarchosTrainingGraph {
         normalization: HierarchosSequenceGradientNormalization,
         policy: HierarchosTapeMemoryPolicy,
     ) -> Result<HierarchosBudgetedTokenTapeTrainResult> {
+        self.require_training()?;
         self.train_raw_token_tape_sequences_budgeted_with_readback_policy(
             batch,
             h_initial_packed_states,
@@ -17762,6 +18264,7 @@ impl HierarchosTrainingGraph {
         policy: HierarchosTapeMemoryPolicy,
         readback_policy: HierarchosTokenTapeReadbackPolicy,
     ) -> Result<HierarchosBudgetedTokenTapeTrainResult> {
+        self.require_training()?;
         self.train_raw_token_tape_sequences_budgeted_with_update_mode_and_readback_policy(
             batch,
             h_initial_packed_states,
@@ -17788,6 +18291,7 @@ impl HierarchosTrainingGraph {
         policy: HierarchosTapeMemoryPolicy,
         readback_policy: HierarchosTokenTapeReadbackPolicy,
     ) -> Result<HierarchosBudgetedTokenTapeTrainResult> {
+        self.require_training()?;
         self.train_raw_token_tape_sequences_budgeted_with_source_scale_and_readback_policy(
             batch,
             h_initial_packed_states,
@@ -17878,6 +18382,7 @@ impl HierarchosTrainingGraph {
         state_checkpoint_stride: usize,
         policy: HierarchosTapeMemoryPolicy,
     ) -> Result<HierarchosBudgetedTokenTapeTrainResult> {
+        self.require_training()?;
         self.train_raw_token_tape_sequences_with_plan_and_readback_policy(
             batch,
             h_initial_packed_states,
@@ -17906,6 +18411,7 @@ impl HierarchosTrainingGraph {
         policy: HierarchosTapeMemoryPolicy,
         readback_policy: HierarchosTokenTapeReadbackPolicy,
     ) -> Result<HierarchosBudgetedTokenTapeTrainResult> {
+        self.require_training()?;
         self.train_raw_token_tape_sequences_with_plan_and_update_mode_and_readback_policy(
             batch,
             h_initial_packed_states,
@@ -17940,6 +18446,7 @@ impl HierarchosTrainingGraph {
         policy: HierarchosTapeMemoryPolicy,
         readback_policy: HierarchosTokenTapeReadbackPolicy,
     ) -> Result<HierarchosBudgetedTokenTapeTrainResult> {
+        self.require_training()?;
         self.train_raw_token_tape_sequences_with_plan_and_source_scale_and_readback_policy(
             batch,
             h_initial_packed_states,
@@ -18201,22 +18708,22 @@ impl HierarchosTrainingGraph {
 
         commands.readback_f32(
             &tape.h_states[shadow_steps.len()],
-            &tape.h_final_state_readback,
+            &tape.reverse()?.h_final_state_readback,
             tape.h_state_len,
         )?;
         commands.readback_f32(
             &tape.l_states[shadow_steps.len()],
-            &tape.l_final_state_readback,
+            &tape.reverse()?.l_final_state_readback,
             tape.l_state_len,
         )?;
         commands.readback_f32(
-            &tape.h_adjoint,
-            &tape.h_initial_adjoint_readback,
+            &tape.reverse()?.h_adjoint,
+            &tape.reverse()?.h_initial_adjoint_readback,
             tape.h_state_len,
         )?;
         commands.readback_f32(
-            &tape.l_adjoint,
-            &tape.l_initial_adjoint_readback,
+            &tape.reverse()?.l_adjoint,
+            &tape.reverse()?.l_initial_adjoint_readback,
             tape.l_state_len,
         )?;
         for token_index in 0..shadow_steps.len() {
@@ -18394,6 +18901,7 @@ impl HierarchosTrainingGraph {
         h_packed_state_adjoint: &[f32],
         l_packed_state_adjoint: &[f32],
     ) -> Result<()> {
+        self.require_training()?;
         validate_f32_input(
             "sequence-state h_packed_state_adjoint",
             h_packed_state_adjoint,
@@ -18421,6 +18929,7 @@ impl HierarchosTrainingGraph {
         &self,
         arena: &HierarchosSequenceStateArena,
     ) -> Result<()> {
+        self.require_training()?;
         let expected_h_state_len = arena
             .batch
             .checked_mul(self.config.h_hidden)
@@ -18465,6 +18974,7 @@ impl HierarchosTrainingGraph {
         &self,
         arena: &HierarchosSequenceStateArena,
     ) -> Result<HierarchosSequenceStateSnapshot> {
+        self.require_training()?;
         let mut commands = vulkan::ComputeBatch::new_with_persistent_upload_arena(
             &self.device,
             Arc::clone(&arena.upload_arena),
@@ -18495,22 +19005,61 @@ impl HierarchosTrainingGraph {
     /// parity/checkpoint seam while the full-model optimizer state is being
     /// consolidated.
     pub fn out_norm_parameters(&self) -> Result<(Vec<f32>, Vec<f32>)> {
-        Ok((self.output.norm_weights()?, self.output.norm_bias()?))
+        if let Some(head) = &self.inference_head { return Ok(head.parameters()); }
+        Ok((self.training.read()?.output.norm_weights()?, self.training.read()?.output.norm_bias()?))
+    }
+
+    /// Run the shared out-norm affine and the tied LM head on the device for
+    /// the last forward sweep's final pre-norm hidden state.
+    ///
+    /// The hidden state never leaves Vulkan. Only the resulting logits are
+    /// read back, and only because the caller asked for full-vocabulary
+    /// diagnostics. Device-side argmax would be the next step for generation.
+    pub fn device_logits_from_final_hidden(&self, rows: usize) -> Result<Vec<f32>> {
+        if let Some(head) = &self.inference_head {
+            return head.run(&self.device, &self.final_pre_norm_hidden, rows, false).map(|(_, logits, _)| logits);
+        }
+        self.training.read()?.output
+            .logits_from_pre_norm_hidden(&self.final_pre_norm_hidden, rows)
+    }
+
+    /// Out-norm + tied head that also returns the device-normalized
+    /// hidden row. Used only by operand-matched head diagnostics; the selected
+    /// inference route reads logits alone.
+    pub fn device_normed_hidden_and_logits_from_final_hidden(
+        &self,
+        rows: usize,
+    ) -> Result<(Vec<f32>, Vec<f32>)> {
+        if let Some(head) = &self.inference_head {
+            return head.run(&self.device, &self.final_pre_norm_hidden, rows, true).map(|(norm, logits, _)| (norm, logits));
+        }
+        self.training.read()?.output
+            .normed_hidden_and_logits_from_pre_norm_hidden(&self.final_pre_norm_hidden, rows)
+    }
+
+    /// Return a device head comparison with the arithmetic probe attached.
+    #[cfg(target_os = "android")]
+    pub fn probe_inference_head(&self, rows: usize) -> Result<(Vec<f32>, Vec<f32>, Vec<f32>)> {
+        self.inference_head.as_ref().context("requires inference-only graph")?
+            .run(&self.device, &self.final_pre_norm_hidden, rows, true)
     }
 
     /// Snapshot the ten-tensor manager/worker AdamW registry. This is the first
     /// checkpointable piece of the future full-model registry; the same state
     /// object is serialized as ordinary FP32 SafeTensors moment arrays.
     pub fn projection_optimizer_state(&self) -> Result<AdamWOptimizerState> {
+        self.require_training()?;
         self.projections.optimizer_state()
     }
 
     pub fn save_projection_optimizer_checkpoint(&self, path: impl AsRef<Path>) -> Result<()> {
+        self.require_training()?;
         let state = self.projection_optimizer_state()?;
         write_adamw_optimizer_state(path.as_ref(), &state)
     }
 
     pub fn load_projection_optimizer_checkpoint(&mut self, path: impl AsRef<Path>) -> Result<()> {
+        self.require_training()?;
         let state = read_adamw_optimizer_state(path.as_ref())?;
         self.projections.load_optimizer_state(&state)
     }
@@ -18519,13 +19068,15 @@ impl HierarchosTrainingGraph {
     /// Slot names are the exact model-package tensor names, making this state
     /// directly resumable alongside the ordinary PyTorch-layout SafeTensors.
     pub fn full_model_optimizer_state(&self) -> Result<AdamWOptimizerState> {
-        self.full_model_optimizer.state_snapshot()
+        self.require_training()?;
+        self.training.read()?.full_model_optimizer.state_snapshot()
     }
 
     /// Read the canonical in-flight gradient registry at a microbatch boundary.
     /// The tied LM-head entry is sourced from whichever physical topology owns
     /// it for the current window, while the returned names remain portable.
     pub fn full_model_pending_gradient_snapshots(&self) -> Result<Vec<RwkvParameterSnapshot>> {
+        self.require_training()?;
         if !self.full_model_accumulation_open {
             bail!("pending full-model gradients require an open accumulation window");
         }
@@ -18540,7 +19091,7 @@ impl HierarchosTrainingGraph {
         let override_gradient = lm_gradient
             .as_ref()
             .map(|gradient| (LM_HEAD_WEIGHT_TENSOR_NAME, gradient));
-        self.full_model_optimizer
+        self.training.read()?.full_model_optimizer
             .gradient_state_snapshot_with_override(override_gradient)
     }
 
@@ -18580,15 +19131,14 @@ impl HierarchosTrainingGraph {
             None
         };
         let ltm_alignment_cost_total = if self.ltm_alignment_controller.enabled() {
-            let reducer = self
-                .ltm_alignment_cost_sum_reducer
+            let reducer = self.training.read()?.ltm_alignment_cost_sum_reducer
                 .as_ref()
                 .context("distributed LTM alignment cost reducer is unavailable")?;
             let mut commands = vulkan::ComputeBatch::new(&self.device)?;
             reducer.record_sum(
                 &mut commands,
-                &self.ltm_alignment_cost_accum,
-                self.ltm_alignment_cost_accum.f32_capacity(),
+                &self.training.read()?.ltm_alignment_cost_accum,
+                self.training.read()?.ltm_alignment_cost_accum.f32_capacity(),
             )?;
             commands.submit()?;
             let total = reducer.read_sum()?;
@@ -18604,8 +19154,8 @@ impl HierarchosTrainingGraph {
         Ok(PendingGradientShardMetadata {
             architecture_revision: self.config.architecture_revision.clone(),
             training_precision_policy: self.training_precision_policy.label().to_string(),
-            optimizer_step: self.full_model_optimizer.current_step(),
-            optimizer_tensor_count: self.full_model_optimizer.tensor_count(),
+            optimizer_step: self.training.read()?.full_model_optimizer.current_step(),
+            optimizer_tensor_count: self.training.read()?.full_model_optimizer.tensor_count(),
             training_step: self.training_step(),
             normalization: accumulation.normalization,
             consumed_token_count: accumulation.consumed_token_count,
@@ -18626,6 +19176,7 @@ impl HierarchosTrainingGraph {
     /// `accumulate_full_model_pending_gradients_streamed_from` to bound host
     /// gradient memory independently of model size.
     pub fn full_model_pending_gradient_shard(&self) -> Result<HierarchosPendingGradientShard> {
+        self.require_training()?;
         let metadata = self.full_model_pending_gradient_metadata()?;
         Ok(HierarchosPendingGradientShard {
             architecture_revision: metadata.architecture_revision,
@@ -18664,6 +19215,7 @@ impl HierarchosTrainingGraph {
         &mut self,
         shard: &HierarchosPendingGradientShard,
     ) -> Result<()> {
+        self.require_training()?;
         if !self.full_model_accumulation_open {
             bail!("distributed pending-gradient import requires an open destination window");
         }
@@ -18681,15 +19233,15 @@ impl HierarchosTrainingGraph {
                 self.training_precision_policy.label()
             );
         }
-        if shard.optimizer_step != self.full_model_optimizer.current_step()
-            || shard.optimizer_tensor_count != self.full_model_optimizer.tensor_count()
+        if shard.optimizer_step != self.training.read()?.full_model_optimizer.current_step()
+            || shard.optimizer_tensor_count != self.training.read()?.full_model_optimizer.tensor_count()
         {
             bail!(
                 "distributed gradient shard optimizer step/tensors={}/{} does not match destination {}/{}",
                 shard.optimizer_step,
                 shard.optimizer_tensor_count,
-                self.full_model_optimizer.current_step(),
-                self.full_model_optimizer.tensor_count()
+                self.training.read()?.full_model_optimizer.current_step(),
+                self.training.read()?.full_model_optimizer.tensor_count()
             );
         }
         if shard.training_step != self.training_step() {
@@ -18849,8 +19401,7 @@ impl HierarchosTrainingGraph {
             .as_ref()
             .map(|gradient| (LM_HEAD_WEIGHT_TENSOR_NAME, gradient));
         let mut commands = vulkan::ComputeBatch::new(&self.device)?;
-        let uploaded_gradients = self
-            .full_model_optimizer
+        let uploaded_gradients = self.training.read()?.full_model_optimizer
             .record_accumulate_gradient_state_with_override(
                 &mut commands,
                 &shard.gradients,
@@ -18862,25 +19413,25 @@ impl HierarchosTrainingGraph {
             // the gradient reduction itself is commutative: the latest shard
             // replaces the controller observation on the destination.
             commands.fill_zero_f32(
-                &self.ltm_alignment_cost_accum,
-                self.ltm_alignment_cost_accum.f32_capacity(),
+                &self.training.read()?.ltm_alignment_cost_accum,
+                self.training.read()?.ltm_alignment_cost_accum.f32_capacity(),
             )?;
             if shard.ltm_alignment_cost_total != 0.0 {
                 commands.update_f32_at(
-                    &self.ltm_alignment_cost_accum,
+                    &self.training.read()?.ltm_alignment_cost_accum,
                     0,
                     shard.ltm_alignment_cost_total,
                 )?;
             }
             None
         } else if shard.ltm_alignment_cost_total != 0.0 {
-            let len = self.ltm_alignment_cost_accum.f32_capacity();
+            let len = self.training.read()?.ltm_alignment_cost_accum.f32_capacity();
             let upload = GpuBuffer::transient_f32(&self.device, len)?;
             commands.fill_zero_f32(&upload, len)?;
             commands.update_f32_at(&upload, 0, shard.ltm_alignment_cost_total)?;
             self.record_worker_vector_accumulate(
                 &mut commands,
-                &self.ltm_alignment_cost_accum,
+                &self.training.read()?.ltm_alignment_cost_accum,
                 &upload,
                 len,
             )?;
@@ -18928,15 +19479,15 @@ impl HierarchosTrainingGraph {
                 self.training_precision_policy.label()
             );
         }
-        if shard.optimizer_step != self.full_model_optimizer.current_step()
-            || shard.optimizer_tensor_count != self.full_model_optimizer.tensor_count()
+        if shard.optimizer_step != self.training.read()?.full_model_optimizer.current_step()
+            || shard.optimizer_tensor_count != self.training.read()?.full_model_optimizer.tensor_count()
         {
             bail!(
                 "distributed gradient shard optimizer step/tensors={}/{} does not match destination {}/{}",
                 shard.optimizer_step,
                 shard.optimizer_tensor_count,
-                self.full_model_optimizer.current_step(),
-                self.full_model_optimizer.tensor_count()
+                self.training.read()?.full_model_optimizer.current_step(),
+                self.training.read()?.full_model_optimizer.tensor_count()
             );
         }
         if shard.training_step != self.training_step() {
@@ -19109,25 +19660,25 @@ impl HierarchosTrainingGraph {
     ) -> Result<Option<GpuBuffer>> {
         if plan.exact_pytorch_tbptt {
             commands.fill_zero_f32(
-                &self.ltm_alignment_cost_accum,
-                self.ltm_alignment_cost_accum.f32_capacity(),
+                &self.training.read()?.ltm_alignment_cost_accum,
+                self.training.read()?.ltm_alignment_cost_accum.f32_capacity(),
             )?;
             if plan.ltm_alignment_cost_total != 0.0 {
                 commands.update_f32_at(
-                    &self.ltm_alignment_cost_accum,
+                    &self.training.read()?.ltm_alignment_cost_accum,
                     0,
                     plan.ltm_alignment_cost_total,
                 )?;
             }
             Ok(None)
         } else if plan.ltm_alignment_cost_total != 0.0 {
-            let len = self.ltm_alignment_cost_accum.f32_capacity();
+            let len = self.training.read()?.ltm_alignment_cost_accum.f32_capacity();
             let upload = GpuBuffer::transient_f32(&self.device, len)?;
             commands.fill_zero_f32(&upload, len)?;
             commands.update_f32_at(&upload, 0, plan.ltm_alignment_cost_total)?;
             self.record_worker_vector_accumulate(
                 commands,
-                &self.ltm_alignment_cost_accum,
+                &self.training.read()?.ltm_alignment_cost_accum,
                 &upload,
                 len,
             )?;
@@ -19175,7 +19726,7 @@ impl HierarchosTrainingGraph {
             0,
             pending.len,
         )?;
-        self.full_model_optimizer
+        self.training.read()?.full_model_optimizer
             .record_accumulate_gradient_range_with_override(
                 &mut commands,
                 pending.tensor_index,
@@ -19214,7 +19765,7 @@ impl HierarchosTrainingGraph {
                 source_device,
                 &self.device,
                 chunk_capacity,
-                &self.optimizer_transport_scratch_slots,
+                &self.training.read()?.optimizer_transport_scratch_slots,
             ) {
                 Ok(upgraded) => return Ok((upgraded, false)),
                 Err(err) => {
@@ -19231,7 +19782,7 @@ impl HierarchosTrainingGraph {
                 source_device,
                 &self.device,
                 chunk_capacity,
-                &self.optimizer_transport_scratch_slots,
+                &self.training.read()?.optimizer_transport_scratch_slots,
             )?,
             false,
         ))
@@ -19256,6 +19807,7 @@ impl HierarchosTrainingGraph {
     pub fn full_model_pending_gradient_transport_source(
         &self,
     ) -> Result<HierarchosPendingGradientTransportSource> {
+        self.require_training()?;
         self.full_model_pending_gradient_transport_source_impl(true)
     }
 
@@ -19272,6 +19824,7 @@ impl HierarchosTrainingGraph {
     pub fn full_model_pending_gradient_transport_source_for_dynamic_loss_scaling(
         &self,
     ) -> Result<HierarchosPendingGradientTransportSource> {
+        self.require_training()?;
         self.full_model_pending_gradient_transport_source_impl(false)
     }
 
@@ -19297,8 +19850,7 @@ impl HierarchosTrainingGraph {
         let source_override = source_lm_gradient
             .as_ref()
             .map(|gradient| (LM_HEAD_WEIGHT_TENSOR_NAME, gradient));
-        let optimizer = self
-            .full_model_optimizer
+        let optimizer = self.training.read()?.full_model_optimizer
             .pending_gradient_source_with_override(source_override)?;
         Ok(HierarchosPendingGradientTransportSource {
             device: self.device.clone(),
@@ -19312,6 +19864,7 @@ impl HierarchosTrainingGraph {
         replica: &HierarchosTrainingGraph,
         max_chunk_values: usize,
     ) -> Result<HierarchosGradientStreamStats> {
+        self.require_training()?;
         let source = replica.full_model_pending_gradient_transport_source()?;
         self.accumulate_full_model_pending_gradients_streamed_from_source(&source, max_chunk_values)
     }
@@ -19324,13 +19877,14 @@ impl HierarchosTrainingGraph {
         source: &HierarchosPendingGradientTransportSource,
         max_chunk_values: usize,
     ) -> Result<HierarchosGradientStreamStats> {
+        self.require_training()?;
         if max_chunk_values == 0 {
             bail!("streamed gradient transport chunk size must be positive");
         }
         let plan = self.plan_pending_gradient_merge(&source.metadata)?;
 
         let source_layout = source.optimizer.gradient_layout();
-        let destination_layout = self.full_model_optimizer.gradient_layout();
+        let destination_layout = self.training.read()?.full_model_optimizer.gradient_layout();
         if source_layout != destination_layout {
             let mismatch = source_layout
                 .iter()
@@ -19382,7 +19936,7 @@ impl HierarchosTrainingGraph {
                         &source.device,
                         &self.device,
                         chunk_capacity,
-                        self.optimizer_transport_scratch_slots[slot_index].clone(),
+                        self.training.read()?.optimizer_transport_scratch_slots[slot_index].clone(),
                     )
                 })
                 .collect::<Result<Vec<_>>>()
@@ -19433,7 +19987,7 @@ impl HierarchosTrainingGraph {
                         // the canonical optimizer gradient registry. No CPU fence
                         // or memcpy sits between the replica DMA and this dispatch.
                         let mut destination_commands = vulkan::ComputeBatch::new(&self.device)?;
-                        self.full_model_optimizer
+                        self.training.read()?.full_model_optimizer
                             .record_accumulate_gradient_range_with_override(
                                 &mut destination_commands,
                                 tensor_index,
@@ -19627,7 +20181,7 @@ impl HierarchosTrainingGraph {
                             &slot.destination_window,
                             slot.capacity_values,
                         )?;
-                        self.full_model_optimizer
+                        self.training.read()?.full_model_optimizer
                             .record_accumulate_gradient_range_with_override(
                                 &mut destination_commands,
                                 tensor_index,
@@ -19737,8 +20291,8 @@ impl HierarchosTrainingGraph {
                     &source.device,
                     &self.device,
                     chunk_capacity,
-                    self.optimizer_transport_upload_slots[slot_index].clone(),
-                    self.optimizer_transport_scratch_slots[slot_index].clone(),
+                    self.training.read()?.optimizer_transport_upload_slots[slot_index].clone(),
+                    self.training.read()?.optimizer_transport_scratch_slots[slot_index].clone(),
                 )
             })
             .collect::<Result<Vec<_>>>()?;
@@ -19892,13 +20446,14 @@ impl HierarchosTrainingGraph {
         metadata: &PendingGradientShardMetadata,
         max_chunk_values: usize,
     ) -> Result<HierarchosGradientStreamStats> {
+        self.require_training()?;
         if max_chunk_values == 0 {
             bail!("streamed gradient transport chunk size must be positive");
         }
         let plan = self.plan_pending_gradient_merge(metadata)?;
 
-        let source_layout = self.full_model_optimizer.gradient_layout();
-        let destination_layout = self.full_model_optimizer.gradient_layout();
+        let source_layout = self.training.read()?.full_model_optimizer.gradient_layout();
+        let destination_layout = self.training.read()?.full_model_optimizer.gradient_layout();
         if source_layout != destination_layout {
             bail!("remote gradient registry layout mismatch");
         }
@@ -19933,8 +20488,8 @@ impl HierarchosTrainingGraph {
                     &self.device,
                     &self.device,
                     chunk_capacity,
-                    self.optimizer_transport_upload_slots[0].clone(),
-                    self.optimizer_transport_scratch_slots[0].clone(),
+                    self.training.read()?.optimizer_transport_upload_slots[0].clone(),
+                    self.training.read()?.optimizer_transport_scratch_slots[0].clone(),
                 )
             })
             .collect::<Result<Vec<_>>>()?;
@@ -20083,7 +20638,7 @@ impl HierarchosTrainingGraph {
             0,
             pending.len,
         )?;
-        self.full_model_optimizer
+        self.training.read()?.full_model_optimizer
             .record_accumulate_gradient_range_with_override(
                 &mut commands,
                 pending.tensor_index,
@@ -20114,6 +20669,7 @@ impl HierarchosTrainingGraph {
         sink: &mut crate::distributed::NetworkSendChannel,
         max_chunk_values: usize,
     ) -> Result<HierarchosGradientStreamStats> {
+        self.require_training()?;
         if max_chunk_values == 0 {
             bail!("remote gradient stream chunk size must be positive");
         }
@@ -20192,6 +20748,7 @@ impl HierarchosTrainingGraph {
         recv: &mut crate::distributed::NetworkGradientSource,
         max_chunk_values: usize,
     ) -> Result<HierarchosGradientStreamStats> {
+        self.require_training()?;
         if max_chunk_values == 0 {
             bail!("allreduce chunk size must be positive");
         }
@@ -20284,6 +20841,7 @@ impl HierarchosTrainingGraph {
     /// SHA-256 over all parameter values (name + length + bits). Used to verify
     /// that two ranks' optimizers stayed bit-identical after a distributed step.
     pub fn full_model_weight_checksum(&self) -> Result<String> {
+        self.require_training()?;
         use sha2::{Digest, Sha256};
         let snapshots = self.full_model_parameter_snapshots()?;
         let mut hasher = Sha256::new();
@@ -20319,7 +20877,7 @@ impl HierarchosTrainingGraph {
                 source.training_precision_policy
             );
         }
-        if self.full_model_optimizer.gradient_layout() != source.optimizer.gradient_layout() {
+        if self.training.read()?.full_model_optimizer.gradient_layout() != source.optimizer.gradient_layout() {
             bail!("streamed replica optimizer registries do not match");
         }
         source.ltm_alignment_controller.validate_policy()?;
@@ -20371,7 +20929,7 @@ impl HierarchosTrainingGraph {
             (false, None) => {}
         }
         self.ltm_alignment_controller = source.ltm_alignment_controller.clone();
-        self.ltm_alignment_device_control
+        self.training.write()?.ltm_alignment_device_control
             .invalidate_device_authority();
         self.sync_ltm_alignment_config();
         self.full_model_accumulation_normalization = None;
@@ -20388,6 +20946,7 @@ impl HierarchosTrainingGraph {
     pub fn full_model_replica_transport_source(
         &self,
     ) -> Result<HierarchosFullModelReplicaTransportSource> {
+        self.require_training()?;
         if self.full_model_accumulation_open {
             bail!("cannot capture a replica transport source while accumulation is open");
         }
@@ -20405,14 +20964,13 @@ impl HierarchosTrainingGraph {
             &self.l_recurrent,
             &self.projections,
             self.token_frontend.as_ref(),
-            &self.output,
+            &self.training.read()?.output,
         )?;
         let trainables = registry
             .iter()
             .map(NamedTrainable::as_trainable)
             .collect::<Vec<_>>();
-        let optimizer = self
-            .full_model_optimizer
+        let optimizer = self.training.read()?.full_model_optimizer
             .replica_state_source(&trainables)?;
         Ok(HierarchosFullModelReplicaTransportSource {
             device: self.device.clone(),
@@ -20428,7 +20986,7 @@ impl HierarchosTrainingGraph {
     /// clock plus every registered per-parameter clock. This is pure topology
     /// metadata and never synchronizes device-owned optimizer state.
     pub fn full_model_optimizer_step_metadata_words(&self) -> usize {
-        self.full_model_optimizer.tensor_count() + 1
+        self.training.0.as_deref().map_or(0, |t| t.full_model_optimizer.tensor_count() + 1)
     }
 
     /// Stream a closed primary replica state directly into this graph without
@@ -20445,6 +21003,7 @@ impl HierarchosTrainingGraph {
         source: &HierarchosFullModelReplicaTransportSource,
         max_chunk_values: usize,
     ) -> Result<Option<HierarchosReplicaStateStreamStats>> {
+        self.require_training()?;
         self.stream_full_model_replica_state_from_source_impl(source, max_chunk_values, None)
     }
 
@@ -20458,6 +21017,7 @@ impl HierarchosTrainingGraph {
         max_chunk_values: usize,
         retirement: &mut HierarchosReplicaStateRangeRetirement,
     ) -> Result<Option<HierarchosReplicaStateStreamStats>> {
+        self.require_training()?;
         self.stream_full_model_replica_state_from_source_impl(
             source,
             max_chunk_values,
@@ -20480,6 +21040,7 @@ impl HierarchosTrainingGraph {
         transport: &mut HierarchosReplicaStateDeviceGroupTransport,
         reservation: &mut HierarchosReplicaStateTimelineReservation,
     ) -> Result<HierarchosReplicaStateStreamStats> {
+        self.require_training()?;
         if max_chunk_values == 0 {
             bail!("predeclared replica-state chunk size must be positive");
         }
@@ -20549,7 +21110,7 @@ impl HierarchosTrainingGraph {
             &self.l_recurrent,
             &self.projections,
             self.token_frontend.as_ref(),
-            &self.output,
+            &self.training.read()?.output,
         )?;
         let destination_trainables = destination_registry
             .iter()
@@ -20591,7 +21152,7 @@ impl HierarchosTrainingGraph {
                     )?;
 
                     let mut destination_commands = vulkan::ComputeBatch::new(&self.device)?;
-                    self.full_model_optimizer.record_replica_state_range_write(
+                    self.training.read()?.full_model_optimizer.record_replica_state_range_write(
                         &mut destination_commands,
                         &destination_trainables,
                         tensor_index,
@@ -20612,7 +21173,7 @@ impl HierarchosTrainingGraph {
                             &mut source_commands,
                             &transport.step_metadata_peer_window,
                         )?;
-                        self.full_model_optimizer
+                        self.training.write()?.full_model_optimizer
                             .record_replica_step_metadata_write(
                                 &mut destination_commands,
                                 &source.optimizer,
@@ -20664,7 +21225,7 @@ impl HierarchosTrainingGraph {
         // submission-object retirement ring. Any subsequent replica compute
         // submission lands after this refresh on the same queue.
         let mut refresh = vulkan::ComputeBatch::new(&self.device)?;
-        self.full_model_optimizer
+        self.training.read()?.full_model_optimizer
             .record_refresh_parameter_mirrors(&mut refresh, &destination_trainables)?;
         let refresh_submission = refresh.submit_async()?;
         let refresh_completion = refresh_submission.timeline_wait().context(
@@ -20762,7 +21323,7 @@ impl HierarchosTrainingGraph {
             &self.l_recurrent,
             &self.projections,
             self.token_frontend.as_ref(),
-            &self.output,
+            &self.training.read()?.output,
         )?;
         let destination_trainables = destination_registry
             .iter()
@@ -20776,7 +21337,7 @@ impl HierarchosTrainingGraph {
                         &source.device,
                         &self.device,
                         chunk_capacity,
-                        self.optimizer_transport_scratch_slots[slot_index].clone(),
+                        self.training.read()?.optimizer_transport_scratch_slots[slot_index].clone(),
                     )
                 })
                 .collect::<Result<Vec<_>>>()
@@ -20828,7 +21389,7 @@ impl HierarchosTrainingGraph {
                         )?;
 
                         let mut destination_commands = vulkan::ComputeBatch::new(&self.device)?;
-                        self.full_model_optimizer.record_replica_state_range_write(
+                        self.training.read()?.full_model_optimizer.record_replica_state_range_write(
                             &mut destination_commands,
                             &destination_trainables,
                             tensor_index,
@@ -20846,7 +21407,7 @@ impl HierarchosTrainingGraph {
                                 &mut source_commands,
                                 &step_metadata_peer_window,
                             )?;
-                            self.full_model_optimizer
+                            self.training.write()?.full_model_optimizer
                                 .record_replica_step_metadata_write(
                                     &mut destination_commands,
                                     &source.optimizer,
@@ -20942,7 +21503,7 @@ impl HierarchosTrainingGraph {
                 "device-group replica-state stream traversed {state_range_index} ranges; expected {state_range_count}"
             );
             let mut refresh = vulkan::ComputeBatch::new(&self.device)?;
-            self.full_model_optimizer
+            self.training.read()?.full_model_optimizer
                 .record_refresh_parameter_mirrors(&mut refresh, &destination_trainables)?;
             refresh.submit()?;
             drop(destination_trainables);
@@ -21079,7 +21640,7 @@ impl HierarchosTrainingGraph {
                                 &step_metadata_destination_window,
                                 step_metadata_words,
                             )?;
-                            self.full_model_optimizer
+                            self.training.write()?.full_model_optimizer
                                 .record_replica_step_metadata_write(
                                     &mut destination_commands,
                                     &source.optimizer,
@@ -21091,7 +21652,7 @@ impl HierarchosTrainingGraph {
                             )?;
                             step_metadata_source_requires_acquire = true;
                         }
-                        self.full_model_optimizer.record_replica_state_range_write(
+                        self.training.read()?.full_model_optimizer.record_replica_state_range_write(
                             &mut destination_commands,
                             &destination_trainables,
                             tensor_index,
@@ -21152,7 +21713,7 @@ impl HierarchosTrainingGraph {
                 "opaque replica-state stream traversed {state_range_index} ranges; expected {state_range_count}"
             );
             let mut refresh = vulkan::ComputeBatch::new(&self.device)?;
-            self.full_model_optimizer
+            self.training.read()?.full_model_optimizer
                 .record_refresh_parameter_mirrors(&mut refresh, &destination_trainables)?;
             refresh.submit()?;
             Ok(())
@@ -21204,6 +21765,7 @@ impl HierarchosTrainingGraph {
         source: &HierarchosTrainingGraph,
         max_chunk_values: usize,
     ) -> Result<Option<HierarchosReplicaStateStreamStats>> {
+        self.require_training()?;
         let source = source.full_model_replica_transport_source()?;
         self.stream_full_model_replica_state_from_source(&source, max_chunk_values)
     }
@@ -21213,28 +21775,30 @@ impl HierarchosTrainingGraph {
     /// recurrent/projection/output registry plus all learned coherent-v9
     /// token/memory tensors; the tied `lm_head.weight` appears exactly once.
     pub fn full_model_parameter_snapshots(&self) -> Result<Vec<RwkvParameterSnapshot>> {
+        self.require_training()?;
         let registry = full_model_named_trainables(
             &self.h_recurrent,
             &self.l_recurrent,
             &self.projections,
             self.token_frontend.as_ref(),
-            &self.output,
+            &self.training.read()?.output,
         )?;
         let trainables = registry
             .iter()
             .map(NamedTrainable::as_trainable)
             .collect::<Vec<_>>();
         let mut commands = vulkan::ComputeBatch::new(&self.device)?;
-        self.full_model_optimizer
+        self.training.read()?.full_model_optimizer
             .record_parameter_readback(&mut commands, &trainables)?;
         commands.submit()?;
-        self.full_model_optimizer.read_parameter_snapshots()
+        self.training.read()?.full_model_optimizer.read_parameter_snapshots()
     }
 
     /// Capture the synchronized state needed to clone a completed optimizer
     /// boundary onto another Vulkan adapter. Open gradient windows are excluded
     /// deliberately; those move through `HierarchosPendingGradientShard`.
     pub fn full_model_replica_state(&self) -> Result<HierarchosFullModelReplicaState> {
+        self.require_training()?;
         if self.full_model_accumulation_open {
             bail!("cannot snapshot a closed-step replica state while accumulation is open");
         }
@@ -21263,6 +21827,7 @@ impl HierarchosTrainingGraph {
         &mut self,
         state: &HierarchosFullModelReplicaState,
     ) -> Result<()> {
+        self.require_training()?;
         if self.full_model_accumulation_open {
             bail!("cannot load a full-model replica state into an open accumulation window");
         }
@@ -21300,15 +21865,8 @@ impl HierarchosTrainingGraph {
             bail!("replica LTM alignment policy does not match the active model package");
         }
         {
-            let Self {
-                h_recurrent,
-                l_recurrent,
-                projections,
-                token_frontend,
-                output,
-                full_model_optimizer,
-                ..
-            } = self;
+            let Self { h_recurrent, l_recurrent, projections, token_frontend, .. } = self;
+                let GraphTrainingResources { output, full_model_optimizer, .. } = self.training.write()?;
             let registry = full_model_named_trainables(
                 h_recurrent,
                 l_recurrent,
@@ -21332,7 +21890,7 @@ impl HierarchosTrainingGraph {
             (false, None) => {}
         }
         self.ltm_alignment_controller = state.ltm_alignment_controller.clone();
-        self.ltm_alignment_device_control
+        self.training.write()?.ltm_alignment_device_control
             .invalidate_device_authority();
         self.sync_ltm_alignment_config();
         self.full_model_accumulation_normalization = None;
@@ -21340,7 +21898,7 @@ impl HierarchosTrainingGraph {
         self.val_proj_active_in_window = false;
         self.ltm_alignment_pytorch_tbptt_weighting_in_window = None;
         self.ltm_alignment_readback_pending = false;
-        self.output
+        self.training.write()?.output
             .finalize_external_optimizer_step(state.optimizer.step);
         Ok(())
     }
@@ -21355,6 +21913,7 @@ impl HierarchosTrainingGraph {
         source_model: impl AsRef<Path>,
         destination_model: impl AsRef<Path>,
     ) -> Result<()> {
+        self.require_training()?;
         let snapshots = self.full_model_parameter_snapshots()?;
         let mut replacements = snapshots
             .iter()
@@ -21376,12 +21935,14 @@ impl HierarchosTrainingGraph {
     }
 
     pub fn save_full_model_optimizer_checkpoint(&self, path: impl AsRef<Path>) -> Result<()> {
+        self.require_training()?;
         write_adamw_optimizer_state(path.as_ref(), &self.full_model_optimizer_state()?)
     }
 
     pub fn load_full_model_optimizer_checkpoint(&mut self, path: impl AsRef<Path>) -> Result<()> {
+        self.require_training()?;
         let state = read_adamw_optimizer_state(path.as_ref())?;
-        self.full_model_optimizer.load_state(&state)
+        self.training.write()?.full_model_optimizer.load_state(&state)
     }
 
     /// Export a complete inference-compatible model directory plus the portable
@@ -21393,7 +21954,8 @@ impl HierarchosTrainingGraph {
         source_model_dir: impl AsRef<Path>,
         output_dir: impl AsRef<Path>,
     ) -> Result<HierarchosTrainingCheckpointManifest> {
-        if self.ltm_alignment_device_control.host_metadata_stale() {
+        self.require_training()?;
+        if self.training.read()?.ltm_alignment_device_control.host_metadata_stale() {
             bail!(
                 "training checkpoint export requires synchronized device-resident LTM readiness metadata; call synchronize_ltm_alignment_controller_metadata (or synchronize_dynamic_loss_scaling_metadata) first"
             );
@@ -21515,8 +22077,7 @@ impl HierarchosTrainingGraph {
             let override_gradient = lm_gradient
                 .as_ref()
                 .map(|gradient| (LM_HEAD_WEIGHT_TENSOR_NAME, gradient));
-            let mut state = self
-                .full_model_optimizer
+            let mut state = self.training.read()?.full_model_optimizer
                 .gradient_state_snapshot_with_override(override_gradient)?;
             if self.val_proj_active_in_window
                 && self.ltm_alignment_pytorch_tbptt_weighting_in_window == Some(true)
@@ -21624,6 +22185,7 @@ impl HierarchosTrainingGraph {
         output_dir: impl AsRef<Path>,
         replay: &HierarchosPortableTrainingReplay,
     ) -> Result<HierarchosTrainingCheckpointManifest> {
+        self.require_training()?;
         replay.validate()?;
         let output_dir = output_dir.as_ref();
         let mut manifest = self.export_training_checkpoint_package(source_model_dir, output_dir)?;
@@ -21720,6 +22282,7 @@ impl HierarchosTrainingGraph {
         &mut self,
         package_dir: impl AsRef<Path>,
     ) -> Result<HierarchosTrainingCheckpointManifest> {
+        self.require_training()?;
         let package_dir = package_dir.as_ref();
         let manifest_path = package_dir.join(HIERARCHOS_VULKAN_TRAINING_MANIFEST_FILENAME);
         let manifest: HierarchosTrainingCheckpointManifest = serde_json::from_slice(
@@ -21812,7 +22375,7 @@ impl HierarchosTrainingGraph {
                 &optimizer_slot_names,
             )?;
         }
-        self.full_model_optimizer.load_state(&optimizer_state)?;
+        self.training.write()?.full_model_optimizer.load_state(&optimizer_state)?;
         if let Some(step) = manifest.training_step {
             self.set_training_step(step)?;
         }
@@ -21837,7 +22400,7 @@ impl HierarchosTrainingGraph {
                 );
             }
             self.ltm_alignment_controller = saved_controller.clone();
-            self.ltm_alignment_device_control
+            self.training.write()?.ltm_alignment_device_control
                 .invalidate_device_authority();
             self.val_proj_active_in_window =
                 manifest.accumulation_open && manifest.val_proj_active_in_window;
@@ -21962,7 +22525,7 @@ impl HierarchosTrainingGraph {
             let override_gradient = lm_gradient
                 .as_ref()
                 .map(|gradient| (LM_HEAD_WEIGHT_TENSOR_NAME, gradient));
-            self.full_model_optimizer
+            self.training.read()?.full_model_optimizer
                 .load_gradient_state_with_override(&gradient_state, override_gradient)?;
             self.full_model_accumulation_normalization =
                 Some(FullModelAccumulationNormalizationState {
@@ -22006,6 +22569,7 @@ impl HierarchosTrainingGraph {
         &mut self,
         loss_scaling: &mut HierarchosLossScalingState,
     ) -> Result<u32> {
+        self.require_training()?;
         if !self.full_model_accumulation_open {
             bail!("dynamic loss-scale rehydration requires an open full-model accumulation window");
         }
@@ -22019,7 +22583,7 @@ impl HierarchosTrainingGraph {
         let mut commands = vulkan::ComputeBatch::new(&self.device)?;
         if self.full_model_direct_lm_gradient == Some(true) {
             let lm_gradient = self.shared_lm_head.gradient_buffer()?;
-            self.full_model_optimizer
+            self.training.read()?.full_model_optimizer
                 .record_scale_gradients_with_named_override(
                     &mut commands,
                     source_scale,
@@ -22027,7 +22591,7 @@ impl HierarchosTrainingGraph {
                     &lm_gradient,
                 )?;
         } else {
-            self.full_model_optimizer
+            self.training.read()?.full_model_optimizer
                 .record_scale_gradients(&mut commands, source_scale)?;
         }
         commands.submit()?;
@@ -22040,18 +22604,19 @@ impl HierarchosTrainingGraph {
     /// direct shared-buffer topology, that buffer replaces the optimizer slot
     /// in the scan so the overflow decision follows the exact live step path.
     pub fn pending_full_model_gradients_have_nonfinite(&self) -> Result<bool> {
+        self.require_training()?;
         if !self.full_model_accumulation_open {
             bail!("full-model gradient overflow detection requires an open accumulation window");
         }
         if self.full_model_direct_lm_gradient == Some(true) {
             let lm_gradient = self.shared_lm_head.gradient_buffer()?;
-            self.full_model_optimizer
+            self.training.read()?.full_model_optimizer
                 .accumulated_gradients_have_nonfinite_with_named_override(
                     LM_HEAD_WEIGHT_TENSOR_NAME,
                     &lm_gradient,
                 )
         } else {
-            self.full_model_optimizer
+            self.training.read()?.full_model_optimizer
                 .accumulated_gradients_have_nonfinite()
         }
     }
@@ -22086,15 +22651,8 @@ impl HierarchosTrainingGraph {
         let native_sampled_rows = self.ltm_alignment_controller.sampled_rows_in_window;
         let pytorch_tbptt_ltm_weighting = self.ltm_alignment_pytorch_tbptt_weighting_in_window;
         let alignment_weight = self.ltm_alignment_controller.weight;
-        let Self {
-            h_recurrent,
-            l_recurrent,
-            projections,
-            token_frontend,
-            output,
-            full_model_optimizer,
-            ..
-        } = self;
+        let Self { h_recurrent, l_recurrent, projections, token_frontend, .. } = self;
+            let GraphTrainingResources { output, full_model_optimizer, .. } = self.training.write()?;
         let registry = full_model_named_trainables(
             h_recurrent,
             l_recurrent,
@@ -22198,15 +22756,8 @@ impl HierarchosTrainingGraph {
         let native_sampled_rows = self.ltm_alignment_controller.sampled_rows_in_window;
         let pytorch_tbptt_ltm_weighting = self.ltm_alignment_pytorch_tbptt_weighting_in_window;
         let alignment_weight = self.ltm_alignment_controller.weight;
-        let Self {
-            h_recurrent,
-            l_recurrent,
-            projections,
-            token_frontend,
-            output,
-            full_model_optimizer,
-            ..
-        } = self;
+        let Self { h_recurrent, l_recurrent, projections, token_frontend, .. } = self;
+            let GraphTrainingResources { output, full_model_optimizer, .. } = self.training.write()?;
         let registry = full_model_named_trainables(
             h_recurrent,
             l_recurrent,
@@ -22272,15 +22823,8 @@ impl HierarchosTrainingGraph {
         direct_lm_optimizer_gradient: bool,
     ) -> Result<RwkvDeviceControlledStepPending> {
         let val_proj_active = self.val_proj_active_in_window;
-        let Self {
-            h_recurrent,
-            l_recurrent,
-            projections,
-            token_frontend,
-            output,
-            full_model_optimizer,
-            ..
-        } = self;
+        let Self { h_recurrent, l_recurrent, projections, token_frontend, .. } = self;
+            let GraphTrainingResources { output, full_model_optimizer, .. } = self.training.write()?;
         let registry = full_model_named_trainables(
             h_recurrent,
             l_recurrent,
@@ -22330,15 +22874,8 @@ impl HierarchosTrainingGraph {
         direct_lm_optimizer_gradient: bool,
     ) -> Result<RwkvDeviceControlledStepPending> {
         let val_proj_active = self.val_proj_active_in_window;
-        let Self {
-            h_recurrent,
-            l_recurrent,
-            projections,
-            token_frontend,
-            output,
-            full_model_optimizer,
-            ..
-        } = self;
+        let Self { h_recurrent, l_recurrent, projections, token_frontend, .. } = self;
+            let GraphTrainingResources { output, full_model_optimizer, .. } = self.training.write()?;
         let registry = full_model_named_trainables(
             h_recurrent,
             l_recurrent,
@@ -22393,15 +22930,8 @@ impl HierarchosTrainingGraph {
         let native_sampled_rows = self.ltm_alignment_controller.sampled_rows_in_window;
         let pytorch_tbptt_ltm_weighting = self.ltm_alignment_pytorch_tbptt_weighting_in_window;
         let alignment_weight = self.ltm_alignment_controller.weight;
-        let Self {
-            h_recurrent,
-            l_recurrent,
-            projections,
-            token_frontend,
-            output,
-            full_model_optimizer,
-            ..
-        } = self;
+        let Self { h_recurrent, l_recurrent, projections, token_frontend, .. } = self;
+            let GraphTrainingResources { output, full_model_optimizer, .. } = self.training.write()?;
         let registry = full_model_named_trainables(
             h_recurrent,
             l_recurrent,
@@ -22464,15 +22994,8 @@ impl HierarchosTrainingGraph {
         max_chunk_values: usize,
     ) -> Result<(RwkvDeviceControlledStepPending, usize, usize)> {
         let val_proj_active = self.val_proj_active_in_window;
-        let Self {
-            h_recurrent,
-            l_recurrent,
-            projections,
-            token_frontend,
-            output,
-            full_model_optimizer,
-            ..
-        } = self;
+        let Self { h_recurrent, l_recurrent, projections, token_frontend, .. } = self;
+            let GraphTrainingResources { output, full_model_optimizer, .. } = self.training.write()?;
         let registry = full_model_named_trainables(
             h_recurrent,
             l_recurrent,
@@ -22522,15 +23045,8 @@ impl HierarchosTrainingGraph {
         direct_lm_optimizer_gradient: bool,
     ) -> Result<()> {
         let val_proj_active = self.val_proj_active_in_window;
-        let Self {
-            h_recurrent,
-            l_recurrent,
-            projections,
-            token_frontend,
-            output,
-            full_model_optimizer,
-            ..
-        } = self;
+        let Self { h_recurrent, l_recurrent, projections, token_frontend, .. } = self;
+            let GraphTrainingResources { output, full_model_optimizer, .. } = self.training.write()?;
         let registry = full_model_named_trainables(
             h_recurrent,
             l_recurrent,
@@ -22587,15 +23103,8 @@ impl HierarchosTrainingGraph {
         let native_sampled_rows = self.ltm_alignment_controller.sampled_rows_in_window;
         let pytorch_tbptt_ltm_weighting = self.ltm_alignment_pytorch_tbptt_weighting_in_window;
         let alignment_weight = self.ltm_alignment_controller.weight;
-        let Self {
-            h_recurrent,
-            l_recurrent,
-            projections,
-            token_frontend,
-            output,
-            full_model_optimizer,
-            ..
-        } = self;
+        let Self { h_recurrent, l_recurrent, projections, token_frontend, .. } = self;
+            let GraphTrainingResources { output, full_model_optimizer, .. } = self.training.write()?;
         let registry = full_model_named_trainables(
             h_recurrent,
             l_recurrent,
@@ -22675,15 +23184,8 @@ impl HierarchosTrainingGraph {
         let native_sampled_rows = self.ltm_alignment_controller.sampled_rows_in_window;
         let pytorch_tbptt_ltm_weighting = self.ltm_alignment_pytorch_tbptt_weighting_in_window;
         let alignment_weight = self.ltm_alignment_controller.weight;
-        let Self {
-            h_recurrent,
-            l_recurrent,
-            projections,
-            token_frontend,
-            output,
-            full_model_optimizer,
-            ..
-        } = self;
+        let Self { h_recurrent, l_recurrent, projections, token_frontend, .. } = self;
+            let GraphTrainingResources { output, full_model_optimizer, .. } = self.training.write()?;
         let registry = full_model_named_trainables(
             h_recurrent,
             l_recurrent,
@@ -22770,15 +23272,8 @@ impl HierarchosTrainingGraph {
         record_host_telemetry: bool,
     ) -> Result<()> {
         let val_proj_active = self.val_proj_active_in_window;
-        let Self {
-            h_recurrent,
-            l_recurrent,
-            projections,
-            token_frontend,
-            output,
-            full_model_optimizer,
-            ..
-        } = self;
+        let Self { h_recurrent, l_recurrent, projections, token_frontend, .. } = self;
+            let GraphTrainingResources { output, full_model_optimizer, .. } = self.training.write()?;
         let registry = full_model_named_trainables(
             h_recurrent,
             l_recurrent,
@@ -22834,15 +23329,8 @@ impl HierarchosTrainingGraph {
         commands: &mut vulkan::ComputeBatch,
         direct_lm_optimizer_gradient: bool,
     ) -> Result<()> {
-        let Self {
-            h_recurrent,
-            l_recurrent,
-            projections,
-            token_frontend,
-            output,
-            full_model_optimizer,
-            ..
-        } = self;
+        let Self { h_recurrent, l_recurrent, projections, token_frontend, .. } = self;
+            let GraphTrainingResources { output, full_model_optimizer, .. } = self.training.write()?;
         let registry = full_model_named_trainables(
             h_recurrent,
             l_recurrent,
@@ -22914,15 +23402,8 @@ impl HierarchosTrainingGraph {
             );
         }
         let val_proj_active = self.val_proj_active_in_window;
-        let Self {
-            h_recurrent,
-            l_recurrent,
-            projections,
-            token_frontend,
-            output,
-            full_model_optimizer,
-            ..
-        } = self;
+        let Self { h_recurrent, l_recurrent, projections, token_frontend, .. } = self;
+            let GraphTrainingResources { output, full_model_optimizer, .. } = self.training.write()?;
         let registry = full_model_named_trainables(
             h_recurrent,
             l_recurrent,
@@ -23026,8 +23507,7 @@ impl HierarchosTrainingGraph {
             .token_frontend
             .as_ref()
             .context("native LTM alignment controller requires a token frontend")?;
-        let writer_norm_reducer = self
-            .ltm_alignment_writer_norm_reducer
+        let writer_norm_reducer = self.training.read()?.ltm_alignment_writer_norm_reducer
             .as_ref()
             .context("native LTM alignment controller lost its writer norm reducer")?;
         let writer_weight = frontend.val_proj_weight_buffer();
@@ -23042,13 +23522,13 @@ impl HierarchosTrainingGraph {
             self.ltm_alignment_controller.sampled_rows_in_window
         };
         if controller_sampled_rows != 0 {
-            self.ltm_alignment_cost_sum_reducer
+            self.training.read()?.ltm_alignment_cost_sum_reducer
                 .as_ref()
                 .context("native LTM alignment controller lost its ordered cost reducer")?
                 .record_sum(
                     commands,
-                    &self.ltm_alignment_cost_accum,
-                    self.ltm_alignment_cost_accum.f32_capacity(),
+                    &self.training.read()?.ltm_alignment_cost_accum,
+                    self.training.read()?.ltm_alignment_cost_accum.f32_capacity(),
                 )?;
         }
         Ok(())
@@ -23106,14 +23586,15 @@ impl HierarchosTrainingGraph {
     /// window's sampled-row bookkeeping and gradient/cost accumulators remain
     /// untouched. This is required for portable mid-window checkpoints.
     pub fn synchronize_ltm_alignment_controller_metadata(&mut self) -> Result<u32> {
-        if !self.ltm_alignment_device_control.host_metadata_stale() {
+        self.require_training()?;
+        if !self.training.read()?.ltm_alignment_device_control.host_metadata_stale() {
             return Ok(0);
         }
         let mut readback = vulkan::ComputeBatch::new(&self.device)?;
-        self.ltm_alignment_device_control
+        self.training.read()?.ltm_alignment_device_control
             .record_readback(&mut readback)?;
         readback.submit()?;
-        let snapshot = self.ltm_alignment_device_control.read_snapshot()?;
+        let snapshot = self.training.write()?.ltm_alignment_device_control.read_snapshot()?;
         self.apply_ltm_alignment_device_snapshot(snapshot)?;
         Ok(1)
     }
@@ -23144,19 +23625,19 @@ impl HierarchosTrainingGraph {
             .context("native LTM alignment controller requires a token frontend")?
             .val_proj_weight_buffer()
             .clone();
-        let writer_l2_pair = self
-            .ltm_alignment_writer_norm_reducer
+        let writer_l2_pair = self.training.read()?.ltm_alignment_writer_norm_reducer
             .as_ref()
             .context("native LTM alignment controller lost its writer norm reducer")?
             .record_l2_pair_device_only(
                 commands,
                 &[(&writer_weight, writer_weight.f32_capacity())],
             )?;
-        self.ltm_alignment_device_control
+        let training = self.training.write()?;
+        training.ltm_alignment_device_control
             .record_step_device_resident_committed(
                 commands,
-                &self.ltm_alignment_cost_accum,
-                self.ltm_alignment_cost_accum.f32_capacity(),
+                &training.ltm_alignment_cost_accum,
+                training.ltm_alignment_cost_accum.f32_capacity(),
                 &writer_l2_pair,
                 seed,
             )?;
@@ -23183,19 +23664,19 @@ impl HierarchosTrainingGraph {
             .context("native LTM alignment controller requires a token frontend")?
             .val_proj_weight_buffer()
             .clone();
-        let writer_l2_pair = self
-            .ltm_alignment_writer_norm_reducer
+        let writer_l2_pair = self.training.read()?.ltm_alignment_writer_norm_reducer
             .as_ref()
             .context("native LTM alignment controller lost its writer norm reducer")?
             .record_l2_pair_device_only(
                 commands,
                 &[(&writer_weight, writer_weight.f32_capacity())],
             )?;
-        self.ltm_alignment_device_control
+        let training = self.training.write()?;
+        training.ltm_alignment_device_control
             .record_step_device_resident_with_nonfinite_flag(
                 commands,
-                &self.ltm_alignment_cost_accum,
-                self.ltm_alignment_cost_accum.f32_capacity(),
+                &training.ltm_alignment_cost_accum,
+                training.ltm_alignment_cost_accum.f32_capacity(),
                 &writer_l2_pair,
                 nonfinite_flag,
                 seed,
@@ -23221,21 +23702,21 @@ impl HierarchosTrainingGraph {
             .context("native LTM alignment controller requires a token frontend")?
             .val_proj_weight_buffer()
             .clone();
-        let grad_scaler_control = self.dynamic_loss_scale_control.control_buffer().clone();
+        let grad_scaler_control = self.training.read()?.dynamic_loss_scale_control.control_buffer().clone();
         let mut commands = vulkan::ComputeBatch::new(&self.device)?;
-        let writer_l2_pair = self
-            .ltm_alignment_writer_norm_reducer
+        let writer_l2_pair = self.training.read()?.ltm_alignment_writer_norm_reducer
             .as_ref()
             .context("native LTM alignment controller lost its writer norm reducer")?
             .record_l2_pair_device_only(
                 &mut commands,
                 &[(&writer_weight, writer_weight.f32_capacity())],
             )?;
-        self.ltm_alignment_device_control
+        let training = self.training.write()?;
+        training.ltm_alignment_device_control
             .record_step_device_resident(
                 &mut commands,
-                &self.ltm_alignment_cost_accum,
-                self.ltm_alignment_cost_accum.f32_capacity(),
+                &training.ltm_alignment_cost_accum,
+                training.ltm_alignment_cost_accum.f32_capacity(),
                 &writer_l2_pair,
                 &grad_scaler_control,
                 seed,
@@ -23255,7 +23736,7 @@ impl HierarchosTrainingGraph {
         }
 
         self.reset_ltm_alignment_window_bookkeeping();
-        debug_assert!(self.dynamic_loss_scale_control.host_scale_metadata_stale());
+        debug_assert!(self.training.read()?.dynamic_loss_scale_control.host_scale_metadata_stale());
         Ok(1)
     }
 
@@ -23268,6 +23749,7 @@ impl HierarchosTrainingGraph {
         &mut self,
         hyper: AdamWHyperParams,
     ) -> Result<RwkvOptimizerStepResult> {
+        self.require_training()?;
         if !self.full_model_accumulation_open {
             bail!("full-model finish requires an open accumulation window");
         }
@@ -23290,9 +23772,9 @@ impl HierarchosTrainingGraph {
         self.full_model_direct_lm_gradient = None;
         self.reset_ltm_alignment_window_bookkeeping();
         if ltm_device_step_recorded {
-            debug_assert!(self.ltm_alignment_device_control.host_metadata_stale());
+            debug_assert!(self.training.read()?.ltm_alignment_device_control.host_metadata_stale());
         }
-        self.output.finalize_external_optimizer_step(optimizer.step);
+        self.training.write()?.output.finalize_external_optimizer_step(optimizer.step);
         Ok(optimizer)
     }
 
@@ -23309,6 +23791,7 @@ impl HierarchosTrainingGraph {
         hyper: AdamWHyperParams,
         max_norm: f32,
     ) -> Result<HierarchosGradientClipStepResult> {
+        self.require_training()?;
         if !self.full_model_accumulation_open {
             bail!("clipped full-model finish requires an open accumulation window");
         }
@@ -23327,8 +23810,7 @@ impl HierarchosTrainingGraph {
             direct_lm_optimizer_gradient,
         )?;
 
-        let nonfinite_flag = self
-            .full_model_optimizer
+        let nonfinite_flag = self.training.read()?.full_model_optimizer
             .accumulated_gradient_clip_nonfinite_buffer()
             .clone();
 
@@ -23350,23 +23832,21 @@ impl HierarchosTrainingGraph {
         // same command buffer. The host does not inspect it until the complete
         // preparation + predicated AdamW submission has retired, so these reads
         // can never influence the mutation decision they describe.
-        let overflowed = self
-            .full_model_optimizer
+        let overflowed = self.training.read()?.full_model_optimizer
             .read_accumulated_gradient_clip_has_nonfinite()?;
         let total_norm = if overflowed {
             f64::NAN
         } else {
-            self.full_model_optimizer
+            self.training.read()?.full_model_optimizer
                 .read_accumulated_gradient_l2_norm()?
         };
         let clip_coefficient = if overflowed {
             0.0
         } else {
-            self.full_model_optimizer
+            self.training.read()?.full_model_optimizer
                 .read_accumulated_gradient_clip_coefficient()?
         };
-        let optimizer = self
-            .full_model_optimizer
+        let optimizer = self.training.write()?.full_model_optimizer
             .finalize_device_controlled_step(pending_optimizer, !overflowed)?;
 
         self.full_model_accumulation_open = false;
@@ -23374,10 +23854,10 @@ impl HierarchosTrainingGraph {
         self.full_model_direct_lm_gradient = None;
         self.reset_ltm_alignment_window_bookkeeping();
         if !overflowed {
-            self.output.finalize_external_optimizer_step(optimizer.step);
+            self.training.write()?.output.finalize_external_optimizer_step(optimizer.step);
         }
         if ltm_device_step_recorded {
-            debug_assert!(self.ltm_alignment_device_control.host_metadata_stale());
+            debug_assert!(self.training.read()?.ltm_alignment_device_control.host_metadata_stale());
         }
         Ok(HierarchosGradientClipStepResult {
             full_model_optimizer: optimizer,
@@ -23410,15 +23890,8 @@ impl HierarchosTrainingGraph {
         let device = self.device.clone();
 
         let (optimizer, state_ranges, wavefront_submissions, scale_submission) = {
-            let Self {
-                h_recurrent,
-                l_recurrent,
-                projections,
-                token_frontend,
-                output,
-                full_model_optimizer,
-                ..
-            } = self;
+            let Self { h_recurrent, l_recurrent, projections, token_frontend, .. } = self;
+                let GraphTrainingResources { output, full_model_optimizer, .. } = self.training.write()?;
             let registry = full_model_named_trainables(
                 h_recurrent,
                 l_recurrent,
@@ -23486,7 +23959,7 @@ impl HierarchosTrainingGraph {
         self.clear_full_model_accumulation_normalization();
         self.full_model_direct_lm_gradient = None;
         self.finalize_ltm_alignment_controller_step()?;
-        self.output.finalize_external_optimizer_step(optimizer.step);
+        self.training.write()?.output.finalize_external_optimizer_step(optimizer.step);
         let queue_submissions = wavefront_submissions
             .checked_add(scale_submission)
             .and_then(|count| count.checked_add(1))
@@ -23508,15 +23981,8 @@ impl HierarchosTrainingGraph {
         }
         let direct_lm_optimizer_gradient = self.full_model_direct_lm_gradient == Some(true);
         let val_proj_active = self.val_proj_active_in_window;
-        let Self {
-            h_recurrent,
-            l_recurrent,
-            projections,
-            token_frontend,
-            output,
-            full_model_optimizer,
-            ..
-        } = self;
+        let Self { h_recurrent, l_recurrent, projections, token_frontend, .. } = self;
+            let GraphTrainingResources { output, full_model_optimizer, .. } = self.training.write()?;
         let registry = full_model_named_trainables(
             h_recurrent,
             l_recurrent,
@@ -23565,6 +24031,7 @@ impl HierarchosTrainingGraph {
         max_norm: f32,
         max_chunk_values: usize,
     ) -> Result<(HierarchosGradientClipStepResult, usize)> {
+        self.require_training()?;
         if !self.full_model_accumulation_open {
             bail!("clipped full-model wavefront finish requires an open accumulation window");
         }
@@ -23591,8 +24058,7 @@ impl HierarchosTrainingGraph {
         } else {
             prepare_submission.wait()?;
         }
-        let nonfinite_flag = self
-            .full_model_optimizer
+        let nonfinite_flag = self.training.read()?.full_model_optimizer
             .accumulated_gradient_clip_nonfinite_buffer()
             .clone();
         let (pending_optimizer, state_ranges, wavefront_submissions) = self
@@ -23608,20 +24074,17 @@ impl HierarchosTrainingGraph {
         let mut readback = vulkan::ComputeBatch::new(&self.device)?;
         self.record_ltm_alignment_step_readback(&mut readback)?;
         readback.submit()?;
-        let overflowed = self
-            .full_model_optimizer
+        let overflowed = self.training.read()?.full_model_optimizer
             .read_accumulated_gradient_clip_has_nonfinite()?;
-        let total_norm = self
-            .full_model_optimizer
+        let total_norm = self.training.read()?.full_model_optimizer
             .read_accumulated_gradient_l2_norm()?;
         let clip_coefficient = if overflowed {
             0.0
         } else {
-            self.full_model_optimizer
+            self.training.read()?.full_model_optimizer
                 .read_accumulated_gradient_clip_coefficient()?
         };
-        let full_model_optimizer = self
-            .full_model_optimizer
+        let full_model_optimizer = self.training.write()?.full_model_optimizer
             .finalize_device_controlled_step(pending_optimizer, !overflowed)?;
 
         self.full_model_accumulation_open = false;
@@ -23634,7 +24097,7 @@ impl HierarchosTrainingGraph {
             self.ltm_alignment_controller.begin_window();
         } else {
             self.finalize_ltm_alignment_controller_step()?;
-            self.output
+            self.training.write()?.output
                 .finalize_external_optimizer_step(full_model_optimizer.step);
         }
         let queue_submissions = wavefront_submissions
@@ -23668,6 +24131,7 @@ impl HierarchosTrainingGraph {
         hyper: AdamWHyperParams,
         max_chunk_values: usize,
     ) -> Result<(RwkvOptimizerStepResult, usize, usize)> {
+        self.require_training()?;
         self.finish_full_model_accumulation_wavefront_with_unscale(hyper, max_chunk_values, 1.0)
     }
 
@@ -23712,15 +24176,8 @@ impl HierarchosTrainingGraph {
         let device = self.device.clone();
 
         let (optimizer, state_ranges, wavefront_submissions) = {
-            let Self {
-                h_recurrent,
-                l_recurrent,
-                projections,
-                token_frontend,
-                output,
-                full_model_optimizer,
-                ..
-            } = self;
+            let Self { h_recurrent, l_recurrent, projections, token_frontend, .. } = self;
+                let GraphTrainingResources { output, full_model_optimizer, .. } = self.training.write()?;
             let registry = full_model_named_trainables(
                 h_recurrent,
                 l_recurrent,
@@ -23793,7 +24250,7 @@ impl HierarchosTrainingGraph {
         self.clear_full_model_accumulation_normalization();
         self.full_model_direct_lm_gradient = None;
         self.finalize_ltm_alignment_controller_step()?;
-        self.output.finalize_external_optimizer_step(optimizer.step);
+        self.training.write()?.output.finalize_external_optimizer_step(optimizer.step);
         let queue_submissions = wavefront_submissions
             .checked_add(2)
             .context("full-model wavefront queue-submission count overflow")?;
@@ -23812,6 +24269,7 @@ impl HierarchosTrainingGraph {
         hyper: AdamWHyperParams,
         loss_scaling: &mut HierarchosLossScalingState,
     ) -> Result<HierarchosDynamicLossScaleStepResult> {
+        self.require_training()?;
         if !self.full_model_accumulation_open {
             bail!("dynamic loss-scale finish requires an open full-model accumulation window");
         }
@@ -23851,15 +24309,15 @@ impl HierarchosTrainingGraph {
         let gradient_override = lm_gradient
             .as_ref()
             .map(|gradient| (LM_HEAD_WEIGHT_TENSOR_NAME, gradient));
-        self.full_model_optimizer
+        self.training.read()?.full_model_optimizer
             .record_accumulated_gradient_nonfinite_scan_with_named_override(
                 &mut commands,
                 gradient_override,
             )?;
-        let nonfinite_flag = self.full_model_optimizer.nonfinite_flag_buffer().clone();
-        self.dynamic_loss_scale_control
+        let nonfinite_flag = self.training.read()?.full_model_optimizer.nonfinite_flag_buffer().clone();
+        self.training.write()?.dynamic_loss_scale_control
             .record_resolve(&mut commands, &nonfinite_flag, seed)?;
-        let control = self.dynamic_loss_scale_control.control_buffer().clone();
+        let control = self.training.read()?.dynamic_loss_scale_control.control_buffer().clone();
         let pending_optimizer = self.record_full_model_optimizer_finish_device_controlled(
             &mut commands,
             hyper,
@@ -23867,17 +24325,17 @@ impl HierarchosTrainingGraph {
             &control,
             direct_lm_optimizer_gradient,
         )?;
-        self.dynamic_loss_scale_control.record_zero_if_skipped(
+        self.training.read()?.dynamic_loss_scale_control.record_zero_if_skipped(
             &mut commands,
-            &self.ltm_alignment_cost_accum,
-            self.ltm_alignment_cost_accum.f32_capacity(),
+            &self.training.read()?.ltm_alignment_cost_accum,
+            self.training.read()?.ltm_alignment_cost_accum.f32_capacity(),
         )?;
         self.record_ltm_alignment_step_readback(&mut commands)?;
-        self.dynamic_loss_scale_control
+        self.training.read()?.dynamic_loss_scale_control
             .record_readback(&mut commands)?;
         commands.submit()?;
 
-        let device_decision = self.dynamic_loss_scale_control.read_decision()?;
+        let device_decision = self.training.write()?.dynamic_loss_scale_control.read_decision()?;
         let decision = HierarchosLossScaleStepDecision {
             overflowed: device_decision.overflowed,
             should_step: device_decision.should_step,
@@ -23886,8 +24344,7 @@ impl HierarchosTrainingGraph {
             scale_after: f64::from(device_decision.scale_after),
             growth_tracker: device_decision.growth_tracker,
         };
-        let full_model_optimizer = self
-            .full_model_optimizer
+        let full_model_optimizer = self.training.write()?.full_model_optimizer
             .finalize_device_controlled_step(pending_optimizer, decision.should_step)?;
         loss_scaling.scale = Some(decision.scale_after);
         loss_scaling.growth_tracker = Some(decision.growth_tracker);
@@ -23897,7 +24354,7 @@ impl HierarchosTrainingGraph {
         self.full_model_direct_lm_gradient = None;
         if decision.should_step {
             self.finalize_ltm_alignment_controller_step()?;
-            self.output
+            self.training.write()?.output
                 .finalize_external_optimizer_step(full_model_optimizer.step);
         } else {
             self.val_proj_active_in_window = false;
@@ -23924,6 +24381,7 @@ impl HierarchosTrainingGraph {
         loss_scaling: &mut HierarchosLossScalingState,
         max_norm: f32,
     ) -> Result<HierarchosDynamicGradientClipStepResult> {
+        self.require_training()?;
         if !self.full_model_accumulation_open {
             bail!(
                 "dynamic clipped full-model finish requires an open full-model accumulation window"
@@ -23978,30 +24436,29 @@ impl HierarchosTrainingGraph {
             max_norm,
             direct_lm_optimizer_gradient,
         )?;
-        let clip_nonfinite = self
-            .full_model_optimizer
+        let clip_nonfinite = self.training.read()?.full_model_optimizer
             .accumulated_gradient_clip_nonfinite_buffer()
             .clone();
-        self.dynamic_loss_scale_control
+        self.training.write()?.dynamic_loss_scale_control
             .record_resolve(&mut commands, &clip_nonfinite, seed)?;
-        let control = self.dynamic_loss_scale_control.control_buffer().clone();
+        let control = self.training.read()?.dynamic_loss_scale_control.control_buffer().clone();
         let pending_optimizer = self.record_prepared_full_model_optimizer_step_device_controlled(
             &mut commands,
             hyper,
             &control,
             direct_lm_optimizer_gradient,
         )?;
-        self.dynamic_loss_scale_control.record_zero_if_skipped(
+        self.training.read()?.dynamic_loss_scale_control.record_zero_if_skipped(
             &mut commands,
-            &self.ltm_alignment_cost_accum,
-            self.ltm_alignment_cost_accum.f32_capacity(),
+            &self.training.read()?.ltm_alignment_cost_accum,
+            self.training.read()?.ltm_alignment_cost_accum.f32_capacity(),
         )?;
         self.record_ltm_alignment_step_readback(&mut commands)?;
-        self.dynamic_loss_scale_control
+        self.training.read()?.dynamic_loss_scale_control
             .record_readback(&mut commands)?;
         commands.submit()?;
 
-        let device_decision = self.dynamic_loss_scale_control.read_decision()?;
+        let device_decision = self.training.write()?.dynamic_loss_scale_control.read_decision()?;
         let decision = HierarchosLossScaleStepDecision {
             overflowed: device_decision.overflowed,
             should_step: device_decision.should_step,
@@ -24010,14 +24467,11 @@ impl HierarchosTrainingGraph {
             scale_after: f64::from(device_decision.scale_after),
             growth_tracker: device_decision.growth_tracker,
         };
-        let full_model_optimizer = self
-            .full_model_optimizer
+        let full_model_optimizer = self.training.write()?.full_model_optimizer
             .finalize_device_controlled_step(pending_optimizer, decision.should_step)?;
-        let total_norm = self
-            .full_model_optimizer
+        let total_norm = self.training.read()?.full_model_optimizer
             .read_accumulated_gradient_l2_norm()?;
-        let clip_coefficient = self
-            .full_model_optimizer
+        let clip_coefficient = self.training.read()?.full_model_optimizer
             .read_accumulated_gradient_clip_coefficient()?;
         loss_scaling.scale = Some(decision.scale_after);
         loss_scaling.growth_tracker = Some(decision.growth_tracker);
@@ -24027,7 +24481,7 @@ impl HierarchosTrainingGraph {
         self.full_model_direct_lm_gradient = None;
         if decision.should_step {
             self.finalize_ltm_alignment_controller_step()?;
-            self.output
+            self.training.write()?.output
                 .finalize_external_optimizer_step(full_model_optimizer.step);
         } else {
             self.val_proj_active_in_window = false;
@@ -24058,6 +24512,7 @@ impl HierarchosTrainingGraph {
         max_norm: f32,
         max_chunk_values: usize,
     ) -> Result<(HierarchosDynamicGradientClipStepResult, usize)> {
+        self.require_training()?;
         if !self.full_model_accumulation_open {
             bail!(
                 "dynamic clipped full-model wavefront finish requires an open full-model accumulation window"
@@ -24114,16 +24569,15 @@ impl HierarchosTrainingGraph {
             max_norm,
             direct_lm_optimizer_gradient,
         )?;
-        let clip_nonfinite = self
-            .full_model_optimizer
+        let clip_nonfinite = self.training.read()?.full_model_optimizer
             .accumulated_gradient_clip_nonfinite_buffer()
             .clone();
-        self.dynamic_loss_scale_control
+        self.training.write()?.dynamic_loss_scale_control
             .record_resolve_device_resident(&mut prepare, &clip_nonfinite, seed)?;
-        self.dynamic_loss_scale_control.record_zero_if_skipped(
+        self.training.read()?.dynamic_loss_scale_control.record_zero_if_skipped(
             &mut prepare,
-            &self.ltm_alignment_cost_accum,
-            self.ltm_alignment_cost_accum.f32_capacity(),
+            &self.training.read()?.ltm_alignment_cost_accum,
+            self.training.read()?.ltm_alignment_cost_accum.f32_capacity(),
         )?;
         let prepare_submission = prepare.submit_async()?;
         if prepare_submission.timeline_wait().is_some() {
@@ -24131,7 +24585,7 @@ impl HierarchosTrainingGraph {
         } else {
             prepare_submission.wait()?;
         }
-        let control = self.dynamic_loss_scale_control.control_buffer().clone();
+        let control = self.training.read()?.dynamic_loss_scale_control.control_buffer().clone();
         let (pending_optimizer, state_ranges, wavefront_submissions) = self
             .queue_prepared_full_model_optimizer_wavefront_grad_scaler_controlled(
                 hyper,
@@ -24142,11 +24596,11 @@ impl HierarchosTrainingGraph {
 
         let mut readback = vulkan::ComputeBatch::new(&self.device)?;
         self.record_ltm_alignment_step_readback(&mut readback)?;
-        self.dynamic_loss_scale_control
+        self.training.read()?.dynamic_loss_scale_control
             .record_readback(&mut readback)?;
         readback.submit()?;
 
-        let device_decision = self.dynamic_loss_scale_control.read_decision()?;
+        let device_decision = self.training.write()?.dynamic_loss_scale_control.read_decision()?;
         let decision = HierarchosLossScaleStepDecision {
             overflowed: device_decision.overflowed,
             should_step: device_decision.should_step,
@@ -24155,14 +24609,12 @@ impl HierarchosTrainingGraph {
             scale_after: f64::from(device_decision.scale_after),
             growth_tracker: device_decision.growth_tracker,
         };
-        let full_model_optimizer = self
-            .full_model_optimizer
+        let full_model_optimizer = self.training.write()?.full_model_optimizer
             .finalize_device_controlled_step(pending_optimizer, decision.should_step)?;
-        let total_norm = self
-            .full_model_optimizer
+        let total_norm = self.training.read()?.full_model_optimizer
             .read_accumulated_gradient_l2_norm()?;
         let clip_coefficient = if decision.should_step {
-            self.full_model_optimizer
+            self.training.read()?.full_model_optimizer
                 .read_accumulated_gradient_clip_coefficient()?
         } else {
             0.0
@@ -24175,7 +24627,7 @@ impl HierarchosTrainingGraph {
         self.full_model_direct_lm_gradient = None;
         if decision.should_step {
             self.finalize_ltm_alignment_controller_step()?;
-            self.output
+            self.training.write()?.output
                 .finalize_external_optimizer_step(full_model_optimizer.step);
         } else {
             self.val_proj_active_in_window = false;
@@ -24219,6 +24671,7 @@ impl HierarchosTrainingGraph {
         max_norm: f32,
         max_chunk_values: usize,
     ) -> Result<HierarchosDeviceResidentDynamicWavefrontResult> {
+        self.require_training()?;
         self.pending_dynamic_loss_scale_observation = None;
         self.pending_dynamic_loss_scale_observation_wait = None;
         if !self.full_model_accumulation_open {
@@ -24273,10 +24726,10 @@ impl HierarchosTrainingGraph {
             &mut prepare,
             direct_lm_optimizer_gradient,
         )?;
-        let nonfinite_flag = self.full_model_optimizer.nonfinite_flag_buffer().clone();
-        self.dynamic_loss_scale_control
+        let nonfinite_flag = self.training.read()?.full_model_optimizer.nonfinite_flag_buffer().clone();
+        self.training.write()?.dynamic_loss_scale_control
             .record_resolve_device_resident(&mut prepare, &nonfinite_flag, seed)?;
-        let control = self.dynamic_loss_scale_control.control_buffer().clone();
+        let control = self.training.read()?.dynamic_loss_scale_control.control_buffer().clone();
         self.record_full_model_gradient_preparation_from_device_unscale(
             &mut prepare,
             gradient_normalization_scale,
@@ -24292,17 +24745,17 @@ impl HierarchosTrainingGraph {
             &mut prepare,
             direct_lm_optimizer_gradient,
         )?;
-        self.dynamic_loss_scale_control.record_zero_if_skipped(
+        self.training.read()?.dynamic_loss_scale_control.record_zero_if_skipped(
             &mut prepare,
-            &self.ltm_alignment_cost_accum,
-            self.ltm_alignment_cost_accum.f32_capacity(),
+            &self.training.read()?.ltm_alignment_cost_accum,
+            self.training.read()?.ltm_alignment_cost_accum.f32_capacity(),
         )?;
         // The GradScaler decision is final before AdamW begins. Copy its tiny
         // control block into the persistent host-visible telemetry buffer at
         // the tail of this already-required preparation submission. The CPU
         // does not wait here; the scheduler observes the published timeline
         // point later, avoiding a standalone readback submission per window.
-        self.dynamic_loss_scale_control
+        self.training.read()?.dynamic_loss_scale_control
             .record_readback(&mut prepare)?;
         let prepare_submission = prepare.submit_async()?;
         self.defer_dynamic_loss_scale_observation_from_submission(prepare_submission)?;
@@ -24314,7 +24767,7 @@ impl HierarchosTrainingGraph {
                 direct_lm_optimizer_gradient,
                 max_chunk_values,
             )?;
-        self.full_model_optimizer
+        self.training.write()?.full_model_optimizer
             .defer_device_controlled_step_host_metadata(pending_optimizer)?;
         let ltm_control_submissions =
             self.retire_device_resident_ltm_alignment_controller_step()?;
@@ -24349,6 +24802,7 @@ impl HierarchosTrainingGraph {
         loss_scaling: &mut HierarchosLossScalingState,
         max_chunk_values: usize,
     ) -> Result<(HierarchosDynamicLossScaleStepResult, usize)> {
+        self.require_training()?;
         if !self.full_model_accumulation_open {
             bail!("dynamic loss-scale wavefront finish requires an open full-model accumulation window");
         }
@@ -24392,18 +24846,18 @@ impl HierarchosTrainingGraph {
         let gradient_override = lm_gradient
             .as_ref()
             .map(|gradient| (LM_HEAD_WEIGHT_TENSOR_NAME, gradient));
-        self.full_model_optimizer
+        self.training.read()?.full_model_optimizer
             .record_accumulated_gradient_nonfinite_scan_with_named_override(
                 &mut prepare,
                 gradient_override,
             )?;
-        let nonfinite_flag = self.full_model_optimizer.nonfinite_flag_buffer().clone();
-        self.dynamic_loss_scale_control
+        let nonfinite_flag = self.training.read()?.full_model_optimizer.nonfinite_flag_buffer().clone();
+        self.training.write()?.dynamic_loss_scale_control
             .record_resolve_device_resident(&mut prepare, &nonfinite_flag, seed)?;
-        self.dynamic_loss_scale_control.record_zero_if_skipped(
+        self.training.read()?.dynamic_loss_scale_control.record_zero_if_skipped(
             &mut prepare,
-            &self.ltm_alignment_cost_accum,
-            self.ltm_alignment_cost_accum.f32_capacity(),
+            &self.training.read()?.ltm_alignment_cost_accum,
+            self.training.read()?.ltm_alignment_cost_accum.f32_capacity(),
         )?;
         let prepare_submission = prepare.submit_async()?;
         if prepare_submission.timeline_wait().is_some() {
@@ -24411,7 +24865,7 @@ impl HierarchosTrainingGraph {
         } else {
             prepare_submission.wait()?;
         }
-        let control = self.dynamic_loss_scale_control.control_buffer().clone();
+        let control = self.training.read()?.dynamic_loss_scale_control.control_buffer().clone();
         let (pending_optimizer, state_ranges, wavefront_submissions) = self
             .queue_full_model_optimizer_finish_wavefront_grad_scaler_controlled(
                 hyper,
@@ -24423,10 +24877,10 @@ impl HierarchosTrainingGraph {
 
         let mut readback = vulkan::ComputeBatch::new(&self.device)?;
         self.record_ltm_alignment_step_readback(&mut readback)?;
-        self.dynamic_loss_scale_control
+        self.training.read()?.dynamic_loss_scale_control
             .record_readback(&mut readback)?;
         readback.submit()?;
-        let device_decision = self.dynamic_loss_scale_control.read_decision()?;
+        let device_decision = self.training.write()?.dynamic_loss_scale_control.read_decision()?;
         let decision = HierarchosLossScaleStepDecision {
             overflowed: device_decision.overflowed,
             should_step: device_decision.should_step,
@@ -24435,8 +24889,7 @@ impl HierarchosTrainingGraph {
             scale_after: f64::from(device_decision.scale_after),
             growth_tracker: device_decision.growth_tracker,
         };
-        let full_model_optimizer = self
-            .full_model_optimizer
+        let full_model_optimizer = self.training.write()?.full_model_optimizer
             .finalize_device_controlled_step(pending_optimizer, decision.should_step)?;
         loss_scaling.scale = Some(decision.scale_after);
         loss_scaling.growth_tracker = Some(decision.growth_tracker);
@@ -24446,7 +24899,7 @@ impl HierarchosTrainingGraph {
         self.full_model_direct_lm_gradient = None;
         if decision.should_step {
             self.finalize_ltm_alignment_controller_step()?;
-            self.output
+            self.training.write()?.output
                 .finalize_external_optimizer_step(full_model_optimizer.step);
         } else {
             self.val_proj_active_in_window = false;
@@ -24488,6 +24941,7 @@ impl HierarchosTrainingGraph {
         loss_scaling: &mut HierarchosLossScalingState,
         max_chunk_values: usize,
     ) -> Result<HierarchosDeviceResidentDynamicWavefrontResult> {
+        self.require_training()?;
         self.pending_dynamic_loss_scale_observation = None;
         self.pending_dynamic_loss_scale_observation_wait = None;
         if !self.full_model_accumulation_open {
@@ -24536,25 +24990,25 @@ impl HierarchosTrainingGraph {
         let gradient_override = lm_gradient
             .as_ref()
             .map(|gradient| (LM_HEAD_WEIGHT_TENSOR_NAME, gradient));
-        self.full_model_optimizer
+        self.training.read()?.full_model_optimizer
             .record_accumulated_gradient_nonfinite_scan_with_named_override(
                 &mut prepare,
                 gradient_override,
             )?;
-        let nonfinite_flag = self.full_model_optimizer.nonfinite_flag_buffer().clone();
-        self.dynamic_loss_scale_control
+        let nonfinite_flag = self.training.read()?.full_model_optimizer.nonfinite_flag_buffer().clone();
+        self.training.write()?.dynamic_loss_scale_control
             .record_resolve_device_resident(&mut prepare, &nonfinite_flag, seed)?;
-        self.dynamic_loss_scale_control.record_zero_if_skipped(
+        self.training.read()?.dynamic_loss_scale_control.record_zero_if_skipped(
             &mut prepare,
-            &self.ltm_alignment_cost_accum,
-            self.ltm_alignment_cost_accum.f32_capacity(),
+            &self.training.read()?.ltm_alignment_cost_accum,
+            self.training.read()?.ltm_alignment_cost_accum.f32_capacity(),
         )?;
-        self.dynamic_loss_scale_control
+        self.training.read()?.dynamic_loss_scale_control
             .record_readback(&mut prepare)?;
         let prepare_submission = prepare.submit_async()?;
         self.defer_dynamic_loss_scale_observation_from_submission(prepare_submission)?;
 
-        let control = self.dynamic_loss_scale_control.control_buffer().clone();
+        let control = self.training.read()?.dynamic_loss_scale_control.control_buffer().clone();
         let (pending_optimizer, state_ranges, wavefront_submissions) = self
             .queue_full_model_optimizer_finish_wavefront_grad_scaler_controlled(
                 hyper,
@@ -24563,7 +25017,7 @@ impl HierarchosTrainingGraph {
                 direct_lm_optimizer_gradient,
                 max_chunk_values,
             )?;
-        self.full_model_optimizer
+        self.training.write()?.full_model_optimizer
             .defer_device_controlled_step_host_metadata(pending_optimizer)?;
         let ltm_control_submissions =
             self.retire_device_resident_ltm_alignment_controller_step()?;
@@ -24608,8 +25062,7 @@ impl HierarchosTrainingGraph {
             // ownership. They already have to join here, so decode and cache
             // the prefetched decision while the mapped telemetry is ready.
             submission.wait()?;
-            let device_decision = self
-                .dynamic_loss_scale_control
+            let device_decision = self.training.write()?.dynamic_loss_scale_control
                 .read_decision_preserving_device_authority()?;
             self.pending_dynamic_loss_scale_observation =
                 Some(Self::hierarchos_loss_scale_step_decision(device_decision));
@@ -24625,12 +25078,13 @@ impl HierarchosTrainingGraph {
     pub fn observe_dynamic_loss_scaling_decision_preserving_device_authority_with_submission_count(
         &mut self,
     ) -> Result<(HierarchosLossScaleStepDecision, u32)> {
+        self.require_training()?;
         if self.full_model_accumulation_open {
             bail!(
                 "cannot observe a device-resident dynamic loss-scale decision inside an open accumulation window"
             );
         }
-        if !self.dynamic_loss_scale_control.host_scale_metadata_stale() {
+        if !self.training.read()?.dynamic_loss_scale_control.host_scale_metadata_stale() {
             bail!(
                 "device-resident dynamic loss-scale decision observation requires Vulkan-authoritative scaler metadata"
             );
@@ -24644,10 +25098,9 @@ impl HierarchosTrainingGraph {
 
         if let Some(wait) = self.pending_dynamic_loss_scale_observation_wait.take() {
             wait.wait()?;
-            let device_decision = self
-                .dynamic_loss_scale_control
+            let device_decision = self.training.write()?.dynamic_loss_scale_control
                 .read_decision_preserving_device_authority()?;
-            debug_assert!(self.dynamic_loss_scale_control.host_scale_metadata_stale());
+            debug_assert!(self.training.read()?.dynamic_loss_scale_control.host_scale_metadata_stale());
             return Ok((
                 Self::hierarchos_loss_scale_step_decision(device_decision),
                 0,
@@ -24655,13 +25108,12 @@ impl HierarchosTrainingGraph {
         }
 
         let mut readback = vulkan::ComputeBatch::new(&self.device)?;
-        self.dynamic_loss_scale_control
+        self.training.read()?.dynamic_loss_scale_control
             .record_readback(&mut readback)?;
         readback.submit()?;
-        let device_decision = self
-            .dynamic_loss_scale_control
+        let device_decision = self.training.write()?.dynamic_loss_scale_control
             .read_decision_preserving_device_authority()?;
-        debug_assert!(self.dynamic_loss_scale_control.host_scale_metadata_stale());
+        debug_assert!(self.training.read()?.dynamic_loss_scale_control.host_scale_metadata_stale());
         Ok((
             Self::hierarchos_loss_scale_step_decision(device_decision),
             1,
@@ -24673,6 +25125,7 @@ impl HierarchosTrainingGraph {
     pub fn observe_dynamic_loss_scaling_decision_preserving_device_authority(
         &mut self,
     ) -> Result<HierarchosLossScaleStepDecision> {
+        self.require_training()?;
         Ok(self
             .observe_dynamic_loss_scaling_decision_preserving_device_authority_with_submission_count()?
             .0)
@@ -24686,6 +25139,7 @@ impl HierarchosTrainingGraph {
         &mut self,
         loss_scaling: &mut HierarchosLossScalingState,
     ) -> Result<HierarchosDynamicLossScaleStepResult> {
+        self.require_training()?;
         self.pending_dynamic_loss_scale_observation = None;
         self.pending_dynamic_loss_scale_observation_wait = None;
         if self.full_model_accumulation_open {
@@ -24696,22 +25150,22 @@ impl HierarchosTrainingGraph {
         if loss_scaling.mode != "dynamic" {
             bail!("dynamic loss-scale metadata synchronization requires mode=\"dynamic\"");
         }
-        if !self.dynamic_loss_scale_control.host_scale_metadata_stale() {
+        if !self.training.read()?.dynamic_loss_scale_control.host_scale_metadata_stale() {
             bail!("dynamic loss-scale metadata is already host-authoritative");
         }
 
-        let ltm_metadata_stale = self.ltm_alignment_device_control.host_metadata_stale();
+        let ltm_metadata_stale = self.training.read()?.ltm_alignment_device_control.host_metadata_stale();
         let mut readback = vulkan::ComputeBatch::new(&self.device)?;
-        self.dynamic_loss_scale_control
+        self.training.read()?.dynamic_loss_scale_control
             .record_readback(&mut readback)?;
         if ltm_metadata_stale {
-            self.ltm_alignment_device_control
+            self.training.read()?.ltm_alignment_device_control
                 .record_readback(&mut readback)?;
         }
         readback.submit()?;
-        let device_decision = self.dynamic_loss_scale_control.read_decision()?;
+        let device_decision = self.training.write()?.dynamic_loss_scale_control.read_decision()?;
         if ltm_metadata_stale {
-            let snapshot = self.ltm_alignment_device_control.read_snapshot()?;
+            let snapshot = self.training.write()?.ltm_alignment_device_control.read_snapshot()?;
             self.apply_ltm_alignment_device_snapshot(snapshot)?;
         }
         let decision = HierarchosLossScaleStepDecision {
@@ -24722,13 +25176,12 @@ impl HierarchosTrainingGraph {
             scale_after: f64::from(device_decision.scale_after),
             growth_tracker: device_decision.growth_tracker,
         };
-        let full_model_optimizer = self
-            .full_model_optimizer
+        let full_model_optimizer = self.training.write()?.full_model_optimizer
             .synchronize_device_step_metadata()?;
         loss_scaling.scale = Some(decision.scale_after);
         loss_scaling.growth_tracker = Some(decision.growth_tracker);
         loss_scaling.pending_gradients_scaled = false;
-        self.output
+        self.training.write()?.output
             .finalize_external_optimizer_step(full_model_optimizer.step);
         Ok(HierarchosDynamicLossScaleStepResult {
             decision,
@@ -24743,18 +25196,19 @@ impl HierarchosTrainingGraph {
     pub fn discard_full_model_accumulation_after_overflow(
         &mut self,
     ) -> Result<RwkvOptimizerStepResult> {
+        self.require_training()?;
         if !self.full_model_accumulation_open {
             bail!("cannot discard a closed full-model accumulation window");
         }
         let direct_lm_gradient = self.full_model_direct_lm_gradient == Some(true);
         let mut commands = vulkan::ComputeBatch::new(&self.device)?;
-        self.full_model_optimizer.record_zero_grad(&mut commands)?;
+        self.training.read()?.full_model_optimizer.record_zero_grad(&mut commands)?;
         if direct_lm_gradient {
             self.shared_lm_head.record_zero_grad(&mut commands)?;
         }
         commands.fill_zero_f32(
-            &self.ltm_alignment_cost_accum,
-            self.ltm_alignment_cost_accum.f32_capacity(),
+            &self.training.read()?.ltm_alignment_cost_accum,
+            self.training.read()?.ltm_alignment_cost_accum.f32_capacity(),
         )?;
         commands.submit()?;
 
@@ -24766,8 +25220,8 @@ impl HierarchosTrainingGraph {
         self.ltm_alignment_readback_pending = false;
         self.ltm_alignment_controller.begin_window();
         Ok(RwkvOptimizerStepResult {
-            step: self.full_model_optimizer.current_step(),
-            tensor_count: self.full_model_optimizer.tensor_count(),
+            step: self.training.read()?.full_model_optimizer.current_step(),
+            tensor_count: self.training.read()?.full_model_optimizer.tensor_count(),
         })
     }
 
@@ -24775,6 +25229,7 @@ impl HierarchosTrainingGraph {
     /// This intentionally does not derive the value from AdamW's step counter,
     /// because gradient accumulation and resume geometry can make them differ.
     pub fn set_training_step(&mut self, step: u64) -> Result<()> {
+        self.require_training()?;
         let frontend = self
             .token_frontend
             .as_mut()
@@ -24803,6 +25258,7 @@ impl HierarchosTrainingGraph {
     pub fn synchronized_ltm_alignment_controller_state(
         &mut self,
     ) -> Result<HierarchosLtmAlignmentControllerState> {
+        self.require_training()?;
         self.synchronize_ltm_alignment_controller_metadata()?;
         Ok(self.ltm_alignment_controller.clone())
     }
@@ -24820,8 +25276,7 @@ impl HierarchosTrainingGraph {
         } else {
             self.ltm_alignment_controller.sampled_rows_in_window
         };
-        let writer_norm = self
-            .ltm_alignment_writer_norm_reducer
+        let writer_norm = self.training.read()?.ltm_alignment_writer_norm_reducer
             .as_ref()
             .context("native LTM alignment controller lost its writer norm reducer")?
             .read_l2_norm()? as f32;
@@ -24832,8 +25287,7 @@ impl HierarchosTrainingGraph {
             // an absent score, on the optimizer-closing microbatch.
             exact_pytorch_tbptt.then_some(0.0)
         } else {
-            let total = self
-                .ltm_alignment_cost_sum_reducer
+            let total = self.training.read()?.ltm_alignment_cost_sum_reducer
                 .as_ref()
                 .context("native LTM alignment controller lost its ordered cost reducer")?
                 .read_sum()?;
@@ -24847,7 +25301,7 @@ impl HierarchosTrainingGraph {
         };
         self.ltm_alignment_controller
             .complete_step(alignment_score, writer_norm)?;
-        self.ltm_alignment_device_control
+        self.training.write()?.ltm_alignment_device_control
             .invalidate_device_authority();
         self.val_proj_active_in_window = false;
         self.sync_ltm_alignment_config();
@@ -24961,6 +25415,7 @@ impl HierarchosTrainingGraph {
         &self,
         batch: usize,
     ) -> Result<(Vec<String>, Vec<String>)> {
+        self.require_training()?;
         Ok((
             self.h_recurrent
                 .available_backward_kernel_geometry_labels(batch)?,
@@ -24978,6 +25433,7 @@ impl HierarchosTrainingGraph {
         h_label: &str,
         l_label: &str,
     ) -> Result<()> {
+        self.require_training()?;
         let (available_h, available_l) = self.available_backward_kernel_geometry_labels(batch)?;
         if !available_h.iter().any(|candidate| candidate == h_label) {
             bail!("H backward-kernel geometry {h_label:?} is unavailable");
@@ -25012,6 +25468,7 @@ impl HierarchosTrainingGraph {
         &mut self,
         input: HierarchosManagerHardActInput<'_>,
     ) -> Result<HierarchosManagerHardActResult> {
+        self.require_training()?;
         let batch = input.batch;
         let steps = input.steps;
         if batch == 0 {
@@ -25187,45 +25644,43 @@ impl HierarchosTrainingGraph {
         )?;
         commands.readback_f32(
             &self.h_candidate_halt_probabilities,
-            &self.h_candidate_halt_probabilities_readback,
+            &self.training.read()?.h_candidate_halt_probabilities_readback,
             steps * batch,
         )?;
         commands.readback_f32(
             &self.h_selected_index,
-            &self.h_selected_index_readback,
+            &self.training.read()?.h_selected_index_readback,
             batch,
         )?;
         commands.readback_f32(
             &self.h_executed_steps,
-            &self.h_executed_steps_readback,
+            &self.training.read()?.h_executed_steps_readback,
             batch,
         )?;
         commands.readback_f32(
             &self.h_selected_output,
-            &self.h_selected_output_readback,
+            &self.training.read()?.h_selected_output_readback,
             h_len,
         )?;
         commands.readback_f32(
             &self.h_selected_state,
-            &self.h_selected_state_readback,
+            &self.training.read()?.h_selected_state_readback,
             h_state_len,
         )?;
         commands.submit()?;
 
-        let selected_index = self
-            .h_selected_index_readback
+        let selected_index = self.training.read()?.h_selected_index_readback
             .read_f32(batch)?
             .into_iter()
             .map(|value| value as u32)
             .collect();
         Ok(HierarchosManagerHardActResult {
-            halt_probabilities: self
-                .h_candidate_halt_probabilities_readback
+            halt_probabilities: self.training.read()?.h_candidate_halt_probabilities_readback
                 .read_f32(steps * batch)?,
             selected_index,
-            executed_steps: self.h_executed_steps_readback.read_f32(batch)?,
-            selected_output: self.h_selected_output_readback.read_f32(h_len)?,
-            selected_packed_state: self.h_selected_state_readback.read_f32(h_state_len)?,
+            executed_steps: self.training.read()?.h_executed_steps_readback.read_f32(batch)?,
+            selected_output: self.training.read()?.h_selected_output_readback.read_f32(h_len)?,
+            selected_packed_state: self.training.read()?.h_selected_state_readback.read_f32(h_state_len)?,
             queue_submissions: 1,
         })
     }
@@ -25246,6 +25701,7 @@ impl HierarchosTrainingGraph {
         schedule: RwkvTbpttSchedule,
         hyper: AdamWHyperParams,
     ) -> Result<RwkvTbpttTrainStepResult> {
+        self.require_training()?;
         self.h_recurrent.train_step_with_token_ids_shared_lm_mode(
             batch,
             steps,
@@ -25275,6 +25731,7 @@ impl HierarchosTrainingGraph {
         schedule: RwkvTbpttSchedule,
         hyper: AdamWHyperParams,
     ) -> Result<RwkvTbpttTrainStepResult> {
+        self.require_training()?;
         self.l_recurrent.train_step_with_token_ids_shared_lm_mode(
             batch,
             steps,
@@ -25297,7 +25754,8 @@ impl HierarchosTrainingGraph {
         targets: &[u32],
         hyper: AdamWHyperParams,
     ) -> Result<TrainStepResult> {
-        self.output
+        self.require_training()?;
+        self.training.write()?.output
             .train_step_finalize_shared_lm(pre_norm_hidden, targets, hyper)
     }
 
@@ -25317,6 +25775,7 @@ impl HierarchosTrainingGraph {
         targets: &[u32],
         hyper: AdamWHyperParams,
     ) -> Result<HierarchosFusedRecurrentLossStepResult> {
+        self.require_training()?;
         let mut commands = vulkan::ComputeBatch::new(&self.device)?;
         commands.enable_watchdog_submission_slicing();
         let h_recorded = self
@@ -25349,7 +25808,7 @@ impl HierarchosTrainingGraph {
                 hyper,
                 SharedLmHeadTrainMode::Accumulate,
             )?;
-        let output_recorded = self.output.record_finalize_shared_lm(
+        let output_recorded = self.training.write()?.output.record_finalize_shared_lm(
             &mut commands,
             pre_norm_hidden,
             targets,
@@ -25359,7 +25818,7 @@ impl HierarchosTrainingGraph {
 
         let h = self.h_recurrent.finalize_recorded_train_step(h_recorded)?;
         let l = self.l_recurrent.finalize_recorded_train_step(l_recorded)?;
-        let output = self.output.finalize_recorded_train_step(output_recorded)?;
+        let output = self.training.write()?.output.finalize_recorded_train_step(output_recorded)?;
         Ok(HierarchosFusedRecurrentLossStepResult {
             h,
             l,
@@ -25385,6 +25844,7 @@ impl HierarchosTrainingGraph {
         input: HierarchosProjectionCoupledTokenInput<'_>,
         hyper: AdamWHyperParams,
     ) -> Result<HierarchosProjectionCoupledTokenStepResult> {
+        self.require_training()?;
         hyper.validate()?;
         let batch = input.batch;
         if batch == 0 {
@@ -25417,10 +25877,10 @@ impl HierarchosTrainingGraph {
         commands.enable_watchdog_submission_slicing();
         commands.upload_f32(&self.h_base_residual, input.h_base_residual)?;
         commands.upload_f32(&self.l_input_source, input.l_input_source)?;
-        commands.upload_f32(&self.h_to_context_grad, input.h_to_context_grad)?;
-        commands.upload_f32(&self.h_halt_grad, input.h_halt_grad)?;
-        commands.upload_f32(&self.context_drift_grad, input.context_drift_grad)?;
-        commands.upload_f32(&self.l_to_out_grad, input.l_to_out_grad)?;
+        commands.upload_f32(&self.training.read()?.h_to_context_grad, input.h_to_context_grad)?;
+        commands.upload_f32(&self.training.read()?.h_halt_grad, input.h_halt_grad)?;
+        commands.upload_f32(&self.training.read()?.context_drift_grad, input.context_drift_grad)?;
+        commands.upload_f32(&self.training.read()?.l_to_out_grad, input.l_to_out_grad)?;
         self.projections.record_zero_grad(&mut commands)?;
 
         let mut h_ticket = self.h_recurrent.record_graph_begin_with_token_ids(
@@ -25507,25 +25967,25 @@ impl HierarchosTrainingGraph {
             &mut commands,
             batch,
             self.h_recurrent.graph_output_step_buffer(0)?,
-            &self.h_to_context_grad,
+            &self.training.read()?.h_to_context_grad,
         )?;
         self.projections
             .h_to_context
-            .record_accumulate_gradients(&mut commands, &self.projections.optimizer)?;
+            .record_accumulate_gradients(&mut commands, self.projections.optimizer.as_ref().context("missing projection optimizer")?)?;
         self.projections.h_halt_proj.record_backward(
             &mut commands,
             batch,
             self.h_recurrent.graph_output_step_buffer(0)?,
-            &self.h_halt_grad,
+            &self.training.read()?.h_halt_grad,
         )?;
         self.projections
             .h_halt_proj
-            .record_accumulate_gradients(&mut commands, &self.projections.optimizer)?;
+            .record_accumulate_gradients(&mut commands, self.projections.optimizer.as_ref().context("missing projection optimizer")?)?;
         self.record_vector_add(
             &mut commands,
             self.projections.h_to_context.grad_input_buffer(),
             self.projections.h_halt_proj.grad_input_buffer(),
-            &self.h_recurrent_grad,
+            &self.training.read()?.h_recurrent_grad,
             h_len,
         )?;
 
@@ -25534,25 +25994,25 @@ impl HierarchosTrainingGraph {
             &mut commands,
             batch,
             self.l_recurrent.graph_output_step_buffer(0)?,
-            &self.context_drift_grad,
+            &self.training.read()?.context_drift_grad,
         )?;
         self.projections
             .context_drift_proj
-            .record_accumulate_gradients(&mut commands, &self.projections.optimizer)?;
+            .record_accumulate_gradients(&mut commands, self.projections.optimizer.as_ref().context("missing projection optimizer")?)?;
         self.projections.l_to_out.record_backward(
             &mut commands,
             batch,
             self.l_recurrent.graph_output_step_buffer(0)?,
-            &self.l_to_out_grad,
+            &self.training.read()?.l_to_out_grad,
         )?;
         self.projections
             .l_to_out
-            .record_accumulate_gradients(&mut commands, &self.projections.optimizer)?;
+            .record_accumulate_gradients(&mut commands, self.projections.optimizer.as_ref().context("missing projection optimizer")?)?;
         self.record_vector_add(
             &mut commands,
             self.projections.context_drift_proj.grad_input_buffer(),
             self.projections.l_to_out.grad_input_buffer(),
-            &self.l_recurrent_grad,
+            &self.training.read()?.l_recurrent_grad,
             l_len,
         )?;
 
@@ -25563,7 +26023,7 @@ impl HierarchosTrainingGraph {
             &mut commands,
             &mut h_ticket,
             0,
-            &self.h_recurrent_grad,
+            &self.training.read()?.h_recurrent_grad,
         )?;
 
         // The feedback projection closes the H-input edge back onto L's public
@@ -25577,7 +26037,7 @@ impl HierarchosTrainingGraph {
         )?;
         self.projections
             .l_feedback_proj
-            .record_accumulate_gradients(&mut commands, &self.projections.optimizer)?;
+            .record_accumulate_gradients(&mut commands, self.projections.optimizer.as_ref().context("missing projection optimizer")?)?;
 
         self.l_recurrent
             .record_graph_begin_backward(&mut commands, &mut l_ticket, None)?;
@@ -25585,7 +26045,7 @@ impl HierarchosTrainingGraph {
             &mut commands,
             &mut l_ticket,
             0,
-            &self.l_recurrent_grad,
+            &self.training.read()?.l_recurrent_grad,
         )?;
         self.projections.l_input_proj.record_backward(
             &mut commands,
@@ -25595,7 +26055,7 @@ impl HierarchosTrainingGraph {
         )?;
         self.projections
             .l_input_proj
-            .record_accumulate_gradients(&mut commands, &self.projections.optimizer)?;
+            .record_accumulate_gradients(&mut commands, self.projections.optimizer.as_ref().context("missing projection optimizer")?)?;
         self.l_state_hidden.record_backward_accumulate(
             &mut commands,
             batch,
@@ -25655,6 +26115,7 @@ impl HierarchosTrainingGraph {
         input: HierarchosLossCoupledTokenInput<'_>,
         hyper: AdamWHyperParams,
     ) -> Result<HierarchosLossCoupledTokenStepResult> {
+        self.require_training()?;
         hyper.validate()?;
         let batch = input.batch;
         if batch == 0 {
@@ -25699,9 +26160,9 @@ impl HierarchosTrainingGraph {
         commands.enable_watchdog_submission_slicing();
         commands.upload_f32(&self.h_base_residual, input.enc)?;
         commands.upload_f32(&self.l_input_source, input.l_input_source)?;
-        commands.upload_f32(&self.h_to_context_grad, input.h_to_context_grad)?;
-        commands.upload_f32(&self.h_halt_grad, input.h_halt_grad)?;
-        commands.upload_f32(&self.context_drift_grad, input.context_drift_grad)?;
+        commands.upload_f32(&self.training.read()?.h_to_context_grad, input.h_to_context_grad)?;
+        commands.upload_f32(&self.training.read()?.h_halt_grad, input.h_halt_grad)?;
+        commands.upload_f32(&self.training.read()?.context_drift_grad, input.context_drift_grad)?;
         self.projections.record_zero_grad(&mut commands)?;
 
         // BeginAccumulation clears the one tied-LM gradient accumulator before
@@ -25791,8 +26252,7 @@ impl HierarchosTrainingGraph {
             &self.final_pre_norm_hidden,
             context_len,
         )?;
-        let output_backward = self
-            .output
+        let output_backward = self.training.write()?.output
             .record_loss_backward_from_buffer_fresh_shared_lm(
                 &mut commands,
                 &self.final_pre_norm_hidden,
@@ -25805,25 +26265,25 @@ impl HierarchosTrainingGraph {
             &mut commands,
             batch,
             self.h_recurrent.graph_output_step_buffer(0)?,
-            &self.h_to_context_grad,
+            &self.training.read()?.h_to_context_grad,
         )?;
         self.projections
             .h_to_context
-            .record_accumulate_gradients(&mut commands, &self.projections.optimizer)?;
+            .record_accumulate_gradients(&mut commands, self.projections.optimizer.as_ref().context("missing projection optimizer")?)?;
         self.projections.h_halt_proj.record_backward(
             &mut commands,
             batch,
             self.h_recurrent.graph_output_step_buffer(0)?,
-            &self.h_halt_grad,
+            &self.training.read()?.h_halt_grad,
         )?;
         self.projections
             .h_halt_proj
-            .record_accumulate_gradients(&mut commands, &self.projections.optimizer)?;
+            .record_accumulate_gradients(&mut commands, self.projections.optimizer.as_ref().context("missing projection optimizer")?)?;
         self.record_vector_add(
             &mut commands,
             self.projections.h_to_context.grad_input_buffer(),
             self.projections.h_halt_proj.grad_input_buffer(),
-            &self.h_recurrent_grad,
+            &self.training.read()?.h_recurrent_grad,
             h_len,
         )?;
 
@@ -25831,25 +26291,25 @@ impl HierarchosTrainingGraph {
             &mut commands,
             batch,
             self.l_recurrent.graph_output_step_buffer(0)?,
-            &self.context_drift_grad,
+            &self.training.read()?.context_drift_grad,
         )?;
         self.projections
             .context_drift_proj
-            .record_accumulate_gradients(&mut commands, &self.projections.optimizer)?;
+            .record_accumulate_gradients(&mut commands, self.projections.optimizer.as_ref().context("missing projection optimizer")?)?;
         self.projections.l_to_out.record_backward(
             &mut commands,
             batch,
             self.l_recurrent.graph_output_step_buffer(0)?,
-            self.output.grad_input_buffer(),
+            self.training.read()?.output.grad_input_buffer(),
         )?;
         self.projections
             .l_to_out
-            .record_accumulate_gradients(&mut commands, &self.projections.optimizer)?;
+            .record_accumulate_gradients(&mut commands, self.projections.optimizer.as_ref().context("missing projection optimizer")?)?;
         self.record_vector_add(
             &mut commands,
             self.projections.context_drift_proj.grad_input_buffer(),
             self.projections.l_to_out.grad_input_buffer(),
-            &self.l_recurrent_grad,
+            &self.training.read()?.l_recurrent_grad,
             l_len,
         )?;
 
@@ -25859,7 +26319,7 @@ impl HierarchosTrainingGraph {
             &mut commands,
             &mut h_ticket,
             0,
-            &self.h_recurrent_grad,
+            &self.training.read()?.h_recurrent_grad,
         )?;
         self.projections.l_feedback_proj.record_backward(
             &mut commands,
@@ -25869,7 +26329,7 @@ impl HierarchosTrainingGraph {
         )?;
         self.projections
             .l_feedback_proj
-            .record_accumulate_gradients(&mut commands, &self.projections.optimizer)?;
+            .record_accumulate_gradients(&mut commands, self.projections.optimizer.as_ref().context("missing projection optimizer")?)?;
 
         self.l_recurrent
             .record_graph_begin_backward(&mut commands, &mut l_ticket, None)?;
@@ -25877,7 +26337,7 @@ impl HierarchosTrainingGraph {
             &mut commands,
             &mut l_ticket,
             0,
-            &self.l_recurrent_grad,
+            &self.training.read()?.l_recurrent_grad,
         )?;
         self.projections.l_input_proj.record_backward(
             &mut commands,
@@ -25887,7 +26347,7 @@ impl HierarchosTrainingGraph {
         )?;
         self.projections
             .l_input_proj
-            .record_accumulate_gradients(&mut commands, &self.projections.optimizer)?;
+            .record_accumulate_gradients(&mut commands, self.projections.optimizer.as_ref().context("missing projection optimizer")?)?;
         self.l_state_hidden.record_backward_accumulate(
             &mut commands,
             batch,
@@ -25915,7 +26375,7 @@ impl HierarchosTrainingGraph {
         let projection_optimizer = self
             .projections
             .record_step_and_readback(&mut commands, hyper)?;
-        let output_recorded = self.output.record_optimizer_step_after_backward(
+        let output_recorded = self.training.write()?.output.record_optimizer_step_after_backward(
             &mut commands,
             output_backward,
             hyper,
@@ -25924,7 +26384,7 @@ impl HierarchosTrainingGraph {
 
         let h = self.h_recurrent.finalize_recorded_train_step(h_recorded)?;
         let l = self.l_recurrent.finalize_recorded_train_step(l_recorded)?;
-        let output = self.output.finalize_recorded_train_step(output_recorded)?;
+        let output = self.training.write()?.output.finalize_recorded_train_step(output_recorded)?;
         let projection_parameters = self.projections.parameter_snapshots()?;
         Ok(HierarchosLossCoupledTokenStepResult {
             h,
@@ -25951,6 +26411,7 @@ impl HierarchosTrainingGraph {
         input: HierarchosWorkerRefinementLossInput<'_>,
         hyper: AdamWHyperParams,
     ) -> Result<HierarchosWorkerRefinementLossStepResult> {
+        self.require_training()?;
         self.train_worker_refinement_loss_one_submit_with_update_mode(
             input,
             hyper,
@@ -25972,6 +26433,7 @@ impl HierarchosTrainingGraph {
         input: HierarchosRawTokenWorkerRefinementLossInput<'_>,
         hyper: AdamWHyperParams,
     ) -> Result<HierarchosWorkerRefinementLossStepResult> {
+        self.require_training()?;
         if input.token_ids.len() != input.batch {
             bail!(
                 "raw-token frontend token_ids must have batch length {}; got {}",
@@ -26080,6 +26542,7 @@ impl HierarchosTrainingGraph {
         hyper: AdamWHyperParams,
         update_mode: HierarchosFullModelUpdateMode,
     ) -> Result<HierarchosWorkerRefinementLossStepResult> {
+        self.require_training()?;
         let boundary = WorkerRefinementDeviceBoundary {
             h_initial_state: PackedStateSource::Host(input.h_initial_packed_state),
             l_initial_state: PackedStateSource::Host(input.l_initial_packed_state),
@@ -26231,8 +26694,8 @@ impl HierarchosTrainingGraph {
             bail!("deferred worker-refinement reverse unexpectedly finalized before submission");
         }
         Ok(RwkvOptimizerStepResult {
-            step: self.full_model_optimizer.current_step(),
-            tensor_count: self.full_model_optimizer.tensor_count(),
+            step: self.training.read()?.full_model_optimizer.current_step(),
+            tensor_count: self.training.read()?.full_model_optimizer.tensor_count(),
         })
     }
 
@@ -26270,8 +26733,8 @@ impl HierarchosTrainingGraph {
             );
         }
         Ok(RwkvOptimizerStepResult {
-            step: self.full_model_optimizer.current_step(),
-            tensor_count: self.full_model_optimizer.tensor_count(),
+            step: self.training.read()?.full_model_optimizer.current_step(),
+            tensor_count: self.training.read()?.full_model_optimizer.tensor_count(),
         })
     }
 
@@ -26333,7 +26796,7 @@ impl HierarchosTrainingGraph {
         // this function, so the two modes cannot alias accidentally.
         let device_resident_loss_source_scale = source_scaled_backward_domain
             && loss_source_scale.to_bits() == 1.0f32.to_bits()
-            && self.dynamic_loss_scale_control.host_scale_metadata_stale();
+            && self.training.read()?.dynamic_loss_scale_control.host_scale_metadata_stale();
         if !legacy_ltm_value_alignment_grad.is_finite() || legacy_ltm_value_alignment_grad < 0.0 {
             bail!(
                 "LTM value-alignment gradient must be finite and non-negative; got {legacy_ltm_value_alignment_grad}"
@@ -26449,7 +26912,7 @@ impl HierarchosTrainingGraph {
         if batch == 0 {
             bail!("worker-refinement token batch must be positive");
         }
-        let native_ltm_alignment = raw_frontend_enabled && self.ltm_alignment_controller.enabled();
+        let native_ltm_alignment = self.training.available() && raw_frontend_enabled && self.ltm_alignment_controller.enabled();
         let native_ltm_sampled = native_ltm_alignment
             && self
                 .ltm_alignment_controller
@@ -26747,44 +27210,45 @@ impl HierarchosTrainingGraph {
             commands.upload_f32(&self.worker_target_context, input.target_context)?;
         }
         if !forward_checkpoint_only {
+            let training = self.training.read()?;
             if boundary.sequence_context.is_some() {
-                commands.fill_zero_f32(&self.h_to_context_grad, context_len)?;
-                commands.fill_zero_f32(&self.worker_final_drift_grad, context_len)?;
+                commands.fill_zero_f32(&training.h_to_context_grad, context_len)?;
+                commands.fill_zero_f32(&training.worker_final_drift_grad, context_len)?;
             } else {
-                commands.upload_f32(&self.h_to_context_grad, input.h_to_context_grad)?;
-                commands.upload_f32(&self.worker_final_drift_grad, input.final_drift_grad)?;
+                commands.upload_f32(&training.h_to_context_grad, input.h_to_context_grad)?;
+                commands.upload_f32(&training.worker_final_drift_grad, input.final_drift_grad)?;
             }
             if let Some(mask) = device_auxiliary_grad_mask {
                 // The outer tape already uploaded this binary row mask for its
                 // recurrent/context keep operations. Stage it once on-device
                 // and let the two scalar source weights below distinguish ACT
                 // ponder from commitment, replacing two per-token host uploads.
-                commands.copy_f32(mask, &self.h_depth_grad, batch)?;
+                commands.copy_f32(mask, &training.h_depth_grad, batch)?;
             } else {
-                commands.upload_f32(&self.h_depth_grad, input.h_depth_grad)?;
+                commands.upload_f32(&training.h_depth_grad, input.h_depth_grad)?;
                 commands.upload_f32(
-                    &self.worker_commitment_cost_grad,
+                    &training.worker_commitment_cost_grad,
                     input.commitment_cost_grad,
                 )?;
             }
             record_load_optional_packed_state_source(
                 &mut commands,
                 boundary.h_future_state_adjoint,
-                &self.h_selected_state_grad,
+                &training.h_selected_state_grad,
                 h_state_len,
             )?;
             if device_resident_loss_source_scale {
-                self.dynamic_loss_scale_control
+                training.dynamic_loss_scale_control
                     .record_scale_source_by_current_scale(
                         &mut commands,
-                        &self.h_depth_grad,
+                        &training.h_depth_grad,
                         batch,
                     )?;
                 if device_auxiliary_grad_mask.is_none() {
-                    self.dynamic_loss_scale_control
+                    training.dynamic_loss_scale_control
                         .record_scale_source_by_current_scale(
                             &mut commands,
-                            &self.worker_commitment_cost_grad,
+                            &training.worker_commitment_cost_grad,
                             batch,
                         )?;
                 }
@@ -26794,10 +27258,11 @@ impl HierarchosTrainingGraph {
         commands.fill_zero_f32(&self.worker_commitment_cost_sum, batch)?;
         commands.fill_zero_f32(&self.worker_commitment_cost_count, batch)?;
         if !forward_checkpoint_only {
-            commands.fill_zero_f32(&self.worker_grad_enc_accum, context_len)?;
-            commands.fill_zero_f32(&self.worker_grad_previous_accum, context_len)?;
-            commands.fill_zero_f32(&self.worker_grad_target_accum, context_len)?;
-            commands.fill_zero_f32(&self.h_grad_input_accum, h_len)?;
+            let training = self.training.read()?;
+            commands.fill_zero_f32(&training.worker_grad_enc_accum, context_len)?;
+            commands.fill_zero_f32(&training.worker_grad_previous_accum, context_len)?;
+            commands.fill_zero_f32(&training.worker_grad_target_accum, context_len)?;
+            commands.fill_zero_f32(&training.h_grad_input_accum, h_len)?;
             self.projections.record_zero_grad(&mut commands)?;
             if update_mode.reset_gradient() {
                 self.val_proj_active_in_window = false;
@@ -26805,14 +27270,14 @@ impl HierarchosTrainingGraph {
                 self.ltm_alignment_controller.begin_window();
                 self.ltm_alignment_readback_pending = false;
                 commands.fill_zero_f32(
-                    &self.ltm_alignment_cost_accum,
-                    self.ltm_alignment_cost_accum.f32_capacity(),
+                    &training.ltm_alignment_cost_accum,
+                    training.ltm_alignment_cost_accum.f32_capacity(),
                 )?;
                 if direct_lm_optimizer_gradient {
-                    self.full_model_optimizer
+                    training.full_model_optimizer
                         .record_zero_grad_except_named(&mut commands, LM_HEAD_WEIGHT_TENSOR_NAME)?;
                 } else {
-                    self.full_model_optimizer.record_zero_grad(&mut commands)?;
+                    training.full_model_optimizer.record_zero_grad(&mut commands)?;
                 }
             }
         }
@@ -27099,14 +27564,14 @@ impl HierarchosTrainingGraph {
             batch,
             self.l_state_hidden.hidden_buffer(),
         )?;
-        // `worker_grad_drift_from_update` used to be a dedicated `zeros_f32`
+        // `worker_drift_seed_or_update` used to be a dedicated `zeros_f32`
         // allocation. It is now graph-planned transient storage, so materialize
         // the zero previous-drift seed explicitly before the first forward use.
-        commands.fill_zero_f32(&self.worker_grad_drift_from_update, context_len)?;
+        commands.fill_zero_f32(&self.worker_drift_seed_or_update, context_len)?;
         self.context_drift.record_drift_update_forward(
             &mut commands,
             batch,
-            &self.worker_grad_drift_from_update,
+            &self.worker_drift_seed_or_update,
             self.projections.context_drift_proj.output_buffer(),
             &self.worker_drift_history[0],
             false,
@@ -27280,7 +27745,7 @@ impl HierarchosTrainingGraph {
         // projection, loss, and every gradient kernel are rematerialized only
         // during the reverse sweep, where their values are actually consumed.
         if forward_checkpoint_only {
-            if let Some(row_loss_readback) = forward_loss_readback {
+            if forward_loss_readback.is_some() || self.inference_head.is_some() {
                 self.finite_clamp.record_forward(
                     &mut commands,
                     l_len,
@@ -27307,17 +27772,19 @@ impl HierarchosTrainingGraph {
                     &self.final_pre_norm_hidden,
                     self.config.activation_clamp,
                 )?;
-                self.output
-                    .record_loss_forward_from_buffer_with_z_loss_into(
-                        &mut commands,
-                        &self.final_pre_norm_hidden,
-                        batch,
-                        input.targets,
-                        boundary
-                            .sequence_context
-                            .map_or(0.0, |sequence_context| sequence_context.z_loss_weight),
-                        row_loss_readback,
-                    )?;
+                if let Some(row_loss_readback) = forward_loss_readback {
+                    self.training.read()?.output
+                        .record_loss_forward_from_buffer_with_z_loss_into(
+                            &mut commands,
+                            &self.final_pre_norm_hidden,
+                            batch,
+                            input.targets,
+                            boundary
+                                .sequence_context
+                                .map_or(0.0, |sequence_context| sequence_context.z_loss_weight),
+                            row_loss_readback,
+                        )?;
+                }
             }
             let checkpoint = boundary
                 .checkpoint
@@ -27411,8 +27878,8 @@ impl HierarchosTrainingGraph {
                     ltm_value_alignment_mask,
                     loss_scale,
                     loss_normalizer,
-                    &self.full_model_optimizer,
-                    &self.dynamic_loss_scale_control,
+                    &self.training.read()?.full_model_optimizer,
+                    &self.training.read()?.dynamic_loss_scale_control,
                 )?;
             } else {
                 frontend.record_ltm_value_alignment_into_optimizer(
@@ -27422,13 +27889,13 @@ impl HierarchosTrainingGraph {
                     ltm_value_alignment_mask,
                     loss_scale,
                     loss_normalizer,
-                    &self.full_model_optimizer,
+                    &self.training.read()?.full_model_optimizer,
                 )?;
             }
             if pytorch_tbptt_ltm_weighting {
                 self.record_worker_vector_accumulate_scaled(
                     &mut commands,
-                    &self.ltm_alignment_cost_accum,
+                    &self.training.read()?.ltm_alignment_cost_accum,
                     frontend.ltm_value_alignment_row_cost_buffer(),
                     batch,
                     ltm_value_alignment_controller_scale,
@@ -27436,7 +27903,7 @@ impl HierarchosTrainingGraph {
             } else {
                 self.record_worker_vector_accumulate(
                     &mut commands,
-                    &self.ltm_alignment_cost_accum,
+                    &self.training.read()?.ltm_alignment_cost_accum,
                     frontend.ltm_value_alignment_row_cost_buffer(),
                     batch,
                 )?;
@@ -27458,8 +27925,8 @@ impl HierarchosTrainingGraph {
                     None,
                     legacy_loss_scale,
                     batch as f32,
-                    &self.full_model_optimizer,
-                    &self.dynamic_loss_scale_control,
+                    &self.training.read()?.full_model_optimizer,
+                    &self.training.read()?.dynamic_loss_scale_control,
                 )?;
             } else {
                 frontend.record_ltm_value_alignment_into_optimizer(
@@ -27469,14 +27936,15 @@ impl HierarchosTrainingGraph {
                     None,
                     legacy_loss_scale,
                     batch as f32,
-                    &self.full_model_optimizer,
+                    &self.training.read()?.full_model_optimizer,
                 )?;
             }
             self.val_proj_active_in_window = true;
         }
 
+        let training = self.training.write()?;
         let output_backward = if device_resident_loss_source_scale {
-            self.output
+            training.output
                 .record_loss_backward_from_buffer_shared_lm_with_z_loss_device_scaled_and_objective_scale(
                     &mut commands,
                     &self.final_pre_norm_hidden,
@@ -27487,11 +27955,11 @@ impl HierarchosTrainingGraph {
                         .sequence_context
                         .map_or(0.0, |sequence_context| sequence_context.z_loss_weight),
                     ce_objective_source_scale,
-                    &self.dynamic_loss_scale_control,
+                    &training.dynamic_loss_scale_control,
                     direct_lm_optimizer_gradient && !update_mode.reset_gradient(),
                 )?
         } else {
-            self.output
+            training.output
                 .record_loss_backward_from_buffer_shared_lm_with_z_loss_and_objective_scale(
                     &mut commands,
                     &self.final_pre_norm_hidden,
@@ -27508,6 +27976,7 @@ impl HierarchosTrainingGraph {
                 )?
         };
 
+        let training = self.training.read()?;
         // The legacy low-level API arrives with an externally manufactured
         // h_to_context adjoint, so its manager branch can still reverse here.
         // A canonical labeled sequence must first reverse the worker/context
@@ -27521,19 +27990,19 @@ impl HierarchosTrainingGraph {
                 &mut commands,
                 context_len,
                 self.projections.h_to_context.output_buffer(),
-                &self.h_to_context_grad,
-                &self.h_to_context_clamped_grad,
+                &training.h_to_context_grad,
+                &training.h_to_context_clamped_grad,
                 self.config.context_state_clamp,
             )?;
             self.projections.h_to_context.record_backward(
                 &mut commands,
                 batch,
                 &self.h_selected_output,
-                &self.h_to_context_clamped_grad,
+                &training.h_to_context_clamped_grad,
             )?;
             self.projections
                 .h_to_context
-                .record_accumulate_gradients(&mut commands, &self.full_model_optimizer)?;
+                .record_accumulate_gradients(&mut commands, &training.full_model_optimizer)?;
 
             self.hard_act.record_selected_output_scatter_backward(
                 &mut commands,
@@ -27541,7 +28010,7 @@ impl HierarchosTrainingGraph {
                 batch,
                 self.projections.h_to_context.grad_input_buffer(),
                 &self.h_selected_index,
-                &self.h_grad_candidate_outputs,
+                &training.h_grad_candidate_outputs,
             )?;
             self.hard_act.record_depth_backward(
                 &mut commands,
@@ -27550,8 +28019,8 @@ impl HierarchosTrainingGraph {
                 self.config.min_h_steps.min(input.h_steps),
                 &self.h_candidate_halt_logits,
                 &self.h_candidate_halt_probabilities,
-                &self.h_depth_grad,
-                &self.h_grad_candidate_halt_logits,
+                &training.h_depth_grad,
+                &training.h_grad_candidate_halt_logits,
                 self.config.h_halt_thresh,
                 self.config.act_depth_temperature,
                 self.config.halt_logit_clamp,
@@ -27562,9 +28031,9 @@ impl HierarchosTrainingGraph {
                 input.h_steps,
                 batch,
                 h_state_width,
-                &self.h_selected_state_grad,
+                &training.h_selected_state_grad,
                 &self.h_selected_index,
-                &self.h_grad_candidate_states,
+                &training.h_grad_candidate_states,
             )?;
 
             // Later ponder candidates form a true recurrent shadow chain. Reverse
@@ -27582,9 +28051,9 @@ impl HierarchosTrainingGraph {
                 for shadow_step in (0..input.h_steps - 1).rev() {
                     let candidate_step = shadow_step + 1;
                     commands.copy_f32_range(
-                        &self.h_grad_candidate_states,
+                        &training.h_grad_candidate_states,
                         candidate_step * h_state_len,
-                        &self.h_grad_candidate_state_step,
+                        &training.h_grad_candidate_state_step,
                         0,
                         h_state_len,
                     )?;
@@ -27592,12 +28061,12 @@ impl HierarchosTrainingGraph {
                         &mut commands,
                         self.h_recurrent
                             .workspace_graph_state_grad_carry_buffer(&self.h_shadow_workspace),
-                        &self.h_grad_candidate_state_step,
-                        &self.h_state_grad_sum_scratch,
+                        &training.h_grad_candidate_state_step,
+                        &training.h_state_grad_sum_scratch,
                         h_state_len,
                     )?;
                     commands.copy_f32(
-                        &self.h_state_grad_sum_scratch,
+                        &training.h_state_grad_sum_scratch,
                         self.h_recurrent
                             .workspace_graph_state_grad_carry_buffer(&self.h_shadow_workspace),
                         h_state_len,
@@ -27611,9 +28080,9 @@ impl HierarchosTrainingGraph {
                         h_len,
                     )?;
                     commands.copy_f32_range(
-                        &self.h_grad_candidate_halt_logits,
+                        &training.h_grad_candidate_halt_logits,
                         candidate_step * batch,
-                        &self.h_grad_candidate_halt_step,
+                        &training.h_grad_candidate_halt_step,
                         0,
                         batch,
                     )?;
@@ -27621,23 +28090,23 @@ impl HierarchosTrainingGraph {
                         &mut commands,
                         batch,
                         &self.h_clamped_output,
-                        &self.h_grad_candidate_halt_step,
+                        &training.h_grad_candidate_halt_step,
                     )?;
                     self.projections
                         .h_halt_proj
-                        .record_accumulate_gradients(&mut commands, &self.full_model_optimizer)?;
+                        .record_accumulate_gradients(&mut commands, &training.full_model_optimizer)?;
                     commands.copy_f32_range(
-                        &self.h_grad_candidate_outputs,
+                        &training.h_grad_candidate_outputs,
                         candidate_step * h_len,
-                        &self.h_grad_candidate_output_step,
+                        &training.h_grad_candidate_output_step,
                         0,
                         h_len,
                     )?;
                     self.record_vector_add(
                         &mut commands,
-                        &self.h_grad_candidate_output_step,
+                        &training.h_grad_candidate_output_step,
                         self.projections.h_halt_proj.grad_input_buffer(),
-                        &self.h_grad_clamped_output,
+                        &training.h_grad_clamped_output,
                         h_len,
                     )?;
                     self.finite_clamp.record_backward(
@@ -27647,8 +28116,8 @@ impl HierarchosTrainingGraph {
                             &self.h_shadow_workspace,
                             shadow_step,
                         )?,
-                        &self.h_grad_clamped_output,
-                        &self.h_recurrent_grad,
+                        &training.h_grad_clamped_output,
+                        &training.h_recurrent_grad,
                         self.config.activation_clamp,
                     )?;
                     self.h_recurrent.record_workspace_graph_backward_step(
@@ -27656,27 +28125,27 @@ impl HierarchosTrainingGraph {
                         &self.h_shadow_workspace,
                         shadow_ticket,
                         shadow_step,
-                        &self.h_recurrent_grad,
+                        &training.h_recurrent_grad,
                     )?;
                     self.h_recurrent.record_accumulate_current_gradients_into(
                         &mut commands,
-                        &self.full_model_optimizer,
+                        &training.full_model_optimizer,
                         "h_rnn",
                         "h_deepembed_adapter",
                     )?;
                     self.record_vector_add(
                         &mut commands,
-                        &self.h_grad_input_accum,
+                        &training.h_grad_input_accum,
                         self.h_recurrent.workspace_graph_grad_x_step_buffer(
                             &self.h_shadow_workspace,
                             shadow_step,
                         )?,
-                        &self.h_vector_sum_scratch,
+                        &training.h_vector_sum_scratch,
                         h_len,
                     )?;
                     commands.copy_f32(
-                        &self.h_vector_sum_scratch,
-                        &self.h_grad_input_accum,
+                        &training.h_vector_sum_scratch,
+                        &training.h_grad_input_accum,
                         h_len,
                     )?;
                 }
@@ -27690,14 +28159,14 @@ impl HierarchosTrainingGraph {
                     &mut commands,
                     self.h_recurrent
                         .workspace_graph_state_grad_carry_buffer(&self.h_shadow_workspace),
-                    &self.h_grad_candidate_states,
-                    &self.h_state_grad_sum_scratch,
+                    &training.h_grad_candidate_states,
+                    &training.h_state_grad_sum_scratch,
                     h_state_len,
                 )?;
             } else {
                 commands.copy_f32(
-                    &self.h_grad_candidate_states,
-                    &self.h_state_grad_sum_scratch,
+                    &training.h_grad_candidate_states,
+                    &training.h_state_grad_sum_scratch,
                     h_state_len,
                 )?;
             }
@@ -27714,9 +28183,9 @@ impl HierarchosTrainingGraph {
                 h_len,
             )?;
             commands.copy_f32_range(
-                &self.h_grad_candidate_halt_logits,
+                &training.h_grad_candidate_halt_logits,
                 0,
-                &self.h_grad_candidate_halt_step,
+                &training.h_grad_candidate_halt_step,
                 0,
                 batch,
             )?;
@@ -27724,75 +28193,75 @@ impl HierarchosTrainingGraph {
                 &mut commands,
                 batch,
                 &self.h_clamped_output,
-                &self.h_grad_candidate_halt_step,
+                &training.h_grad_candidate_halt_step,
             )?;
             self.projections
                 .h_halt_proj
-                .record_accumulate_gradients(&mut commands, &self.full_model_optimizer)?;
+                .record_accumulate_gradients(&mut commands, &training.full_model_optimizer)?;
             commands.copy_f32_range(
-                &self.h_grad_candidate_outputs,
+                &training.h_grad_candidate_outputs,
                 0,
-                &self.h_grad_candidate_output_step,
+                &training.h_grad_candidate_output_step,
                 0,
                 h_len,
             )?;
             self.record_vector_add(
                 &mut commands,
-                &self.h_grad_candidate_output_step,
+                &training.h_grad_candidate_output_step,
                 self.projections.h_halt_proj.grad_input_buffer(),
-                &self.h_grad_clamped_output,
+                &training.h_grad_clamped_output,
                 h_len,
             )?;
             self.finite_clamp.record_backward(
                 &mut commands,
                 h_len,
                 self.h_recurrent.graph_output_step_buffer(0)?,
-                &self.h_grad_clamped_output,
-                &self.h_recurrent_grad,
+                &training.h_grad_clamped_output,
+                &training.h_recurrent_grad,
                 self.config.activation_clamp,
             )?;
             self.h_recurrent.record_graph_begin_backward(
                 &mut commands,
                 &mut h_ticket,
-                Some(&self.h_state_grad_sum_scratch),
+                Some(&training.h_state_grad_sum_scratch),
             )?;
             self.h_recurrent.record_graph_backward_step(
                 &mut commands,
                 &mut h_ticket,
                 0,
-                &self.h_recurrent_grad,
+                &training.h_recurrent_grad,
             )?;
             self.h_recurrent.record_accumulate_current_gradients_into(
                 &mut commands,
-                &self.full_model_optimizer,
+                &training.full_model_optimizer,
                 "h_rnn",
                 "h_deepembed_adapter",
             )?;
             self.record_vector_add(
                 &mut commands,
-                &self.h_grad_input_accum,
+                &training.h_grad_input_accum,
                 self.h_recurrent.graph_grad_x_step_buffer(0)?,
-                &self.h_vector_sum_scratch,
+                &training.h_vector_sum_scratch,
                 h_len,
             )?;
-            commands.copy_f32(&self.h_vector_sum_scratch, &self.h_grad_input_accum, h_len)?;
+            commands.copy_f32(&training.h_vector_sum_scratch, &training.h_grad_input_accum, h_len)?;
             self.finite_clamp.record_backward(
                 &mut commands,
                 h_len,
                 &self.h_residual_with_feedback_raw,
-                &self.h_grad_input_accum,
-                &self.h_grad_residual_with_feedback_raw,
+                &training.h_grad_input_accum,
+                &training.h_grad_residual_with_feedback_raw,
                 self.config.activation_clamp,
             )?;
             self.projections.l_feedback_proj.record_backward(
                 &mut commands,
                 batch,
                 self.l_state_hidden.hidden_buffer(),
-                &self.h_grad_residual_with_feedback_raw,
+                &training.h_grad_residual_with_feedback_raw,
             )?;
             self.projections
                 .l_feedback_proj
-                .record_accumulate_gradients(&mut commands, &self.full_model_optimizer)?;
+                .record_accumulate_gradients(&mut commands, &training.full_model_optimizer)?;
         }
 
         // Loss -> final residual clamp -> l_to_out -> committed recurrent
@@ -27801,35 +28270,35 @@ impl HierarchosTrainingGraph {
             &mut commands,
             context_len,
             &self.final_pre_norm_hidden_raw,
-            self.output.grad_input_buffer(),
-            &self.l_to_out_grad,
+            training.output.grad_input_buffer(),
+            &training.l_to_out_grad,
             self.config.activation_clamp,
         )?;
         self.projections.l_to_out.record_backward(
             &mut commands,
             batch,
             &self.worker_l_output_clamped,
-            &self.l_to_out_grad,
+            &training.l_to_out_grad,
         )?;
         self.projections
             .l_to_out
-            .record_accumulate_gradients(&mut commands, &self.full_model_optimizer)?;
+            .record_accumulate_gradients(&mut commands, &training.full_model_optimizer)?;
         self.finite_clamp.record_backward(
             &mut commands,
             l_len,
             self.l_recurrent.graph_output_step_buffer(0)?,
             self.projections.l_to_out.grad_input_buffer(),
-            &self.worker_grad_l_output_raw,
+            &training.worker_grad_l_output_raw,
             self.config.activation_clamp,
         )?;
         let final_state_grad = if let Some(source) = boundary.l_future_state_adjoint {
             record_load_packed_state_source(
                 &mut commands,
                 source,
-                &self.worker_l_final_state_grad,
+                &training.worker_l_final_state_grad,
                 l_state_len,
             )?;
-            Some(&self.worker_l_final_state_grad)
+            Some(&training.worker_l_final_state_grad)
         } else {
             None
         };
@@ -27842,11 +28311,11 @@ impl HierarchosTrainingGraph {
             &mut commands,
             &mut l_ticket,
             0,
-            &self.worker_grad_l_output_raw,
+            &training.worker_grad_l_output_raw,
         )?;
         self.l_recurrent.record_accumulate_current_gradients_into(
             &mut commands,
-            &self.full_model_optimizer,
+            &training.full_model_optimizer,
             "l_rnn",
             "l_deepembed_adapter",
         )?;
@@ -27873,37 +28342,37 @@ impl HierarchosTrainingGraph {
             l_len,
             self.projections.l_input_proj.output_buffer(),
             self.l_recurrent.graph_grad_x_step_buffer(0)?,
-            &self.worker_grad_l_input_raw,
+            &training.worker_grad_l_input_raw,
             self.config.recurrent_state_clamp,
         )?;
         self.projections.l_input_proj.record_backward(
             &mut commands,
             batch,
             &self.worker_concat,
-            &self.worker_grad_l_input_raw,
+            &training.worker_grad_l_input_raw,
         )?;
         self.projections
             .l_input_proj
-            .record_accumulate_gradients(&mut commands, &self.full_model_optimizer)?;
+            .record_accumulate_gradients(&mut commands, &training.full_model_optimizer)?;
         self.context_drift.record_lerp_concat_backward(
             &mut commands,
             batch,
             &self.worker_previous_context,
             &self.worker_target_context,
             self.projections.l_input_proj.grad_input_buffer(),
-            &self.worker_grad_enc_step,
-            &self.worker_grad_previous_step,
-            &self.worker_grad_target_step,
-            &self.worker_grad_drift_from_input,
+            &training.worker_grad_enc_step,
+            &training.worker_grad_previous_step,
+            &training.worker_grad_target_step,
+            &training.worker_grad_drift_from_input,
             input.context_alpha,
             self.config.context_state_clamp,
         )?;
         self.record_worker_context_gradient_accumulation(&mut commands, context_len)?;
         self.record_vector_add(
             &mut commands,
-            &self.worker_grad_drift_from_input,
-            &self.worker_final_drift_grad,
-            &self.worker_grad_drift_history[input.shadow_steps],
+            &training.worker_grad_drift_from_input,
+            &training.worker_final_drift_grad,
+            &training.worker_grad_drift_history[input.shadow_steps],
             context_len,
         )?;
 
@@ -27939,10 +28408,10 @@ impl HierarchosTrainingGraph {
                 &mut commands,
                 batch,
                 self.config.context_dim,
-                &self.worker_grad_drift_history[timestep + 1],
+                &training.worker_grad_drift_history[timestep + 1],
                 &self.worker_active_history[timestep],
-                &self.worker_grad_candidate_drift,
-                &self.worker_grad_drift_passthrough,
+                &training.worker_grad_candidate_drift,
+                &training.worker_grad_drift_passthrough,
             )?;
             self.worker_control.record_commitment_backward(
                 &mut commands,
@@ -27951,20 +28420,20 @@ impl HierarchosTrainingGraph {
                 &self.worker_active_history[timestep],
                 &self.worker_commitment_cost_count,
                 if device_auxiliary_grad_mask.is_some() {
-                    &self.h_depth_grad
+                    &training.h_depth_grad
                 } else {
-                    &self.worker_commitment_cost_grad
+                    &training.worker_commitment_cost_grad
                 },
-                &self.worker_grad_commitment_drift,
+                &training.worker_grad_commitment_drift,
                 self.config.commitment_cost_mode == "mean-square",
                 self.config.commitment_threshold,
                 token_auxiliary_source_scale,
             )?;
             self.record_vector_add(
                 &mut commands,
-                &self.worker_grad_candidate_drift,
-                &self.worker_grad_commitment_drift,
-                &self.worker_vector_sum_scratch,
+                &training.worker_grad_candidate_drift,
+                &training.worker_grad_commitment_drift,
+                &training.worker_vector_sum_scratch,
                 context_len,
             )?;
             self.context_drift.record_drift_update_backward(
@@ -27972,9 +28441,9 @@ impl HierarchosTrainingGraph {
                 batch,
                 &self.worker_drift_history[timestep],
                 self.projections.context_drift_proj.output_buffer(),
-                &self.worker_vector_sum_scratch,
-                &self.worker_grad_drift_from_update,
-                &self.worker_grad_projected,
+                &training.worker_vector_sum_scratch,
+                &self.worker_drift_seed_or_update,
+                &training.worker_grad_projected,
                 true,
                 self.config.drift_delta_scale,
                 self.config.drift_state_clamp,
@@ -27984,17 +28453,17 @@ impl HierarchosTrainingGraph {
                 &mut commands,
                 batch,
                 &self.worker_l_output_clamped,
-                &self.worker_grad_projected,
+                &training.worker_grad_projected,
             )?;
             self.projections
                 .context_drift_proj
-                .record_accumulate_gradients(&mut commands, &self.full_model_optimizer)?;
+                .record_accumulate_gradients(&mut commands, &training.full_model_optimizer)?;
             self.finite_clamp.record_backward(
                 &mut commands,
                 l_len,
                 shadow_output,
                 self.projections.context_drift_proj.grad_input_buffer(),
-                &self.worker_grad_l_output_raw,
+                &training.worker_grad_l_output_raw,
                 self.config.activation_clamp,
             )?;
             // Reverse the accepted/frozen shadow-state edge before entering the
@@ -28007,11 +28476,11 @@ impl HierarchosTrainingGraph {
                 self.l_recurrent
                     .workspace_graph_state_grad_carry_buffer(&self.l_shadow_workspace),
                 &self.worker_active_history[timestep],
-                &self.worker_l_state_grad_candidate,
-                &self.worker_l_state_grad_passthrough,
+                &training.worker_l_state_grad_candidate,
+                &training.worker_l_state_grad_passthrough,
             )?;
             commands.copy_f32(
-                &self.worker_l_state_grad_candidate,
+                &training.worker_l_state_grad_candidate,
                 self.l_recurrent
                     .workspace_graph_state_grad_carry_buffer(&self.l_shadow_workspace),
                 l_state_len,
@@ -28021,11 +28490,11 @@ impl HierarchosTrainingGraph {
                 &self.l_shadow_workspace,
                 &mut l_shadow_ticket,
                 timestep,
-                &self.worker_grad_l_output_raw,
+                &training.worker_grad_l_output_raw,
             )?;
             self.l_recurrent.record_accumulate_current_gradients_into(
                 &mut commands,
-                &self.full_model_optimizer,
+                &training.full_model_optimizer,
                 "l_rnn",
                 "l_deepembed_adapter",
             )?;
@@ -28033,12 +28502,12 @@ impl HierarchosTrainingGraph {
                 &mut commands,
                 self.l_recurrent
                     .workspace_graph_state_grad_carry_buffer(&self.l_shadow_workspace),
-                &self.worker_l_state_grad_passthrough,
-                &self.worker_l_state_grad_combined,
+                &training.worker_l_state_grad_passthrough,
+                &training.worker_l_state_grad_combined,
                 l_state_len,
             )?;
             commands.copy_f32(
-                &self.worker_l_state_grad_combined,
+                &training.worker_l_state_grad_combined,
                 self.l_recurrent
                     .workspace_graph_state_grad_carry_buffer(&self.l_shadow_workspace),
                 l_state_len,
@@ -28066,28 +28535,28 @@ impl HierarchosTrainingGraph {
                 self.projections.l_input_proj.output_buffer(),
                 self.l_recurrent
                     .workspace_graph_grad_x_step_buffer(&self.l_shadow_workspace, timestep)?,
-                &self.worker_grad_l_input_raw,
+                &training.worker_grad_l_input_raw,
                 self.config.recurrent_state_clamp,
             )?;
             self.projections.l_input_proj.record_backward(
                 &mut commands,
                 batch,
                 &self.worker_concat,
-                &self.worker_grad_l_input_raw,
+                &training.worker_grad_l_input_raw,
             )?;
             self.projections
                 .l_input_proj
-                .record_accumulate_gradients(&mut commands, &self.full_model_optimizer)?;
+                .record_accumulate_gradients(&mut commands, &training.full_model_optimizer)?;
             self.context_drift.record_lerp_concat_backward(
                 &mut commands,
                 batch,
                 &self.worker_previous_context,
                 &self.worker_target_context,
                 self.projections.l_input_proj.grad_input_buffer(),
-                &self.worker_grad_enc_step,
-                &self.worker_grad_previous_step,
-                &self.worker_grad_target_step,
-                &self.worker_grad_drift_from_input,
+                &training.worker_grad_enc_step,
+                &training.worker_grad_previous_step,
+                &training.worker_grad_target_step,
+                &training.worker_grad_drift_from_input,
                 input.context_alpha,
                 self.config.context_state_clamp,
             )?;
@@ -28095,25 +28564,25 @@ impl HierarchosTrainingGraph {
             if self.worker_drift_fanin_fusion {
                 self.record_vector_add3(
                     &mut commands,
-                    &self.worker_grad_drift_from_update,
-                    &self.worker_grad_drift_passthrough,
-                    &self.worker_grad_drift_from_input,
-                    &self.worker_grad_drift_history[timestep],
+                    &self.worker_drift_seed_or_update,
+                    &training.worker_grad_drift_passthrough,
+                    &training.worker_grad_drift_from_input,
+                    &training.worker_grad_drift_history[timestep],
                     context_len,
                 )?;
             } else {
                 self.record_vector_add(
                     &mut commands,
-                    &self.worker_grad_drift_from_update,
-                    &self.worker_grad_drift_passthrough,
-                    &self.worker_vector_sum_scratch,
+                    &self.worker_drift_seed_or_update,
+                    &training.worker_grad_drift_passthrough,
+                    &training.worker_vector_sum_scratch,
                     context_len,
                 )?;
                 self.record_vector_add(
                     &mut commands,
-                    &self.worker_vector_sum_scratch,
-                    &self.worker_grad_drift_from_input,
-                    &self.worker_grad_drift_history[timestep],
+                    &training.worker_vector_sum_scratch,
+                    &training.worker_grad_drift_from_input,
+                    &training.worker_grad_drift_history[timestep],
                     context_len,
                 )?;
             }
@@ -28129,20 +28598,20 @@ impl HierarchosTrainingGraph {
                 if let Some(future_target) = sequence_context.future_target_context_adjoint {
                     self.record_vector_add(
                         &mut commands,
-                        &self.worker_grad_target_accum,
+                        &training.worker_grad_target_accum,
                         future_target,
-                        &self.h_to_context_grad,
+                        &training.h_to_context_grad,
                         context_len,
                     )?;
                 } else {
                     commands.copy_f32(
-                        &self.worker_grad_target_accum,
-                        &self.h_to_context_grad,
+                        &training.worker_grad_target_accum,
+                        &training.h_to_context_grad,
                         context_len,
                     )?;
                 }
             } else {
-                commands.fill_zero_f32(&self.h_to_context_grad, context_len)?;
+                commands.fill_zero_f32(&training.h_to_context_grad, context_len)?;
             }
 
             self.record_manager_backward_from_prepared_context(
@@ -28158,6 +28627,7 @@ impl HierarchosTrainingGraph {
             )?;
         }
 
+        let training = self.training.read()?;
         // Reverse the state-derived seed and add both seed and manager-feedback
         // gradients into the shadow branch's initial real-state adjoint.
         self.projections.context_drift_proj.record_forward(
@@ -28170,9 +28640,9 @@ impl HierarchosTrainingGraph {
             batch,
             &self.worker_drift_history[0],
             self.projections.context_drift_proj.output_buffer(),
-            &self.worker_grad_drift_history[0],
-            &self.worker_grad_drift_from_update,
-            &self.worker_grad_projected,
+            &training.worker_grad_drift_history[0],
+            &self.worker_drift_seed_or_update,
+            &training.worker_grad_projected,
             false,
             self.config.drift_delta_scale,
             self.config.drift_state_clamp,
@@ -28182,11 +28652,11 @@ impl HierarchosTrainingGraph {
             &mut commands,
             batch,
             self.l_state_hidden.hidden_buffer(),
-            &self.worker_grad_projected,
+            &training.worker_grad_projected,
         )?;
         self.projections
             .context_drift_proj
-            .record_accumulate_gradients(&mut commands, &self.full_model_optimizer)?;
+            .record_accumulate_gradients(&mut commands, &training.full_model_optimizer)?;
         self.l_state_hidden.record_backward_accumulate(
             &mut commands,
             batch,
@@ -28210,11 +28680,11 @@ impl HierarchosTrainingGraph {
             self.l_recurrent.graph_state_grad_carry_buffer(),
             self.l_recurrent
                 .workspace_graph_state_grad_carry_buffer(&self.l_shadow_workspace),
-            &self.worker_l_state_grad_combined,
+            &training.worker_l_state_grad_combined,
             l_state_len,
         )?;
         commands.copy_f32(
-            &self.worker_l_state_grad_combined,
+            &training.worker_l_state_grad_combined,
             self.l_recurrent.graph_state_grad_carry_buffer(),
             l_state_len,
         )?;
@@ -28255,10 +28725,10 @@ impl HierarchosTrainingGraph {
 
         // Account for the two direct enc residual paths in addition to every
         // worker-input concat contribution accumulated above.
-        self.record_worker_enc_gradient_add(&mut commands, &self.l_to_out_grad, context_len)?;
+        self.record_worker_enc_gradient_add(&mut commands, &training.l_to_out_grad, context_len)?;
         self.record_worker_enc_gradient_add(
             &mut commands,
-            &self.h_grad_residual_with_feedback_raw,
+            &training.h_grad_residual_with_feedback_raw,
             context_len,
         )?;
 
@@ -28317,57 +28787,57 @@ impl HierarchosTrainingGraph {
         if !deferred_sequence_reverse {
             commands.readback_f32(
                 &self.worker_drift_history[input.shadow_steps],
-                &self.worker_final_drift_readback,
+                &training.worker_final_drift_readback,
                 context_len,
             )?;
             commands.readback_f32(
                 &self.worker_commitment_cost,
-                &self.worker_commitment_cost_readback,
+                &training.worker_commitment_cost_readback,
                 batch,
             )?;
             commands.readback_f32(
                 &self.worker_effective_l_steps,
-                &self.worker_effective_l_steps_readback,
+                &training.worker_effective_l_steps_readback,
                 batch,
             )?;
             commands.readback_f32(
-                &self.worker_grad_enc_accum,
-                &self.worker_grad_enc_readback,
+                &training.worker_grad_enc_accum,
+                &training.worker_grad_enc_readback,
                 context_len,
             )?;
             commands.readback_f32(
-                &self.worker_grad_previous_accum,
-                &self.worker_grad_previous_readback,
+                &training.worker_grad_previous_accum,
+                &training.worker_grad_previous_readback,
                 context_len,
             )?;
             commands.readback_f32(
-                &self.worker_grad_target_accum,
-                &self.worker_grad_target_readback,
+                &training.worker_grad_target_accum,
+                &training.worker_grad_target_readback,
                 context_len,
             )?;
             commands.readback_f32(
                 &self.h_candidate_halt_probabilities,
-                &self.h_candidate_halt_probabilities_readback,
+                &training.h_candidate_halt_probabilities_readback,
                 input.h_steps * batch,
             )?;
             commands.readback_f32(
                 &self.h_selected_index,
-                &self.h_selected_index_readback,
+                &training.h_selected_index_readback,
                 batch,
             )?;
             commands.readback_f32(
                 &self.h_executed_steps,
-                &self.h_executed_steps_readback,
+                &training.h_executed_steps_readback,
                 batch,
             )?;
             commands.readback_f32(
                 &self.h_selected_output,
-                &self.h_selected_output_readback,
+                &training.h_selected_output_readback,
                 h_len,
             )?;
             commands.readback_f32(
                 &self.h_selected_state,
-                &self.h_selected_state_readback,
+                &training.h_selected_state_readback,
                 h_state_len,
             )?;
         }
@@ -28384,14 +28854,14 @@ impl HierarchosTrainingGraph {
             frontend.record_memory_backward_from_device(
                 &mut commands,
                 batch,
-                &self.worker_grad_enc_accum,
+                &training.worker_grad_enc_accum,
             )?;
             if boundary.sequence_context.is_none() {
                 // Legacy ABI: frontend and worker were given the same host
                 // previous_context, so their two adjoints share one source.
                 self.record_worker_vector_accumulate(
                     &mut commands,
-                    &self.worker_grad_previous_accum,
+                    &training.worker_grad_previous_accum,
                     frontend.grad_prev_context_buffer(),
                     context_len,
                 )?;
@@ -28399,13 +28869,13 @@ impl HierarchosTrainingGraph {
                     // Refresh the earlier diagnostic readback after the frontend
                     // contribution has joined the same device accumulator.
                     commands.readback_f32(
-                        &self.worker_grad_previous_accum,
-                        &self.worker_grad_previous_readback,
+                        &training.worker_grad_previous_accum,
+                        &training.worker_grad_previous_readback,
                         context_len,
                     )?;
                 }
             }
-            frontend.record_accumulate_gradients(&mut commands, &self.full_model_optimizer)?;
+            frontend.record_accumulate_gradients(&mut commands, &training.full_model_optimizer)?;
 
             if let Some(sequence_context) = boundary.sequence_context {
                 let previous_out = sequence_context.previous_context_adjoint_out.context(
@@ -28432,15 +28902,15 @@ impl HierarchosTrainingGraph {
                     {
                         self.record_vector_add(
                             &mut commands,
-                            &self.worker_grad_previous_accum,
+                            &training.worker_grad_previous_accum,
                             future_previous,
-                            &self.worker_grad_previous_step,
+                            &training.worker_grad_previous_step,
                             context_len,
                         )?;
                     } else {
                         commands.copy_f32(
-                            &self.worker_grad_previous_accum,
-                            &self.worker_grad_previous_step,
+                            &training.worker_grad_previous_accum,
+                            &training.worker_grad_previous_step,
                             context_len,
                         )?;
                     }
@@ -28448,7 +28918,7 @@ impl HierarchosTrainingGraph {
                         &mut commands,
                         context_len,
                         sequence_context.target_context,
-                        &self.worker_grad_previous_step,
+                        &training.worker_grad_previous_step,
                         target_out,
                         self.config.context_state_clamp,
                     )?;
@@ -28460,18 +28930,18 @@ impl HierarchosTrainingGraph {
                     {
                         self.record_vector_add3(
                             &mut commands,
-                            &self.worker_grad_previous_accum,
+                            &training.worker_grad_previous_accum,
                             future_previous,
                             frontend.grad_prev_context_buffer(),
-                            &self.worker_grad_previous_step,
+                            &training.worker_grad_previous_step,
                             context_len,
                         )?;
                     } else {
                         self.record_vector_add(
                             &mut commands,
-                            &self.worker_grad_previous_accum,
+                            &training.worker_grad_previous_accum,
                             frontend.grad_prev_context_buffer(),
-                            &self.worker_grad_previous_step,
+                            &training.worker_grad_previous_step,
                             context_len,
                         )?;
                     }
@@ -28479,22 +28949,22 @@ impl HierarchosTrainingGraph {
                         &mut commands,
                         context_len,
                         sequence_context.previous_context,
-                        &self.worker_grad_previous_step,
+                        &training.worker_grad_previous_step,
                         previous_out,
                         self.config.context_state_clamp,
                     )?;
                     if let Some(future_target) = sequence_context.future_target_context_adjoint {
                         self.record_vector_add(
                             &mut commands,
-                            &self.worker_grad_target_accum,
+                            &training.worker_grad_target_accum,
                             future_target,
-                            &self.worker_grad_target_step,
+                            &training.worker_grad_target_step,
                             context_len,
                         )?;
                     } else {
                         commands.copy_f32(
-                            &self.worker_grad_target_accum,
-                            &self.worker_grad_target_step,
+                            &training.worker_grad_target_accum,
+                            &training.worker_grad_target_step,
                             context_len,
                         )?;
                     }
@@ -28502,7 +28972,7 @@ impl HierarchosTrainingGraph {
                         &mut commands,
                         context_len,
                         sequence_context.target_context,
-                        &self.worker_grad_target_step,
+                        &training.worker_grad_target_step,
                         target_out,
                         self.config.context_state_clamp,
                     )?;
@@ -28520,11 +28990,11 @@ impl HierarchosTrainingGraph {
         // final AdamW consumes that persistent tied-gradient buffer without an
         // LM-sized staging copy.
         let output_lm_gradient = self.shared_lm_head.gradient_buffer()?;
-        for trainable in self.output.optimizer_trainables(&output_lm_gradient)? {
+        for trainable in training.output.optimizer_trainables(&output_lm_gradient)? {
             if direct_lm_optimizer_gradient && trainable.name == LM_HEAD_WEIGHT_TENSOR_NAME {
                 continue;
             }
-            self.full_model_optimizer
+            training.full_model_optimizer
                 .record_accumulate_one(&mut commands, trainable)?;
         }
         let full_model_optimizer = if update_mode.step_after() {
@@ -28537,8 +29007,8 @@ impl HierarchosTrainingGraph {
             )?
         } else {
             RwkvOptimizerStepResult {
-                step: self.full_model_optimizer.current_step(),
-                tensor_count: self.full_model_optimizer.tensor_count(),
+                step: self.training.read()?.full_model_optimizer.current_step(),
+                tensor_count: self.training.read()?.full_model_optimizer.tensor_count(),
             }
         };
         let ltm_device_step_recorded = if update_mode.step_after() {
@@ -28547,14 +29017,14 @@ impl HierarchosTrainingGraph {
             false
         };
         let output_recorded = if let Some(loss_readback) = sequence_loss_readback {
-            self.output.record_finish_with_external_optimizer_into(
+            self.training.read()?.output.record_finish_with_external_optimizer_into(
                 &mut commands,
                 output_backward,
                 loss_readback,
             )?;
             None
         } else {
-            Some(self.output.record_finish_with_external_optimizer(
+            Some(self.training.read()?.output.record_finish_with_external_optimizer(
                 &mut commands,
                 output_backward,
                 full_model_optimizer.step,
@@ -28582,7 +29052,7 @@ impl HierarchosTrainingGraph {
         if update_mode.step_after() {
             self.reset_ltm_alignment_window_bookkeeping();
             if ltm_device_step_recorded {
-                debug_assert!(self.ltm_alignment_device_control.host_metadata_stale());
+                debug_assert!(self.training.read()?.ltm_alignment_device_control.host_metadata_stale());
             }
         }
 
@@ -28608,7 +29078,7 @@ impl HierarchosTrainingGraph {
                 },
                 l_parameters,
             )?;
-        let output = self.output.finalize_recorded_train_step(
+        let output = self.training.write()?.output.finalize_recorded_train_step(
             output_recorded.context("worker-refinement output readback ticket missing")?,
         )?;
         let projection_parameters = self.projections.parameter_snapshots()?;
@@ -28616,8 +29086,7 @@ impl HierarchosTrainingGraph {
             step: full_model_optimizer.step,
             tensor_count: self.projections.tensor_count(),
         };
-        let manager_selected_index = self
-            .h_selected_index_readback
+        let manager_selected_index = self.training.read()?.h_selected_index_readback
             .read_f32(batch)?
             .into_iter()
             .map(|value| value as u32)
@@ -28629,19 +29098,18 @@ impl HierarchosTrainingGraph {
             projection_optimizer,
             full_model_optimizer,
             projection_parameters,
-            final_drift: self.worker_final_drift_readback.read_f32(context_len)?,
-            commitment_cost: self.worker_commitment_cost_readback.read_f32(batch)?,
-            effective_l_steps: self.worker_effective_l_steps_readback.read_f32(batch)?,
-            grad_enc: self.worker_grad_enc_readback.read_f32(context_len)?,
-            grad_previous_context: self.worker_grad_previous_readback.read_f32(context_len)?,
-            grad_target_context: self.worker_grad_target_readback.read_f32(context_len)?,
-            manager_halt_probabilities: self
-                .h_candidate_halt_probabilities_readback
+            final_drift: self.training.read()?.worker_final_drift_readback.read_f32(context_len)?,
+            commitment_cost: self.training.read()?.worker_commitment_cost_readback.read_f32(batch)?,
+            effective_l_steps: self.training.read()?.worker_effective_l_steps_readback.read_f32(batch)?,
+            grad_enc: self.training.read()?.worker_grad_enc_readback.read_f32(context_len)?,
+            grad_previous_context: self.training.read()?.worker_grad_previous_readback.read_f32(context_len)?,
+            grad_target_context: self.training.read()?.worker_grad_target_readback.read_f32(context_len)?,
+            manager_halt_probabilities: self.training.read()?.h_candidate_halt_probabilities_readback
                 .read_f32(input.h_steps * batch)?,
             manager_selected_index,
-            manager_executed_steps: self.h_executed_steps_readback.read_f32(batch)?,
-            manager_selected_output: self.h_selected_output_readback.read_f32(h_len)?,
-            manager_selected_packed_state: self.h_selected_state_readback.read_f32(h_state_len)?,
+            manager_executed_steps: self.training.read()?.h_executed_steps_readback.read_f32(batch)?,
+            manager_selected_output: self.training.read()?.h_selected_output_readback.read_f32(h_len)?,
+            manager_selected_packed_state: self.training.read()?.h_selected_state_readback.read_f32(h_state_len)?,
             queue_submissions: 1,
         }))
     }
@@ -28692,20 +29160,20 @@ impl HierarchosTrainingGraph {
     ) -> Result<()> {
         self.record_worker_vector_accumulate(
             commands,
-            &self.worker_grad_enc_accum,
-            &self.worker_grad_enc_step,
+            &self.training.read()?.worker_grad_enc_accum,
+            &self.training.read()?.worker_grad_enc_step,
             context_len,
         )?;
         self.record_worker_vector_accumulate(
             commands,
-            &self.worker_grad_previous_accum,
-            &self.worker_grad_previous_step,
+            &self.training.read()?.worker_grad_previous_accum,
+            &self.training.read()?.worker_grad_previous_step,
             context_len,
         )?;
         self.record_worker_vector_accumulate(
             commands,
-            &self.worker_grad_target_accum,
-            &self.worker_grad_target_step,
+            &self.training.read()?.worker_grad_target_accum,
+            &self.training.read()?.worker_grad_target_step,
             context_len,
         )
     }
@@ -28735,19 +29203,19 @@ impl HierarchosTrainingGraph {
             commands,
             context_len,
             self.projections.h_to_context.output_buffer(),
-            &self.h_to_context_grad,
-            &self.h_to_context_clamped_grad,
+            &self.training.read()?.h_to_context_grad,
+            &self.training.read()?.h_to_context_clamped_grad,
             self.config.context_state_clamp,
         )?;
         self.projections.h_to_context.record_backward(
             commands,
             batch,
             &self.h_selected_output,
-            &self.h_to_context_clamped_grad,
+            &self.training.read()?.h_to_context_clamped_grad,
         )?;
         self.projections
             .h_to_context
-            .record_accumulate_gradients(commands, &self.full_model_optimizer)?;
+            .record_accumulate_gradients(commands, &self.training.read()?.full_model_optimizer)?;
 
         self.hard_act.record_selected_output_scatter_backward(
             commands,
@@ -28755,7 +29223,7 @@ impl HierarchosTrainingGraph {
             batch,
             self.projections.h_to_context.grad_input_buffer(),
             &self.h_selected_index,
-            &self.h_grad_candidate_outputs,
+            &self.training.read()?.h_grad_candidate_outputs,
         )?;
         self.hard_act.record_depth_backward(
             commands,
@@ -28764,8 +29232,8 @@ impl HierarchosTrainingGraph {
             self.config.min_h_steps.min(input.h_steps),
             &self.h_candidate_halt_logits,
             &self.h_candidate_halt_probabilities,
-            &self.h_depth_grad,
-            &self.h_grad_candidate_halt_logits,
+            &self.training.read()?.h_depth_grad,
+            &self.training.read()?.h_grad_candidate_halt_logits,
             self.config.h_halt_thresh,
             self.config.act_depth_temperature,
             self.config.halt_logit_clamp,
@@ -28776,9 +29244,9 @@ impl HierarchosTrainingGraph {
             input.h_steps,
             batch,
             h_state_width,
-            &self.h_selected_state_grad,
+            &self.training.read()?.h_selected_state_grad,
             &self.h_selected_index,
-            &self.h_grad_candidate_states,
+            &self.training.read()?.h_grad_candidate_states,
         )?;
 
         if let Some(ref mut shadow_ticket) = h_shadow_ticket {
@@ -28791,9 +29259,9 @@ impl HierarchosTrainingGraph {
             for shadow_step in (0..input.h_steps - 1).rev() {
                 let candidate_step = shadow_step + 1;
                 commands.copy_f32_range(
-                    &self.h_grad_candidate_states,
+                    &self.training.read()?.h_grad_candidate_states,
                     candidate_step * h_state_len,
-                    &self.h_grad_candidate_state_step,
+                    &self.training.read()?.h_grad_candidate_state_step,
                     0,
                     h_state_len,
                 )?;
@@ -28801,12 +29269,12 @@ impl HierarchosTrainingGraph {
                     commands,
                     self.h_recurrent
                         .workspace_graph_state_grad_carry_buffer(&self.h_shadow_workspace),
-                    &self.h_grad_candidate_state_step,
-                    &self.h_state_grad_sum_scratch,
+                    &self.training.read()?.h_grad_candidate_state_step,
+                    &self.training.read()?.h_state_grad_sum_scratch,
                     h_state_len,
                 )?;
                 commands.copy_f32(
-                    &self.h_state_grad_sum_scratch,
+                    &self.training.read()?.h_state_grad_sum_scratch,
                     self.h_recurrent
                         .workspace_graph_state_grad_carry_buffer(&self.h_shadow_workspace),
                     h_state_len,
@@ -28820,9 +29288,9 @@ impl HierarchosTrainingGraph {
                     h_len,
                 )?;
                 commands.copy_f32_range(
-                    &self.h_grad_candidate_halt_logits,
+                    &self.training.read()?.h_grad_candidate_halt_logits,
                     candidate_step * batch,
-                    &self.h_grad_candidate_halt_step,
+                    &self.training.read()?.h_grad_candidate_halt_step,
                     0,
                     batch,
                 )?;
@@ -28830,23 +29298,23 @@ impl HierarchosTrainingGraph {
                     commands,
                     batch,
                     &self.h_clamped_output,
-                    &self.h_grad_candidate_halt_step,
+                    &self.training.read()?.h_grad_candidate_halt_step,
                 )?;
                 self.projections
                     .h_halt_proj
-                    .record_accumulate_gradients(commands, &self.full_model_optimizer)?;
+                    .record_accumulate_gradients(commands, &self.training.read()?.full_model_optimizer)?;
                 commands.copy_f32_range(
-                    &self.h_grad_candidate_outputs,
+                    &self.training.read()?.h_grad_candidate_outputs,
                     candidate_step * h_len,
-                    &self.h_grad_candidate_output_step,
+                    &self.training.read()?.h_grad_candidate_output_step,
                     0,
                     h_len,
                 )?;
                 self.record_vector_add(
                     commands,
-                    &self.h_grad_candidate_output_step,
+                    &self.training.read()?.h_grad_candidate_output_step,
                     self.projections.h_halt_proj.grad_input_buffer(),
-                    &self.h_grad_clamped_output,
+                    &self.training.read()?.h_grad_clamped_output,
                     h_len,
                 )?;
                 self.finite_clamp.record_backward(
@@ -28856,8 +29324,8 @@ impl HierarchosTrainingGraph {
                         &self.h_shadow_workspace,
                         shadow_step,
                     )?,
-                    &self.h_grad_clamped_output,
-                    &self.h_recurrent_grad,
+                    &self.training.read()?.h_grad_clamped_output,
+                    &self.training.read()?.h_recurrent_grad,
                     self.config.activation_clamp,
                 )?;
                 self.h_recurrent.record_workspace_graph_backward_step(
@@ -28865,25 +29333,25 @@ impl HierarchosTrainingGraph {
                     &self.h_shadow_workspace,
                     shadow_ticket,
                     shadow_step,
-                    &self.h_recurrent_grad,
+                    &self.training.read()?.h_recurrent_grad,
                 )?;
                 self.h_recurrent.record_accumulate_current_gradients_into(
                     commands,
-                    &self.full_model_optimizer,
+                    &self.training.read()?.full_model_optimizer,
                     "h_rnn",
                     "h_deepembed_adapter",
                 )?;
                 self.record_vector_add(
                     commands,
-                    &self.h_grad_input_accum,
+                    &self.training.read()?.h_grad_input_accum,
                     self.h_recurrent.workspace_graph_grad_x_step_buffer(
                         &self.h_shadow_workspace,
                         shadow_step,
                     )?,
-                    &self.h_vector_sum_scratch,
+                    &self.training.read()?.h_vector_sum_scratch,
                     h_len,
                 )?;
-                commands.copy_f32(&self.h_vector_sum_scratch, &self.h_grad_input_accum, h_len)?;
+                commands.copy_f32(&self.training.read()?.h_vector_sum_scratch, &self.training.read()?.h_grad_input_accum, h_len)?;
             }
             self.h_recurrent
                 .record_workspace_graph_finish_shadow_accumulation(
@@ -28895,14 +29363,14 @@ impl HierarchosTrainingGraph {
                 commands,
                 self.h_recurrent
                     .workspace_graph_state_grad_carry_buffer(&self.h_shadow_workspace),
-                &self.h_grad_candidate_states,
-                &self.h_state_grad_sum_scratch,
+                &self.training.read()?.h_grad_candidate_states,
+                &self.training.read()?.h_state_grad_sum_scratch,
                 h_state_len,
             )?;
         } else {
             commands.copy_f32(
-                &self.h_grad_candidate_states,
-                &self.h_state_grad_sum_scratch,
+                &self.training.read()?.h_grad_candidate_states,
+                &self.training.read()?.h_state_grad_sum_scratch,
                 h_state_len,
             )?;
         }
@@ -28915,9 +29383,9 @@ impl HierarchosTrainingGraph {
             h_len,
         )?;
         commands.copy_f32_range(
-            &self.h_grad_candidate_halt_logits,
+            &self.training.read()?.h_grad_candidate_halt_logits,
             0,
-            &self.h_grad_candidate_halt_step,
+            &self.training.read()?.h_grad_candidate_halt_step,
             0,
             batch,
         )?;
@@ -28925,75 +29393,75 @@ impl HierarchosTrainingGraph {
             commands,
             batch,
             &self.h_clamped_output,
-            &self.h_grad_candidate_halt_step,
+            &self.training.read()?.h_grad_candidate_halt_step,
         )?;
         self.projections
             .h_halt_proj
-            .record_accumulate_gradients(commands, &self.full_model_optimizer)?;
+            .record_accumulate_gradients(commands, &self.training.read()?.full_model_optimizer)?;
         commands.copy_f32_range(
-            &self.h_grad_candidate_outputs,
+            &self.training.read()?.h_grad_candidate_outputs,
             0,
-            &self.h_grad_candidate_output_step,
+            &self.training.read()?.h_grad_candidate_output_step,
             0,
             h_len,
         )?;
         self.record_vector_add(
             commands,
-            &self.h_grad_candidate_output_step,
+            &self.training.read()?.h_grad_candidate_output_step,
             self.projections.h_halt_proj.grad_input_buffer(),
-            &self.h_grad_clamped_output,
+            &self.training.read()?.h_grad_clamped_output,
             h_len,
         )?;
         self.finite_clamp.record_backward(
             commands,
             h_len,
             self.h_recurrent.graph_output_step_buffer(0)?,
-            &self.h_grad_clamped_output,
-            &self.h_recurrent_grad,
+            &self.training.read()?.h_grad_clamped_output,
+            &self.training.read()?.h_recurrent_grad,
             self.config.activation_clamp,
         )?;
         self.h_recurrent.record_graph_begin_backward(
             commands,
             h_ticket,
-            Some(&self.h_state_grad_sum_scratch),
+            Some(&self.training.read()?.h_state_grad_sum_scratch),
         )?;
         self.h_recurrent.record_graph_backward_step(
             commands,
             h_ticket,
             0,
-            &self.h_recurrent_grad,
+            &self.training.read()?.h_recurrent_grad,
         )?;
         self.h_recurrent.record_accumulate_current_gradients_into(
             commands,
-            &self.full_model_optimizer,
+            &self.training.read()?.full_model_optimizer,
             "h_rnn",
             "h_deepembed_adapter",
         )?;
         self.record_vector_add(
             commands,
-            &self.h_grad_input_accum,
+            &self.training.read()?.h_grad_input_accum,
             self.h_recurrent.graph_grad_x_step_buffer(0)?,
-            &self.h_vector_sum_scratch,
+            &self.training.read()?.h_vector_sum_scratch,
             h_len,
         )?;
-        commands.copy_f32(&self.h_vector_sum_scratch, &self.h_grad_input_accum, h_len)?;
+        commands.copy_f32(&self.training.read()?.h_vector_sum_scratch, &self.training.read()?.h_grad_input_accum, h_len)?;
         self.finite_clamp.record_backward(
             commands,
             h_len,
             &self.h_residual_with_feedback_raw,
-            &self.h_grad_input_accum,
-            &self.h_grad_residual_with_feedback_raw,
+            &self.training.read()?.h_grad_input_accum,
+            &self.training.read()?.h_grad_residual_with_feedback_raw,
             self.config.activation_clamp,
         )?;
         self.projections.l_feedback_proj.record_backward(
             commands,
             batch,
             self.l_state_hidden.hidden_buffer(),
-            &self.h_grad_residual_with_feedback_raw,
+            &self.training.read()?.h_grad_residual_with_feedback_raw,
         )?;
         self.projections
             .l_feedback_proj
-            .record_accumulate_gradients(commands, &self.full_model_optimizer)
+            .record_accumulate_gradients(commands, &self.training.read()?.full_model_optimizer)
     }
 
     fn record_worker_enc_gradient_add(
@@ -29004,7 +29472,7 @@ impl HierarchosTrainingGraph {
     ) -> Result<()> {
         self.record_worker_vector_accumulate(
             commands,
-            &self.worker_grad_enc_accum,
+            &self.training.read()?.worker_grad_enc_accum,
             contribution,
             context_len,
         )
@@ -29018,7 +29486,7 @@ impl HierarchosTrainingGraph {
         len: usize,
     ) -> Result<()> {
         let push = LenPush { len: len as u32 };
-        self.gradient_accumulate.record_dispatch(
+        self.training.read()?.gradient_accumulate.record_dispatch(
             commands,
             &[accumulator, contribution],
             bytemuck::bytes_of(&push),
@@ -29041,7 +29509,7 @@ impl HierarchosTrainingGraph {
             len: len as u32,
             scale,
         };
-        self.gradient_accumulate_scaled.record_dispatch(
+        self.training.read()?.gradient_accumulate_scaled.record_dispatch(
             commands,
             &[accumulator, contribution],
             bytemuck::bytes_of(&push),
@@ -29469,6 +29937,24 @@ fn validate_f32_input(name: &str, values: &[f32], expected: usize) -> Result<()>
 mod architecture_config_json_roundtrip_tests {
     use serde_json::value::RawValue;
     use std::collections::BTreeMap;
+
+    #[test]
+    fn graph_execution_mode_missing_training_owner_is_fallible() {
+        let mut inference = super::TrainingCapability(None);
+        assert!(!inference.available());
+        assert_eq!(inference.read().err().unwrap().to_string(), super::TRAINING_REQUIRED);
+        assert_eq!(inference.write().err().unwrap().to_string(), super::TRAINING_REQUIRED);
+        assert!(!inference.available());
+    }
+
+    #[test]
+    fn graph_execution_mode_policy_is_explicit() {
+        use super::HierarchosGraphExecutionMode;
+        assert!(HierarchosGraphExecutionMode::Training.allocates_optimizer_state());
+        assert!(!HierarchosGraphExecutionMode::Inference.allocates_optimizer_state());
+        assert_eq!(HierarchosGraphExecutionMode::Training.label(), "training");
+        assert_eq!(HierarchosGraphExecutionMode::Inference.label(), "inference");
+    }
 
     #[test]
     fn checkpoint_config_edits_preserve_python_contract_number_lexemes() {

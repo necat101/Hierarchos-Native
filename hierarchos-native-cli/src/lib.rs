@@ -2444,11 +2444,11 @@ fn run_transformer_training(mode: &str, mut argv: VecDeque<OsString>) -> Result<
         }
         if let Some(rank) = lora_rank {
             let targets = if lora_targets.is_empty() {
-                vec![graph
-                    .config()
-                    .architecture
-                    .default_lora_target_module()
-                    .to_owned()]
+                // Single owner of the per-architecture default target list
+                // (shared with the capability report and the Studio UI).
+                hierarchos_vulkan::training_capability::default_lora_target_modules(
+                    graph.config().architecture,
+                )
             } else {
                 lora_targets
             };

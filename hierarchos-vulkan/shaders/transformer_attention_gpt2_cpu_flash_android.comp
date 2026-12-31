@@ -1,0 +1,187 @@
+#version 450
+#extension GL_GOOGLE_include_directive : require
+#include "fp32_fma_exact.glsl"
+#include "fp32_sqrt_recip.glsl"
+#include "fp32_ucrt_exp.glsl"
+
+// Bounded Android shared-image GPT-2 text attention. The AVX512 CPU oracle
+// executes torch's CPU flash SDPA: MKL's 8-term QK GEMM uses the AVX reduction
+// tree, the softmax scalar tail uses Windows UCRT expf, the sum is sequential,
+// normalization is one reciprocal multiply, and the unnormalised E@V GEMM
+// uses the adjacent balanced tree. Reproduce that arithmetic for the measured
+// shared-image GPT-2 geometry (batch 2, seq 8, hidden 16, two MHA heads): no
+// shaderFloat64 and no reference operand injection.
+layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
+
+layout(set = 0, binding = 0, std430) readonly buffer QBuffer { float q_values[]; };
+layout(set = 0, binding = 1, std430) readonly buffer KBuffer { float k_values[]; };
+layout(set = 0, binding = 2, std430) readonly buffer VBuffer { float v_values[]; };
+layout(set = 0, binding = 3, std430) readonly buffer QueryMaskBuffer { float query_mask[]; };
+layout(set = 0, binding = 4, std430) readonly buffer KeyMaskBuffer { float key_mask[]; };
+layout(set = 0, binding = 5, std430) readonly buffer AlibiPositionBuffer { float alibi_positions[]; };
+layout(set = 0, binding = 6, std430) writeonly buffer OutputBuffer { float output_values[]; };
+layout(set = 0, binding = 7, std430) readonly buffer SinkBuffer { float sink_values[]; };
+layout(set = 0, binding = 8, std430) readonly buffer RelativeBiasBuffer { float relative_bias[]; };
+layout(set = 0, binding = 9, std430) readonly buffer SparseMaskBuffer { float sparse_mask[]; };
+layout(set = 0, binding = 10, std430) readonly buffer KvPageTableBuffer { uint kv_page_table[]; };
+
+layout(push_constant) uniform Push {
+    uint batch_size;
+    uint query_seq_len;
+    uint key_value_seq_len;
+    uint query_hidden_size;
+    uint value_hidden_size;
+    uint num_heads;
+    uint num_key_value_heads;
+    uint window_size;
+    float scale;
+    float value_scale;
+    float softcap;
+    uint alibi_mode;
+    float alibi_bias_max;
+    float dropout_p;
+    uint rng_step;
+    uint rng_site;
+    uint rng_seed;
+    uint has_sink;
+    uint causal;
+    uint relative_bias_mode;
+    uint relative_bias_num_buckets;
+    uint relative_bias_max_distance;
+    uint query_position_offset;
+    uint has_sparse_mask;
+    uint compressed_key_count;
+    uint compressed_key_rate;
+    uint paged_kv;
+    uint kv_page_size;
+    uint kv_page_table_stride;
+    uint unfused_qk;
+} pc;
+
+const uint MAX_KEYS = 8u;
+
+uint t5_relative_position_bucket(uint query, uint key) {
+    int relative_position = int(key) - int(query);
+    uint num_buckets = pc.relative_bias_num_buckets;
+    uint bucket = 0u;
+    uint distance;
+    if (pc.causal == 0u) {
+        uint half_buckets = num_buckets / 2u;
+        if (relative_position > 0) bucket += half_buckets;
+        num_buckets = half_buckets;
+        distance = uint(abs(relative_position));
+    } else {
+        distance = uint(max(-relative_position, 0));
+    }
+    uint max_exact = num_buckets / 2u;
+    if (distance < max_exact) return bucket + distance;
+    float log_scale = log(float(distance) / float(max_exact))
+        / log(float(pc.relative_bias_max_distance) / float(max_exact));
+    uint large_bucket = max_exact
+        + uint(log_scale * float(num_buckets - max_exact));
+    return bucket + min(large_bucket, num_buckets - 1u);
+}
+
+void main() {
+    uint query_seq = pc.query_seq_len;
+    uint key_seq = pc.key_value_seq_len;
+    uint total_rows = pc.batch_size * pc.num_heads * query_seq;
+    uint row_index = gl_GlobalInvocationID.x;
+    if (row_index >= total_rows) {
+        return;
+    }
+    uint query = row_index % query_seq;
+    uint head = (row_index / query_seq) % pc.num_heads;
+    uint batch = row_index / (query_seq * pc.num_heads);
+
+    uint qk_head_dim = pc.query_hidden_size / pc.num_heads;
+    uint value_head_dim = pc.value_hidden_size / pc.num_key_value_heads;
+    uint output_hidden_size = value_head_dim * pc.num_heads;
+    uint row = batch * query_seq + query;
+    uint out_base = row * output_hidden_size + head * value_head_dim;
+    // This module is admitted only for the measured 8-key, 8-dimensional MHA
+    // geometry. Refuse to write a partial result if another shape reaches it.
+    if (query_seq != 8u || key_seq != 8u || qk_head_dim != 8u
+        || value_head_dim != 8u || pc.num_heads != pc.num_key_value_heads) {
+        for (uint d = 0u; d < value_head_dim; ++d) {
+            output_values[out_base + d] = 0.0;
+        }
+        return;
+    }
+
+    uint key_hidden_size = qk_head_dim * pc.num_key_value_heads;
+    uint kv_head = head;
+    uint q_base = row * pc.query_hidden_size + head * qk_head_dim;
+    uint key_row_base = batch * key_seq;
+    uint k_base = key_row_base * key_hidden_size + kv_head * qk_head_dim;
+    uint last_key = pc.causal != 0u
+        ? min(query, key_seq - 1u)
+        : key_seq - 1u;
+
+    bool visible[MAX_KEYS];
+    precise float scores[MAX_KEYS];
+    bool found = false;
+    float max_score = -3.402823466e+38;
+    for (uint key = 0u; key < MAX_KEYS; ++key) {
+        visible[key] = key <= last_key && key_mask[key_row_base + key] > 0.0;
+        scores[key] = 0.0;
+        if (!visible[key]) {
+            continue;
+        }
+        // MKL's AVX 8-term small GEMM rounds each product and reduces in the
+        // lane-pair order (p0+p4,p2+p6)+(p1+p5,p3+p7).
+        precise float terms[8];
+        for (uint d = 0u; d < 8u; ++d) {
+            terms[d] = q_values[q_base + d] * k_values[k_base + key * key_hidden_size + d];
+        }
+        precise float a0 = terms[0] + terms[4];
+        precise float a1 = terms[1] + terms[5];
+        precise float a2 = terms[2] + terms[6];
+        precise float a3 = terms[3] + terms[7];
+        precise float b0 = a0 + a2;
+        precise float b1 = a1 + a3;
+        precise float score = (b0 + b1) * pc.scale;
+        if (pc.relative_bias_mode == 1u) {
+            uint bucket = t5_relative_position_bucket(query, key);
+            score = score + relative_bias[bucket * pc.num_heads + head];
+        }
+        scores[key] = score;
+        max_score = found ? max(max_score, score) : score;
+        found = true;
+    }
+    if (!found) {
+        for (uint d = 0u; d < value_head_dim; ++d) {
+            output_values[out_base + d] = 0.0;
+        }
+        return;
+    }
+
+    precise float exp_values[MAX_KEYS];
+    precise float total = 0.0;
+    for (uint key = 0u; key < MAX_KEYS; ++key) {
+        if (visible[key]) {
+            precise float difference = scores[key] - max_score;
+            exp_values[key] = ucrt_expf_fp32(difference);
+        } else {
+            exp_values[key] = 0.0;
+        }
+        total = total + exp_values[key];
+    }
+    precise float reciprocal = total > 0.0 ? fp32_div(1.0, total) : 0.0;
+
+    for (uint d = 0u; d < value_head_dim; ++d) {
+        precise float products[MAX_KEYS];
+        for (uint key = 0u; key < MAX_KEYS; ++key) {
+            products[key] = exp_values[key]
+                * v_values[(key_row_base + key) * pc.value_hidden_size + kv_head * value_head_dim + d];
+        }
+        precise float s0 = products[0] + products[1];
+        precise float s1 = products[2] + products[3];
+        precise float s2 = products[4] + products[5];
+        precise float s3 = products[6] + products[7];
+        precise float t0 = s0 + s1;
+        precise float t1 = s2 + s3;
+        precise float value = t0 + t1;
+        output_values[out_base + d] = value * reciprocal;
+    }
+}

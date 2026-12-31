@@ -1,0 +1,40 @@
+#version 450
+
+// Gradient of a routed expert's scalar mixture weight for every token row,
+// matching the pinned ATen CPU cascade sum for a contiguous 16-wide row:
+// rounded elementwise products, lane-wise fold p[j] + p[j+8], then a serial
+// accumulation of the eight lanes.
+layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
+
+layout(set = 0, binding = 0, std430) readonly buffer GradOutputBuffer { float grad_output[]; };
+layout(set = 0, binding = 1, std430) readonly buffer ExpertOutputBuffer { float expert_output[]; };
+layout(set = 0, binding = 2, std430) writeonly buffer GradWeightsBuffer { float grad_weights[]; };
+
+layout(push_constant) uniform Push {
+    uint rows;
+    uint dim;
+    uint experts;
+    uint expert;
+} pc;
+
+void main() {
+    uint row = gl_GlobalInvocationID.x;
+    if (row >= pc.rows) return;
+    uint base = row * pc.dim;
+    precise float products[16];
+    for (uint col = 0u; col < 16u; ++col) {
+        precise float product = grad_output[base + col] * expert_output[base + col];
+        products[col] = product;
+    }
+    precise float lanes[8];
+    for (uint lane = 0u; lane < 8u; ++lane) {
+        precise float folded = products[lane] + products[lane + 8u];
+        lanes[lane] = folded;
+    }
+    precise float sum = 0.0;
+    for (uint lane = 0u; lane < 8u; ++lane) {
+        precise float next = sum + lanes[lane];
+        sum = next;
+    }
+    grad_weights[row * pc.experts + pc.expert] = sum;
+}

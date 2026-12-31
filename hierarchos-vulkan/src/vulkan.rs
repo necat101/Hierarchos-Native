@@ -22,6 +22,109 @@ use windows_sys::Win32::Foundation::CloseHandle;
 
 include!(concat!(env!("OUT_DIR"), "/shader_debug_registry.rs"));
 
+/// Observation hook for the shared completion lifecycle (queue submission
+/// waits and resource retirement). Delivery is disabled by default: with no
+/// observer enabled every wait pays one relaxed atomic load and nothing else.
+/// The hook never changes wait, completion, retirement or error behavior.
+/// All timestamps are `std::time::Instant` in the native monotonic domain.
+#[derive(Clone, Copy, Debug)]
+pub struct CompletionWaitEvent {
+    /// Actual wait route: `"timeline"`, `"deferred"` or `"fence"`.
+    pub route: &'static str,
+    /// `"wait"` for an explicit completion wait, `"drop"` for the owned
+    /// resource teardown wait of an uncompleted fence batch.
+    pub context: &'static str,
+    /// Timeline completion value (timeline/deferred routes) or raw fence
+    /// handle (fence route).
+    pub submission: u64,
+    /// Raw timeline semaphore handle (timeline/deferred routes), 0 for fence.
+    pub semaphore: u64,
+    pub started: Instant,
+    pub finished: Instant,
+    pub ok: bool,
+}
+
+/// Resource-retirement pass observed by the shared lifecycle.
+#[derive(Clone, Copy, Debug)]
+pub struct CompletionRetireEvent {
+    /// `"timeline_reap"` for arena reaping, `"fence"` for fence teardown.
+    pub route: &'static str,
+    pub items: usize,
+    pub started: Instant,
+    pub finished: Instant,
+}
+
+#[derive(Clone, Copy, Debug)]
+pub enum CompletionLifecycleEvent {
+    Wait(CompletionWaitEvent),
+    Retire(CompletionRetireEvent),
+}
+
+static COMPLETION_OBSERVER: std::sync::OnceLock<fn(CompletionLifecycleEvent)> =
+    std::sync::OnceLock::new();
+static COMPLETION_OBSERVER_ENABLED: AtomicBool = AtomicBool::new(false);
+
+/// Register the single completion-lifecycle observer (first registration wins).
+pub fn set_completion_lifecycle_observer(observer: fn(CompletionLifecycleEvent)) {
+    let _ = COMPLETION_OBSERVER.set(observer);
+}
+
+/// Enable or disable observer delivery. Disabled by default; production code
+/// never enables it.
+pub fn set_completion_lifecycle_observer_enabled(enabled: bool) {
+    COMPLETION_OBSERVER_ENABLED.store(enabled, Ordering::Release);
+}
+
+/// Whether observer delivery is enabled.
+pub fn completion_lifecycle_observer_enabled() -> bool {
+    COMPLETION_OBSERVER_ENABLED.load(Ordering::Acquire)
+}
+
+#[inline]
+fn observe_completion_lifecycle(event: CompletionLifecycleEvent) {
+    if COMPLETION_OBSERVER_ENABLED.load(Ordering::Relaxed) {
+        if let Some(observer) = COMPLETION_OBSERVER.get() {
+            observer(event);
+        }
+    }
+}
+
+#[inline]
+fn emit_completion_wait(
+    route: &'static str,
+    context: &'static str,
+    submission: u64,
+    semaphore: u64,
+    started: Instant,
+    finished: Instant,
+    ok: bool,
+) {
+    observe_completion_lifecycle(CompletionLifecycleEvent::Wait(CompletionWaitEvent {
+        route,
+        context,
+        submission,
+        semaphore,
+        started,
+        finished,
+        ok,
+    }));
+}
+
+#[inline]
+fn emit_completion_retire(
+    route: &'static str,
+    items: usize,
+    started: Instant,
+    finished: Instant,
+) {
+    observe_completion_lifecycle(CompletionLifecycleEvent::Retire(CompletionRetireEvent {
+        route,
+        items,
+        started,
+        finished,
+    }));
+}
+
 /// Set to print where a session was still recording when something asked the
 /// host to observe its results.
 const SESSION_TRACE_ENV: &str = "HIERARCHOS_VULKAN_SESSION_TRACE";
@@ -45,8 +148,18 @@ struct DeviceInner {
     command_pool_lock: Mutex<()>,
     host_memory_map_lock: Mutex<()>,
     command_buffer_ring: Mutex<CommandBufferRing>,
+    /// Timeline completion points of watchdog slices submitted asynchronously
+    /// on the deferred-wait pipeline whose host wait has not happened yet.
+    /// Every non-pipeline submission drains this list first, so no later
+    /// command buffer depends on cross-batch hazard tracking for memory an
+    /// in-flight slice produced. Bounded by `DEFERRED_PIPELINE_DEPTH`.
+    deferred_pipeline_submissions: Mutex<VecDeque<SubmissionTimelinePoint>>,
     submission_resource_arena: Mutex<TimelineSubmissionResourceArena>,
-    recyclable_buffer_timeline_uses: Mutex<HashMap<u64, Vec<SubmissionTimelinePoint>>>,
+    /// Timeline completion points registered for every buffer bound by a
+    /// submission, recyclable or not. The last host view takes them on Drop
+    /// and retires the raw allocation behind those points instead of
+    /// destroying it while the GPU may still read it.
+    buffer_timeline_uses: Mutex<HashMap<u64, Vec<SubmissionTimelinePoint>>>,
     scratch_lease_timeline_uses: Mutex<HashMap<u64, Vec<SubmissionTimelinePoint>>>,
     scratch_buffer_arena: Mutex<ScratchBufferArena>,
     submission_timelines: Vec<Mutex<Option<QueueSubmissionTimeline>>>,
@@ -59,6 +172,13 @@ struct DeviceInner {
     /// `watchdog_slice_budget_after_retirement` writes it and that bound only
     /// ever widens, inside the device class's window.
     watchdog_slice_dispatch_budget_hint: AtomicUsize,
+    /// Stable scheduling policy resolved once at device creation. Every
+    /// command batch on this device clones it instead of re-reading the
+    /// environment.
+    watchdog_submission_policy: WatchdogSubmissionPolicy,
+    /// High-water count of deferred pipeline slice completions awaiting their
+    /// host wait.
+    deferred_pipeline_peak: AtomicUsize,
     kernel_timestamp_profile_samples: AtomicU64,
     kernel_timestamp_profile_dispatches: AtomicU64,
     kernel_timestamp_profile_gpu_ns_total: AtomicU64,
@@ -67,8 +187,35 @@ struct DeviceInner {
     /// the interleaving of a trace, which is the number the layer session is
     /// meant to move.
     submissions: AtomicU64,
+    /// Queue submissions completed through the timeline route and through the
+    /// genuine fence-backed synchronous route. Qualification reports these to
+    /// prove which route actually ran.
+    timeline_completion_submissions: AtomicU64,
+    fence_completion_submissions: AtomicU64,
+    /// Actual host wait calls on each completion route and successful deferred
+    /// pipeline slice completions. Qualification reports these to prove which
+    /// route executed and how many waits it performed.
+    timeline_wait_calls: AtomicU64,
+    fence_wait_calls: AtomicU64,
+    deferred_wait_completions: AtomicU64,
+    /// Test-only per-device route control. It never changes the detected
+    /// hardware capability; it only makes submissions on this device decline
+    /// the timeline completion route and use the genuine fence-backed
+    /// synchronous fallback. Diagnostic builds select the route through
+    /// `HIERARCHOS_VULKAN_COMPLETION_MODE`; production builds have no override.
+    #[cfg(test)]
+    force_fence_completion: AtomicBool,
+    /// Per-device one-shot diagnostic fault slot. Only compiled in test builds
+    /// and explicit `diagnostics` builds; production builds contain no fault
+    /// admission and no injected error path.
+    #[cfg(any(test, feature = "diagnostics"))]
+    submission_fault: Mutex<Option<submission_faults::SubmissionFault>>,
     layout_interner: Mutex<LayoutInterner>,
     memory_allocator: Mutex<MemorySuballocator>,
+    /// Reusable staging-buffer pool bounds parsed once when this device was
+    /// created. `0` disables retention; see [`reusable_buffer_pool_limits`].
+    reusable_buffer_pool_max_entries: usize,
+    reusable_buffer_pool_max_bytes: usize,
     physical_device_index: usize,
     name: String,
     device_group_physical_device_count: u32,
@@ -86,6 +233,12 @@ struct DeviceInner {
     pending_clears: Mutex<PendingClears>,
     pending_clear_count: AtomicUsize,
     device_lost: AtomicBool,
+    /// Checks-only simulated terminal device state. Kept separate from the
+    /// genuine `VK_ERROR_DEVICE_LOST` flag: a simulation refuses new
+    /// submissions but the live GPU still owns and finishes work that was
+    /// already in flight, so teardown never frees resources the GPU may use.
+    #[cfg(any(test, feature = "diagnostics"))]
+    simulated_device_lost: AtomicBool,
 }
 
 /// Bound the weak-entry metadata independently of how often graphs drain. The
@@ -135,6 +288,330 @@ impl PendingClears {
     }
 }
 
+/// Diagnostics-only, drop-owner final teardown observation. Compiled only with
+/// the explicit `diagnostics` capability; production natives contain none of
+/// this code. The owner of the last strong reference records the counters it
+/// still holds when the device dies and the state left after its own release
+/// pass, so post-release cleanup is measured by the real owner instead of by a
+/// strong handle kept alive for observation.
+#[cfg(feature = "diagnostics")]
+mod teardown_diagnostics {
+    use super::*;
+
+    #[derive(Clone, Debug, Default)]
+    pub struct VulkanDevicePreDropSnapshot {
+        pub inner_pointer: usize,
+        pub strong_count: usize,
+        pub in_flight_submissions: usize,
+        pub in_flight_buffer_allocations: usize,
+        pub in_flight_bound_buffer_allocations: usize,
+        pub in_flight_scratch_leases: usize,
+        pub reusable_descriptor_pool_count: usize,
+        pub reusable_buffer_count: usize,
+        pub reusable_buffer_bytes: usize,
+        pub scratch_slab_count: usize,
+        pub scratch_slab_capacity_bytes: usize,
+        pub scratch_live_leases: usize,
+        pub live_buffer_count: usize,
+        pub live_buffer_bytes: usize,
+        pub peak_live_buffer_bytes: usize,
+        pub reserved_bytes: usize,
+        pub driver_allocation_count: usize,
+        pub buffer_allocations_total: u64,
+        pub buffer_frees_total: u64,
+        pub pending_clear_entries: usize,
+        pub deferred_pipeline_points: usize,
+        pub timeline_semaphores: usize,
+        pub pipeline_layouts: usize,
+        pub descriptor_set_layouts: usize,
+    }
+
+    #[derive(Clone, Debug, Default)]
+    pub struct VulkanDeviceTeardownRecord {
+        pub sequence: u64,
+        pub inner_pointer: usize,
+        pub wait_idle: &'static str,
+        pub in_flight_submissions_at_drop: usize,
+        pub in_flight_buffer_allocations_at_drop: usize,
+        pub in_flight_bound_buffer_allocations_at_drop: usize,
+        pub in_flight_scratch_leases_at_drop: usize,
+        pub reusable_descriptor_pools_at_drop: usize,
+        pub reusable_buffer_allocations_at_drop: usize,
+        pub reusable_buffer_retained_bytes_at_drop: usize,
+        pub scratch_slabs_at_drop: usize,
+        pub scratch_slab_capacity_bytes_at_drop: usize,
+        pub deferred_points_at_drop: usize,
+        pub timeline_semaphores_at_drop: usize,
+        pub pipeline_layouts_at_drop: usize,
+        pub descriptor_set_layouts_at_drop: usize,
+        pub pending_clears_at_drop: usize,
+        pub live_buffer_count_at_drop: usize,
+        pub live_buffer_bytes_at_drop: usize,
+        pub reserved_bytes_at_drop: usize,
+        pub driver_allocation_count_at_drop: usize,
+        pub buffer_allocations_total: u64,
+        pub buffer_frees_total_at_drop: u64,
+        pub device_lost: bool,
+        pub in_flight_submissions_after_cleanup: usize,
+        pub in_flight_buffer_allocations_after_cleanup: usize,
+        pub in_flight_bound_buffer_allocations_after_cleanup: usize,
+        pub in_flight_scratch_leases_after_cleanup: usize,
+        pub reusable_descriptor_pools_after_cleanup: usize,
+        pub reusable_buffer_allocations_after_cleanup: usize,
+        pub reusable_buffer_retained_bytes_after_cleanup: usize,
+        pub scratch_slabs_after_cleanup: usize,
+        pub scratch_slab_capacity_bytes_after_cleanup: usize,
+        pub deferred_points_after_cleanup: usize,
+        pub timeline_semaphores_after_cleanup: usize,
+        pub pipeline_layouts_after_cleanup: usize,
+        pub descriptor_set_layouts_after_cleanup: usize,
+        pub pending_clears_after_cleanup: usize,
+        pub live_buffer_count_after_cleanup: usize,
+        pub live_buffer_bytes_after_cleanup: usize,
+        pub reserved_bytes_after_cleanup: usize,
+        pub driver_allocation_count_after_cleanup: usize,
+        pub buffer_frees_total_after_cleanup: u64,
+        pub device_destroyed: bool,
+        pub instance_destroyed: bool,
+    }
+
+    #[derive(Clone)]
+    pub struct VulkanDeviceWeakObservation(Weak<DeviceInner>);
+
+    impl VulkanDeviceWeakObservation {
+        pub(super) fn new(inner: &Arc<DeviceInner>) -> Self {
+            Self(Arc::downgrade(inner))
+        }
+
+        pub fn is_alive(&self) -> bool {
+            self.0.strong_count() > 0
+        }
+
+        pub fn strong_count(&self) -> usize {
+            self.0.strong_count()
+        }
+
+        pub fn inner_pointer(&self) -> usize {
+            Weak::as_ptr(&self.0) as usize
+        }
+    }
+
+    static TEARDOWN_SEQUENCE: AtomicU64 = AtomicU64::new(0);
+    static TEARDOWN_LOG: Mutex<Vec<VulkanDeviceTeardownRecord>> = Mutex::new(Vec::new());
+    const TEARDOWN_LOG_CAPACITY: usize = 64;
+
+    pub(super) fn record(record: VulkanDeviceTeardownRecord) {
+        if let Ok(mut log) = TEARDOWN_LOG.lock() {
+            if log.len() >= TEARDOWN_LOG_CAPACITY {
+                log.remove(0);
+            }
+            log.push(record);
+        }
+    }
+
+    pub fn teardown_log() -> Vec<VulkanDeviceTeardownRecord> {
+        TEARDOWN_LOG
+            .lock()
+            .map(|log| log.clone())
+            .unwrap_or_default()
+    }
+
+    pub fn teardown_count() -> u64 {
+        TEARDOWN_SEQUENCE.load(Ordering::SeqCst)
+    }
+
+    pub(super) fn next_sequence() -> u64 {
+        TEARDOWN_SEQUENCE.fetch_add(1, Ordering::SeqCst) + 1
+    }
+
+    pub(super) fn capture_at_drop(inner: &DeviceInner, wait_idle: &'static str) -> VulkanDeviceTeardownRecord {
+        let arena = inner
+            .submission_resource_arena
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let scratch = inner
+            .scratch_buffer_arena
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let allocator = inner
+            .memory_allocator
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let pending_clears = inner
+            .pending_clears
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let deferred = inner
+            .deferred_pipeline_submissions
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let interner = inner
+            .layout_interner
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let timelines = inner
+            .submission_timelines
+            .iter()
+            .filter(|slot| slot.lock().map(|s| s.is_some()).unwrap_or(false))
+            .count();
+        let scratch_capacity: usize = scratch.slabs.iter().map(|slab| slab.capacity_bytes).sum();
+        VulkanDeviceTeardownRecord {
+            inner_pointer: inner as *const DeviceInner as usize,
+            wait_idle,
+            in_flight_submissions_at_drop: arena.in_flight.len(),
+            in_flight_buffer_allocations_at_drop: arena.in_flight_buffer_allocations.len(),
+            in_flight_bound_buffer_allocations_at_drop: arena.in_flight_bound_buffer_allocations.len(),
+            in_flight_scratch_leases_at_drop: arena.in_flight_scratch_leases.len(),
+            reusable_descriptor_pools_at_drop: arena.reusable_descriptor_pools.len(),
+            reusable_buffer_allocations_at_drop: arena.reusable_buffer_allocations.len(),
+            reusable_buffer_retained_bytes_at_drop: arena.reusable_buffer_retained_bytes,
+            scratch_slabs_at_drop: scratch.slabs.len(),
+            scratch_slab_capacity_bytes_at_drop: scratch_capacity,
+            deferred_points_at_drop: deferred.len(),
+            timeline_semaphores_at_drop: timelines,
+            pipeline_layouts_at_drop: interner.pipeline_layouts.len(),
+            descriptor_set_layouts_at_drop: interner.descriptor_layouts.len(),
+            pending_clears_at_drop: pending_clears.entries.len(),
+            live_buffer_count_at_drop: allocator.live_buffer_count,
+            live_buffer_bytes_at_drop: allocator.live_buffer_bytes,
+            reserved_bytes_at_drop: allocator.reserved_bytes,
+            driver_allocation_count_at_drop: allocator.blocks.len(),
+            buffer_allocations_total: allocator.buffer_allocations,
+            buffer_frees_total_at_drop: allocator.buffer_frees,
+            device_lost: inner.device_lost.load(Ordering::Acquire),
+            ..Default::default()
+        }
+    }
+
+    pub(super) fn capture_after_cleanup(inner: &DeviceInner, record: &mut VulkanDeviceTeardownRecord) {
+        let arena = inner
+            .submission_resource_arena
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let scratch = inner
+            .scratch_buffer_arena
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let allocator = inner
+            .memory_allocator
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let pending_clears = inner
+            .pending_clears
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let deferred = inner
+            .deferred_pipeline_submissions
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let interner = inner
+            .layout_interner
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let timelines = inner
+            .submission_timelines
+            .iter()
+            .filter(|slot| slot.lock().map(|s| s.is_some()).unwrap_or(false))
+            .count();
+        let scratch_capacity: usize = scratch.slabs.iter().map(|slab| slab.capacity_bytes).sum();
+        record.in_flight_submissions_after_cleanup = arena.in_flight.len();
+        record.in_flight_buffer_allocations_after_cleanup = arena.in_flight_buffer_allocations.len();
+        record.in_flight_bound_buffer_allocations_after_cleanup = arena.in_flight_bound_buffer_allocations.len();
+        record.in_flight_scratch_leases_after_cleanup = arena.in_flight_scratch_leases.len();
+        record.reusable_descriptor_pools_after_cleanup = arena.reusable_descriptor_pools.len();
+        record.reusable_buffer_allocations_after_cleanup = arena.reusable_buffer_allocations.len();
+        record.reusable_buffer_retained_bytes_after_cleanup = arena.reusable_buffer_retained_bytes;
+        record.scratch_slabs_after_cleanup = scratch.slabs.len();
+        record.scratch_slab_capacity_bytes_after_cleanup = scratch_capacity;
+        record.deferred_points_after_cleanup = deferred.len();
+        record.timeline_semaphores_after_cleanup = timelines;
+        record.pipeline_layouts_after_cleanup = interner.pipeline_layouts.len();
+        record.descriptor_set_layouts_after_cleanup = interner.descriptor_layouts.len();
+        record.pending_clears_after_cleanup = pending_clears.entries.len();
+        record.live_buffer_count_after_cleanup = allocator.live_buffer_count;
+        record.live_buffer_bytes_after_cleanup = allocator.live_buffer_bytes;
+        record.reserved_bytes_after_cleanup = allocator.reserved_bytes;
+        record.driver_allocation_count_after_cleanup = allocator.blocks.len();
+        record.buffer_frees_total_after_cleanup = allocator.buffer_frees;
+    }
+
+    pub(super) fn capture_device_snapshot(device: &VulkanDevice) -> Result<VulkanDevicePreDropSnapshot> {
+        let memory = device.memory_stats()?;
+        let arena = device.submission_arena_stats()?;
+        let pending = device.pending_clear_stats()?;
+        let inner = &device.inner;
+        let (deferred_points, timeline_semaphores, pipeline_layouts, descriptor_set_layouts) = {
+            let deferred = inner
+                .deferred_pipeline_submissions
+                .lock()
+                .map_err(|_| anyhow!("Vulkan deferred pipeline list lock was poisoned"))?;
+            let timelines = inner
+                .submission_timelines
+                .iter()
+                .filter(|slot| slot.lock().map(|s| s.is_some()).unwrap_or(false))
+                .count();
+            let interner = inner
+                .layout_interner
+                .lock()
+                .map_err(|_| anyhow!("Vulkan layout interner lock was poisoned"))?;
+            (
+                deferred.len(),
+                timelines,
+                interner.pipeline_layouts.len(),
+                interner.descriptor_layouts.len(),
+            )
+        };
+        Ok(VulkanDevicePreDropSnapshot {
+            inner_pointer: Arc::as_ptr(inner) as usize,
+            strong_count: Arc::strong_count(inner),
+            in_flight_submissions: arena.in_flight_submissions,
+            in_flight_buffer_allocations: arena.in_flight_buffer_allocations,
+            in_flight_bound_buffer_allocations: arena.in_flight_bound_buffer_allocations,
+            in_flight_scratch_leases: arena.in_flight_scratch_leases,
+            reusable_descriptor_pool_count: arena.reusable_descriptor_pool_count,
+            reusable_buffer_count: arena.reusable_buffer_count,
+            reusable_buffer_bytes: arena.reusable_buffer_bytes,
+            scratch_slab_count: arena.scratch_slab_count,
+            scratch_slab_capacity_bytes: arena.scratch_slab_capacity_bytes,
+            scratch_live_leases: arena.scratch_live_leases,
+            live_buffer_count: memory.live_buffer_count,
+            live_buffer_bytes: memory.live_buffer_bytes,
+            peak_live_buffer_bytes: memory.peak_live_buffer_bytes,
+            reserved_bytes: memory.reserved_bytes,
+            driver_allocation_count: memory.driver_allocation_count,
+            buffer_allocations_total: memory.buffer_allocations_total,
+            buffer_frees_total: memory.buffer_frees_total,
+            pending_clear_entries: pending.pending_entries,
+            deferred_pipeline_points: deferred_points,
+            timeline_semaphores,
+            pipeline_layouts,
+            descriptor_set_layouts,
+        })
+    }
+}
+
+#[cfg(feature = "diagnostics")]
+pub use teardown_diagnostics::{
+    teardown_count as diagnostic_device_teardown_count,
+    teardown_log as diagnostic_device_teardowns, VulkanDevicePreDropSnapshot,
+    VulkanDeviceTeardownRecord, VulkanDeviceWeakObservation,
+};
+
+#[cfg(feature = "diagnostics")]
+impl VulkanDevice {
+    /// Diagnostics-only weak ownership observation. It never keeps the device
+    /// alive and reports the shared-owner count at query time.
+    pub fn diagnostic_weak_observation(&self) -> VulkanDeviceWeakObservation {
+        teardown_diagnostics::VulkanDeviceWeakObservation::new(&self.inner)
+    }
+
+    /// Diagnostics-only retained-resource snapshot of a live device. Taken
+    /// before release so the drop-owner record can be compared with it.
+    pub fn diagnostic_pre_drop_snapshot(&self) -> Result<VulkanDevicePreDropSnapshot> {
+        teardown_diagnostics::capture_device_snapshot(self)
+    }
+}
+
 impl Drop for DeviceInner {
     fn drop(&mut self) {
         unsafe {
@@ -142,16 +619,29 @@ impl Drop for DeviceInner {
             // unbounded driver wait during teardown. Several Linux amdgpu/RADV
             // failure paths otherwise spin in device_wait_idle() after the
             // scheduler has already killed the job.
+            #[cfg(feature = "diagnostics")]
+            let mut diagnostic_wait_idle = if self.device_lost.load(Ordering::Acquire) {
+                "skipped_device_lost"
+            } else {
+                "ok"
+            };
             if !self.device_lost.load(Ordering::Acquire) {
                 if let Err(err) = self.device.device_wait_idle() {
+                    #[cfg(feature = "diagnostics")]
+                    {
+                        diagnostic_wait_idle = "error";
+                    }
                     if err == vk::Result::ERROR_DEVICE_LOST {
                         self.device_lost.store(true, Ordering::Release);
                     }
                 }
             }
+            #[cfg(feature = "diagnostics")]
+            let mut diagnostic_record = teardown_diagnostics::capture_at_drop(self, diagnostic_wait_idle);
             let (
                 pending_resources,
                 pending_buffer_allocations,
+                pending_bound_buffer_allocations,
                 reusable_descriptor_pools,
                 reusable_buffer_allocations,
             ) = self
@@ -161,6 +651,7 @@ impl Drop for DeviceInner {
                     (
                         std::mem::take(&mut arena.in_flight),
                         std::mem::take(&mut arena.in_flight_buffer_allocations),
+                        std::mem::take(&mut arena.in_flight_bound_buffer_allocations),
                         std::mem::take(&mut arena.reusable_descriptor_pools),
                         std::mem::take(&mut arena.reusable_buffer_allocations),
                     )
@@ -183,11 +674,21 @@ impl Drop for DeviceInner {
             for retirement in pending_buffer_allocations {
                 self.release_detached_buffer_allocation(retirement.allocation);
             }
+            for retirement in pending_bound_buffer_allocations {
+                self.release_detached_buffer_allocation(retirement.allocation);
+            }
             for chunk in reusable_descriptor_pools {
                 self.device.destroy_descriptor_pool(chunk.pool, None);
             }
             for allocation in reusable_buffer_allocations {
                 self.release_detached_buffer_allocation(allocation);
+            }
+            // The device is idle (or already lost), and every in-flight arena
+            // entry was taken above and released. Clear the deferred tracking
+            // points before their timeline semaphores are destroyed: the
+            // points own no resources of their own.
+            if let Ok(deferred) = self.deferred_pipeline_submissions.get_mut() {
+                deferred.clear();
             }
             for timeline in &mut self.submission_timelines {
                 if let Ok(slot) = timeline.get_mut() {
@@ -222,9 +723,23 @@ impl Drop for DeviceInner {
             if let Ok(allocator) = self.memory_allocator.get_mut() {
                 allocator.release_all(&self.device);
             }
+            #[cfg(feature = "diagnostics")]
+            {
+                teardown_diagnostics::capture_after_cleanup(self, &mut diagnostic_record);
+            }
             self.device.destroy_command_pool(self.command_pool, None);
             self.device.destroy_device(None);
+            #[cfg(feature = "diagnostics")]
+            {
+                diagnostic_record.device_destroyed = true;
+            }
             self.instance.destroy_instance(None);
+            #[cfg(feature = "diagnostics")]
+            {
+                diagnostic_record.instance_destroyed = true;
+                diagnostic_record.sequence = teardown_diagnostics::next_sequence();
+                teardown_diagnostics::record(diagnostic_record);
+            }
         }
     }
 }
@@ -241,10 +756,16 @@ struct CommandBufferRing {
 struct TimelineSubmissionResourceArena {
     in_flight: VecDeque<TimelineSubmissionRetirement>,
     in_flight_buffer_allocations: VecDeque<TimelineBufferRetirement>,
-    in_flight_buffer_keepalives: VecDeque<TimelineBufferKeepaliveRetirement>,
+    in_flight_bound_buffer_allocations: VecDeque<TimelineBufferRetirement>,
     in_flight_scratch_leases: VecDeque<TimelineScratchLeaseRetirement>,
     reusable_descriptor_pools: Vec<DescriptorPoolArenaChunk>,
-    reusable_buffer_allocations: Vec<DetachedGpuBufferAllocation>,
+    reusable_buffer_allocations: VecDeque<DetachedGpuBufferAllocation>,
+    /// Exact sum of `size_bytes` over `reusable_buffer_allocations`, updated on
+    /// every push, eviction, recycle hit and trim.
+    reusable_buffer_retained_bytes: usize,
+    reusable_buffer_evictions: u64,
+    reusable_buffer_trimmed: u64,
+    buffer_allocation_reuse_misses: u64,
     timeline_reaped: u64,
     timeline_retirement_latency_ns_total: u64,
     timeline_retirement_latency_ns_max: u64,
@@ -253,10 +774,18 @@ struct TimelineSubmissionResourceArena {
     scratch_timeline_reaped: u64,
     descriptor_pool_allocated: u64,
     descriptor_pool_reused: u64,
+    descriptor_pool_resets: u64,
+    reusable_descriptor_pools_peak: usize,
+    in_flight_submissions_peak: usize,
+    in_flight_buffer_allocations_peak: usize,
+    in_flight_bound_buffer_allocations_peak: usize,
+    in_flight_scratch_leases_peak: usize,
     buffer_allocation_reused: u64,
 }
 
 struct TimelineSubmissionRetirement {
+    #[cfg(target_os = "android")]
+    android_dispatches: Vec<serde_json::Value>,
     command_buffer: vk::CommandBuffer,
     descriptor_pools: Vec<DescriptorPoolArenaChunk>,
     local_upload_allocations: Vec<DetachedGpuBufferAllocation>,
@@ -266,19 +795,10 @@ struct TimelineSubmissionRetirement {
     submitted_at: Instant,
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq, Eq)]
 struct SubmissionTimelinePoint {
     semaphore: vk::Semaphore,
     value: u64,
-}
-
-/// Bound-buffer keepalives retired against a timeline point. Unlike
-/// [`TimelineBufferRetirement`] these allocations are still owned by the caller
-/// as well, so only the extra reference is dropped, and the memory is freed by
-/// whichever owner goes last after the submission completes.
-struct TimelineBufferKeepaliveRetirement {
-    allocations: Vec<std::sync::Arc<GpuBufferAllocation>>,
-    waits: Vec<SubmissionTimelinePoint>,
 }
 
 struct TimelineBufferRetirement {
@@ -315,11 +835,149 @@ enum SubmissionCompletion {
     },
 }
 
+/// Synchronization route attached to one recorded batch.
+///
+/// A batch without a [`DeferredPipelinePermit`] is a host-consumption boundary:
+/// the one queue-submission choke point drains every deferred watchdog slice
+/// before the batch can reach `vkQueueSubmit`. The permit is not `Clone` and is
+/// issued only by [`DeviceInner::begin_deferred_pipeline_slice`], so a future
+/// submission variant cannot skip the drain by setting a boolean flag.
+enum SubmissionLifecycle {
+    HostConsumption,
+    DeferredPipeline(DeferredPipelinePermit),
+}
+
+/// One-shot capability to continue the deferred watchdog pipeline without
+/// draining older slices. Only the device drain authority issues it.
+pub(crate) struct DeferredPipelinePermit {
+    _private: (),
+}
+
+/// Diagnostics-only queue-submission and completion-wait fault admission.
+///
+/// No production build compiles this module, so the production native has no
+/// fault-injection entry point. Tests use the per-device slot; the Android
+/// checks build arms one process-wide one-shot fault through a diagnostics op
+/// and consumes it at the real submission boundary.
+#[cfg(any(test, feature = "diagnostics"))]
+pub(crate) mod submission_faults {
+    use std::sync::Mutex;
+
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub(crate) enum SubmissionFault {
+        /// Synthetic failure before any submission is recorded.
+        PreSubmit,
+        /// Synthetic queue-submit failure with the driver call skipped.
+        QueueSubmit,
+        /// Synthetic error returned after a successful queue submission.
+        PostSubmit,
+        /// Synthetic failure of one deferred timeline wait; registration stays.
+        DeferredWait,
+        /// Synthetic failure of one fence wait; the batch retains its fence.
+        FenceWait,
+        /// Simulated terminal device-loss state (not a driver error).
+        DeviceLost,
+    }
+
+    impl SubmissionFault {
+        pub(crate) fn parse(name: &str) -> Option<Self> {
+            match name.trim().to_ascii_lowercase().as_str() {
+                "pre_submit" | "presubmit" => Some(Self::PreSubmit),
+                "queue_submit" | "queuesubmit" => Some(Self::QueueSubmit),
+                "post_submit" | "postsubmit" => Some(Self::PostSubmit),
+                "deferred_wait" | "deferredwait" => Some(Self::DeferredWait),
+                "fence_wait" | "fencewait" => Some(Self::FenceWait),
+                "device_lost" | "devicelost" => Some(Self::DeviceLost),
+                _ => None,
+            }
+        }
+
+        pub(crate) fn label(self) -> &'static str {
+            match self {
+                Self::PreSubmit => "pre_submit",
+                Self::QueueSubmit => "queue_submit",
+                Self::PostSubmit => "post_submit",
+                Self::DeferredWait => "deferred_wait",
+                Self::FenceWait => "fence_wait",
+                Self::DeviceLost => "device_lost",
+            }
+        }
+    }
+
+    static DIAGNOSTIC_ARMED: Mutex<Option<SubmissionFault>> = Mutex::new(None);
+
+    pub(crate) fn arm_diagnostic(fault: Option<SubmissionFault>) {
+        *DIAGNOSTIC_ARMED.lock().unwrap_or_else(|e| e.into_inner()) = fault;
+    }
+
+    pub(crate) fn take_diagnostic(fault: SubmissionFault) -> bool {
+        let mut armed = DIAGNOSTIC_ARMED.lock().unwrap_or_else(|e| e.into_inner());
+        if *armed == Some(fault) {
+            *armed = None;
+            true
+        } else {
+            false
+        }
+    }
+
+    pub(crate) fn diagnostic_armed() -> Option<SubmissionFault> {
+        *DIAGNOSTIC_ARMED.lock().unwrap_or_else(|e| e.into_inner())
+    }
+}
+
+/// Semaphore dependencies of one queue submission, grouped so every submit
+/// variant reaches the single queue-submission choke point with the same typed
+/// description.
+struct SubmissionDependencies<'a> {
+    raw_wait: Option<vk::Semaphore>,
+    raw_signal: Option<vk::Semaphore>,
+    submission_waits: &'a [SubmissionTimelineWait],
+    device_group_waits: &'a [(&'a DeviceGroupSemaphore, u64)],
+    device_group_signals: &'a [(&'a DeviceGroupSemaphore, u64)],
+    error_context: &'static str,
+}
+
 impl DeviceInner {
     fn note_vulkan_error(&self, err: vk::Result) {
         if err == vk::Result::ERROR_DEVICE_LOST {
             self.device_lost.store(true, Ordering::Release);
         }
+    }
+
+    /// True after a genuine driver-reported device loss or a checks-only
+    /// simulated terminal state. New submissions must be refused.
+    fn terminal_device_unavailable(&self) -> bool {
+        if self.device_lost.load(Ordering::Acquire) {
+            return true;
+        }
+        #[cfg(any(test, feature = "diagnostics"))]
+        {
+            self.simulated_device_lost.load(Ordering::Acquire)
+        }
+        #[cfg(not(any(test, feature = "diagnostics")))]
+        {
+            false
+        }
+    }
+
+    /// Arm one per-device diagnostic fault (test and diagnostics builds only).
+    #[cfg(any(test, feature = "diagnostics"))]
+    pub(crate) fn arm_submission_fault(&self, fault: Option<submission_faults::SubmissionFault>) {
+        *self.submission_fault.lock().unwrap_or_else(|e| e.into_inner()) = fault;
+    }
+
+    /// Consume one matching one-shot fault: the per-device slot first, then the
+    /// checks-build process-wide admission slot.
+    #[cfg(any(test, feature = "diagnostics"))]
+    fn take_submission_fault(&self, fault: submission_faults::SubmissionFault) -> bool {
+        {
+            let mut slot = self.submission_fault.lock().unwrap_or_else(|e| e.into_inner());
+            if *slot == Some(fault) {
+                *slot = None;
+                return true;
+            }
+        }
+        submission_faults::take_diagnostic(fault)
     }
 
     fn with_command_pool_host_access<T>(&self, op: impl FnOnce() -> T) -> Result<T> {
@@ -331,13 +989,23 @@ impl DeviceInner {
     }
 
     fn reap_completed_submission_resources(&self) -> Result<usize> {
+        let retire_started = Instant::now();
+        let result = self.reap_completed_submission_resources_inner();
+        let retire_finished = Instant::now();
+        if let Ok(items) = &result {
+            emit_completion_retire("timeline_reap", *items, retire_started, retire_finished);
+        }
+        result
+    }
+
+    fn reap_completed_submission_resources_inner(&self) -> Result<usize> {
         let mut arena = self
             .submission_resource_arena
             .lock()
             .map_err(|_| anyhow!("Vulkan submission-resource arena lock was poisoned"))?;
         if arena.in_flight.is_empty()
             && arena.in_flight_buffer_allocations.is_empty()
-            && arena.in_flight_buffer_keepalives.is_empty()
+            && arena.in_flight_bound_buffer_allocations.is_empty()
             && arena.in_flight_scratch_leases.is_empty()
         {
             return Ok(0);
@@ -410,10 +1078,10 @@ impl DeviceInner {
             .buffer_timeline_reaped
             .saturating_add(completed_buffers.len() as u64);
 
-        let mut still_in_flight_keepalives =
-            VecDeque::with_capacity(arena.in_flight_buffer_keepalives.len());
-        let mut completed_keepalives = 0usize;
-        while let Some(retirement) = arena.in_flight_buffer_keepalives.pop_front() {
+        let mut still_in_flight_bound_buffers =
+            VecDeque::with_capacity(arena.in_flight_bound_buffer_allocations.len());
+        let mut completed_bound_buffers = Vec::new();
+        while let Some(retirement) = arena.in_flight_bound_buffer_allocations.pop_front() {
             let mut complete = true;
             for point in &retirement.waits {
                 let semaphore_key = point.semaphore.as_raw();
@@ -430,15 +1098,15 @@ impl DeviceInner {
                 }
             }
             if complete {
-                // Dropping the extra references here frees any allocation whose
-                // owner already released it; the rest stay with their owners.
-                drop(retirement.allocations);
-                completed_keepalives = completed_keepalives.saturating_add(1);
+                completed_bound_buffers.push(retirement);
             } else {
-                still_in_flight_keepalives.push_back(retirement);
+                still_in_flight_bound_buffers.push_back(retirement);
             }
         }
-        arena.in_flight_buffer_keepalives = still_in_flight_keepalives;
+        arena.in_flight_bound_buffer_allocations = still_in_flight_bound_buffers;
+        arena.buffer_timeline_reaped = arena
+            .buffer_timeline_reaped
+            .saturating_add(completed_bound_buffers.len() as u64);
 
         let mut still_in_flight_scratch =
             VecDeque::with_capacity(arena.in_flight_scratch_leases.len());
@@ -474,10 +1142,12 @@ impl DeviceInner {
         let reaped = completed
             .len()
             .saturating_add(completed_buffers.len())
-            .saturating_add(completed_keepalives)
+            .saturating_add(completed_bound_buffers.len())
             .saturating_add(completed_scratch.len());
         let mut first_error = None;
         for mut retirement in completed {
+            #[cfg(target_os = "android")]
+            android::completed(&mut retirement.android_dispatches);
             if let Some(profile) = retirement.kernel_timestamp_profile.take() {
                 if let Err(err) = emit_kernel_timestamp_profile_for_inner(self, &profile) {
                     first_error.get_or_insert(err);
@@ -507,6 +1177,9 @@ impl DeviceInner {
         for retirement in completed_buffers {
             self.recycle_detached_buffer_allocation(retirement.allocation);
         }
+        for retirement in completed_bound_buffers {
+            self.release_detached_buffer_allocation(retirement.allocation);
+        }
         for retirement in completed_scratch {
             self.release_scratch_lease(retirement.lease);
         }
@@ -522,6 +1195,9 @@ impl DeviceInner {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         arena.reusable_descriptor_pools.push(chunk);
+        arena.reusable_descriptor_pools_peak = arena
+            .reusable_descriptor_pools_peak
+            .max(arena.reusable_descriptor_pools.len());
     }
 
     fn acquire_descriptor_pool_chunk(
@@ -559,6 +1235,9 @@ impl DeviceInner {
                 .lock()
                 .map_err(|_| anyhow!("Vulkan submission-resource arena lock was poisoned"))?;
             arena.descriptor_pool_reused = arena.descriptor_pool_reused.saturating_add(1);
+            arena.descriptor_pool_resets = arena.descriptor_pool_resets.saturating_add(1);
+            crate::profile::record_descriptor_pool(false);
+            crate::profile::record_descriptor_pool_reset();
             return Ok(chunk);
         }
 
@@ -578,6 +1257,7 @@ impl DeviceInner {
             .lock()
             .map_err(|_| anyhow!("Vulkan submission-resource arena lock was poisoned"))?;
         arena.descriptor_pool_allocated = arena.descriptor_pool_allocated.saturating_add(1);
+        crate::profile::record_descriptor_pool(true);
         Ok(DescriptorPoolArenaChunk {
             pool,
             remaining_sets: DESCRIPTOR_ARENA_SETS_PER_POOL,
@@ -586,22 +1266,96 @@ impl DeviceInner {
         })
     }
 
+    /// Retain one retired buffer allocation for reuse inside the configured
+    /// bounds. The pool is a strict FIFO cache: an allocation that would push
+    /// the pool past its entry or byte budget evicts the oldest retained
+    /// allocations first, and an allocation larger than the whole budget is
+    /// released instead of retained. Retained allocations were already reaped
+    /// from every submission that referenced them, so eviction and trimming
+    /// never touch GPU work in flight.
     fn recycle_detached_buffer_allocation(&self, allocation: DetachedGpuBufferAllocation) {
-        let mut arena = self
-            .submission_resource_arena
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        arena.reusable_buffer_allocations.push(allocation);
+        let max_entries = self.reusable_buffer_pool_max_entries;
+        let max_bytes = self.reusable_buffer_pool_max_bytes;
+        if max_entries == 0 || max_bytes == 0 || allocation.size_bytes > max_bytes {
+            let mut arena = self
+                .submission_resource_arena
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            arena.reusable_buffer_evictions = arena.reusable_buffer_evictions.saturating_add(1);
+            drop(arena);
+            self.release_detached_buffer_allocation(allocation);
+            return;
+        }
+        let mut evicted: Vec<DetachedGpuBufferAllocation> = Vec::new();
+        {
+            let mut arena = self
+                .submission_resource_arena
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            // Strict FIFO over an exact retained-byte counter: evict the oldest
+            // entries until this allocation fits both budgets. The allocation
+            // itself is at most `max_bytes`, so the loop terminates with an
+            // empty pool at worst.
+            while arena.reusable_buffer_allocations.len() >= max_entries
+                || arena
+                    .reusable_buffer_retained_bytes
+                    .saturating_add(allocation.size_bytes)
+                    > max_bytes
+            {
+                let Some(oldest) = arena.reusable_buffer_allocations.pop_front() else {
+                    break;
+                };
+                arena.reusable_buffer_retained_bytes = arena
+                    .reusable_buffer_retained_bytes
+                    .saturating_sub(oldest.size_bytes);
+                arena.reusable_buffer_evictions = arena.reusable_buffer_evictions.saturating_add(1);
+                evicted.push(oldest);
+            }
+            arena.reusable_buffer_retained_bytes = arena
+                .reusable_buffer_retained_bytes
+                .saturating_add(allocation.size_bytes);
+            arena.reusable_buffer_allocations.push_back(allocation);
+        }
+        for allocation in evicted {
+            self.release_detached_buffer_allocation(allocation);
+        }
     }
 
-    fn register_recyclable_buffer_timeline_use(
+    /// Release every pooled buffer allocation retained for reuse. Returns the
+    /// number of allocations released. Retained allocations have already
+    /// retired from the GPU timeline, so trimming is safe at any host
+    /// boundary and never waits on GPU work.
+    fn trim_reusable_buffer_pool_locked(&self) -> usize {
+        let evicted: Vec<DetachedGpuBufferAllocation> = {
+            let mut arena = self
+                .submission_resource_arena
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let drained: Vec<DetachedGpuBufferAllocation> =
+                std::mem::take(&mut arena.reusable_buffer_allocations)
+                    .into_iter()
+                    .collect();
+            arena.reusable_buffer_retained_bytes = 0;
+            arena.reusable_buffer_trimmed = arena
+                .reusable_buffer_trimmed
+                .saturating_add(drained.len() as u64);
+            drained
+        };
+        let count = evicted.len();
+        for allocation in evicted {
+            self.release_detached_buffer_allocation(allocation);
+        }
+        count
+    }
+
+    fn register_buffer_timeline_use(
         &self,
         buffer: vk::Buffer,
         semaphore: vk::Semaphore,
         value: u64,
     ) {
         let mut uses = self
-            .recyclable_buffer_timeline_uses
+            .buffer_timeline_uses
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         let points = uses.entry(buffer.as_raw()).or_default();
@@ -612,43 +1366,32 @@ impl DeviceInner {
         }
     }
 
-    fn take_recyclable_buffer_timeline_uses(
-        &self,
-        buffer: vk::Buffer,
-    ) -> Vec<SubmissionTimelinePoint> {
-        self.recyclable_buffer_timeline_uses
+    fn take_buffer_timeline_uses(&self, buffer: vk::Buffer) -> Vec<SubmissionTimelinePoint> {
+        self.buffer_timeline_uses
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .remove(&buffer.as_raw())
             .unwrap_or_default()
     }
 
-    /// Hold `allocations` until the submission they were bound by completes.
-    ///
-    /// A command buffer references every buffer a dispatch binds, but the host
-    /// may release the last `GpuBuffer` clone as soon as it is done with it.
-    /// Per-stage submission made that safe because the wait came first; a layer
-    /// session records a whole layer before submitting, so the reference has to
-    /// be kept until the timeline point is observed.
-    fn retire_bound_buffers_on_timeline(
+    /// Hold one detached buffer allocation whose last host view was released
+    /// while the GPU may still reference it. The arena stores raw handles only,
+    /// so it never owns a device reference back to `DeviceInner`.
+    fn retire_bound_buffer_after_timelines(
         &self,
-        allocations: Vec<std::sync::Arc<GpuBufferAllocation>>,
-        semaphore: vk::Semaphore,
-        value: u64,
+        allocation: DetachedGpuBufferAllocation,
+        waits: Vec<SubmissionTimelinePoint>,
     ) {
-        if allocations.is_empty() {
-            return;
-        }
         let mut arena = self
             .submission_resource_arena
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         arena
-            .in_flight_buffer_keepalives
-            .push_back(TimelineBufferKeepaliveRetirement {
-                allocations,
-                waits: vec![SubmissionTimelinePoint { semaphore, value }],
-            });
+            .in_flight_bound_buffer_allocations
+            .push_back(TimelineBufferRetirement { allocation, waits });
+        arena.in_flight_bound_buffer_allocations_peak = arena
+            .in_flight_bound_buffer_allocations_peak
+            .max(arena.in_flight_bound_buffer_allocations.len());
     }
 
     fn retire_recyclable_buffer_after_timelines(
@@ -667,6 +1410,9 @@ impl DeviceInner {
         arena
             .in_flight_buffer_allocations
             .push_back(TimelineBufferRetirement { allocation, waits });
+        arena.in_flight_buffer_allocations_peak = arena
+            .in_flight_buffer_allocations_peak
+            .max(arena.in_flight_buffer_allocations.len());
     }
 
     fn acquire_recycled_buffer_allocation(
@@ -681,7 +1427,7 @@ impl DeviceInner {
             .lock()
             .map_err(|_| anyhow!("Vulkan submission-resource arena lock was poisoned"))?;
         let choose = |required_flags: vk::MemoryPropertyFlags,
-                      allocations: &[DetachedGpuBufferAllocation]| {
+                      allocations: &VecDeque<DetachedGpuBufferAllocation>| {
             allocations
                 .iter()
                 .enumerate()
@@ -695,9 +1441,16 @@ impl DeviceInner {
         let index = choose(preferred_flags, &arena.reusable_buffer_allocations)
             .or_else(|| choose(fallback_flags, &arena.reusable_buffer_allocations));
         let Some(index) = index else {
+            arena.buffer_allocation_reuse_misses =
+                arena.buffer_allocation_reuse_misses.saturating_add(1);
             return Ok(None);
         };
-        let allocation = arena.reusable_buffer_allocations.swap_remove(index);
+        let Some(allocation) = arena.reusable_buffer_allocations.remove(index) else {
+            return Ok(None);
+        };
+        arena.reusable_buffer_retained_bytes = arena
+            .reusable_buffer_retained_bytes
+            .saturating_sub(allocation.size_bytes);
         arena.buffer_allocation_reused = arena.buffer_allocation_reused.saturating_add(1);
         Ok(Some(allocation))
     }
@@ -738,8 +1491,18 @@ impl DeviceInner {
                     align_up(size_bytes, 1024 * 1024)
                         .context("Vulkan scratch slab size overflow")?,
                 );
-                let slab =
-                    create_scratch_slab(device, class, capacity, preferred_flags, fallback_flags)?;
+                let slab = {
+                    let _phase = crate::profile::PhaseGuard::enter("scratch.allocate");
+                    let slab = create_scratch_slab(
+                        device,
+                        class,
+                        capacity,
+                        preferred_flags,
+                        fallback_flags,
+                    )?;
+                    crate::profile::record_scratch_slab();
+                    slab
+                };
                 arena.push_slab(slab);
                 arena
                     .allocate_existing(class, size_bytes, alignment, false)
@@ -814,10 +1577,15 @@ impl DeviceInner {
         arena
             .in_flight_scratch_leases
             .push_back(TimelineScratchLeaseRetirement { lease, waits });
+        arena.in_flight_scratch_leases_peak = arena
+            .in_flight_scratch_leases_peak
+            .max(arena.in_flight_scratch_leases.len());
     }
 
     fn retire_submission_resources_on_timeline(
         &self,
+        #[cfg(target_os = "android")]
+        android_dispatches: Vec<serde_json::Value>,
         command_buffer: vk::CommandBuffer,
         descriptor_pools: Vec<DescriptorPoolArenaChunk>,
         local_upload_allocations: Vec<DetachedGpuBufferAllocation>,
@@ -833,6 +1601,8 @@ impl DeviceInner {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         arena.in_flight.push_back(TimelineSubmissionRetirement {
+            #[cfg(target_os = "android")]
+            android_dispatches,
             command_buffer,
             descriptor_pools,
             local_upload_allocations,
@@ -841,6 +1611,9 @@ impl DeviceInner {
             value,
             submitted_at: Instant::now(),
         });
+        arena.in_flight_submissions_peak = arena
+            .in_flight_submissions_peak
+            .max(arena.in_flight.len());
     }
 
     fn acquire_compute_command_buffer(&self) -> Result<vk::CommandBuffer> {
@@ -884,6 +1657,7 @@ impl DeviceInner {
                 .lock()
                 .map_err(|_| anyhow!("Vulkan command-buffer ring lock was poisoned"))?;
             ring.reused = ring.reused.saturating_add(1);
+            crate::profile::record_command_buffer(false);
             return Ok(command_buffer);
         }
 
@@ -905,6 +1679,7 @@ impl DeviceInner {
             .lock()
             .map_err(|_| anyhow!("Vulkan command-buffer ring lock was poisoned"))?;
         ring.allocated = ring.allocated.saturating_add(1);
+        crate::profile::record_command_buffer(true);
         Ok(command_buffer)
     }
 
@@ -923,6 +1698,9 @@ impl DeviceInner {
         }
         if allocation.dedicated_memory {
             unsafe { self.device.free_memory(allocation.memory, None) };
+            if let Ok(mut allocator) = self.memory_allocator.lock() {
+                allocator.note_dedicated_free(allocation.allocation_span_bytes);
+            }
             return;
         }
         let mut allocator = self
@@ -946,7 +1724,7 @@ impl DeviceInner {
         &self,
         queue_index: usize,
     ) -> Result<Option<(vk::Semaphore, u64)>> {
-        if !self.submission_timeline_enabled {
+        if !self.submission_timeline_enabled || self.fence_completion_route_selected() {
             return Ok(None);
         }
         self.timeline_semaphore_ext
@@ -970,6 +1748,7 @@ impl DeviceInner {
                     .map_err(|err| {
                         anyhow!("creating Vulkan queue-completion timeline semaphore: {err:?}")
                     })?;
+                crate::profile::record_synchronization();
                 *timeline = Some(QueueSubmissionTimeline { semaphore });
                 semaphore
             }
@@ -1010,6 +1789,7 @@ impl DeviceInner {
         let wait_info = vk::SemaphoreWaitInfo::default()
             .semaphores(&semaphores)
             .values(&values);
+        self.timeline_wait_calls.fetch_add(1, Ordering::Relaxed);
         unsafe { timeline.wait_semaphores(&wait_info, u64::MAX) }.map_err(|err| {
             self.note_vulkan_error(err);
             anyhow!("waiting for Vulkan compute-batch timeline: {err:?}")
@@ -1019,6 +1799,19 @@ impl DeviceInner {
 
 #[derive(Clone)]
 pub struct VulkanDevice {
+    // Per-handle construction scope. Never modifies the shared device or other graphs.
+    forward_only: bool,
+    #[cfg(target_os = "android")]
+    android_ordered: bool,
+    #[cfg(target_os = "android")]
+    android_vector: bool,
+    /// Per-handle selection of the AVX2 matrix-oracle arithmetic contract.
+    /// Only the projected-training job sets this: the C50 strict matrix
+    /// reference manifest pins its CPU oracle to an AVX2 host, while the
+    /// full-training and image oracles use the AVX-512 contract. It never
+    /// modifies the shared device or another graph.
+    #[cfg(target_os = "android")]
+    android_avx2_oracle: bool,
     inner: Arc<DeviceInner>,
     physical_device: vk::PhysicalDevice,
     physical_device_index: usize,
@@ -1350,6 +2143,62 @@ fn decision_device_name(name: &str, vendor: u32, device: u32, driver: u32) -> St
 }
 
 impl VulkanDevice {
+    #[cfg(target_os = "android")]
+    pub fn with_android_ordered_inference(mut self) -> Result<Self> {
+        android::admit(&self)?;
+        self.android_ordered = true;
+        Ok(self)
+    }
+
+    #[cfg(target_os = "android")]
+    pub fn with_android_vector_math(mut self) -> Result<Self> {
+        android::admit(&self)?;
+        self.android_vector = true;
+        Ok(self)
+    }
+
+    #[cfg(target_os = "android")]
+    pub fn with_android_avx2_oracle(mut self) -> Result<Self> {
+        android::admit(&self)?;
+        self.android_avx2_oracle = true;
+        Ok(self)
+    }
+
+    pub(crate) fn android_vector_math(&self) -> bool {
+        #[cfg(target_os = "android")]
+        return self.android_vector;
+        #[cfg(not(target_os = "android"))]
+        false
+    }
+
+    pub(crate) fn android_avx2_oracle(&self) -> bool {
+        #[cfg(target_os = "android")]
+        return self.android_avx2_oracle;
+        #[cfg(not(target_os = "android"))]
+        false
+    }
+
+    pub(crate) fn ordered_inference(&self) -> bool {
+        #[cfg(target_os = "android")]
+        return self.android_ordered && self.forward_only;
+        #[cfg(not(target_os = "android"))]
+        false
+    }
+
+    /// Return a handle to the same logical Vulkan device marked inference-only.
+    ///
+    /// Graph constructors and operators use this marker to omit gradient,
+    /// optimizer-moment and training readback allocations that only a training
+    /// graph can consume. The marker is carried by the handle, not the shared
+    /// device state, so a training graph keeps its own training-capable handle.
+    /// An inference-only handle must not be passed to a training entry point.
+    pub fn into_forward_only(mut self) -> Self {
+        self.forward_only = true;
+        self
+    }
+
+    pub(crate) fn forward_only(&self) -> bool { self.forward_only }
+
     pub fn new() -> Result<Self> {
         Self::new_selected(None)
     }
@@ -1557,6 +2406,7 @@ impl VulkanDevice {
                     return Err(anyhow!("creating Vulkan device-group command pool: {err:?}"));
                 }
             };
+            crate::profile::record_command_pool(true);
 
             let member_names = group_devices
                 .iter()
@@ -1572,6 +2422,16 @@ impl VulkanDevice {
                 .position(|candidate| *candidate == primary_physical_device)
                 .context("Vulkan device-group primary disappeared from physical-device enumeration")?;
             let logical_name = format!("device-group[{}]", member_names.join(" | "));
+            let primary_properties =
+                unsafe { instance.get_physical_device_properties(primary_physical_device) };
+            let watchdog_submission_policy = WatchdogSubmissionPolicy::from_environment(
+                WatchdogPlatform::current(),
+                primary_properties.vendor_id,
+                primary_properties.device_id,
+                0,
+            );
+            let (reusable_buffer_pool_max_entries, reusable_buffer_pool_max_bytes) =
+                reusable_buffer_pool_limits();
             let inner = Arc::new(DeviceInner {
                 _entry: entry,
                 instance: instance.clone(),
@@ -1585,8 +2445,9 @@ impl VulkanDevice {
                 command_pool_lock: Mutex::new(()),
                 host_memory_map_lock: Mutex::new(()),
                 command_buffer_ring: Mutex::new(CommandBufferRing::default()),
+                deferred_pipeline_submissions: Mutex::new(VecDeque::new()),
                 submission_resource_arena: Mutex::new(TimelineSubmissionResourceArena::default()),
-                recyclable_buffer_timeline_uses: Mutex::new(HashMap::new()),
+                buffer_timeline_uses: Mutex::new(HashMap::new()),
                 scratch_lease_timeline_uses: Mutex::new(HashMap::new()),
                 scratch_buffer_arena: Mutex::new(ScratchBufferArena::default()),
                 submission_timelines: (0..queue_lane_count)
@@ -1598,14 +2459,27 @@ impl VulkanDevice {
                 submission_timeline_enabled: timeline_semaphore_enabled,
                 scheduler_kernel_timestamp_collection_enabled: AtomicBool::new(false),
                 watchdog_slice_dispatch_budget_hint: AtomicUsize::new(0),
+                watchdog_submission_policy,
+                deferred_pipeline_peak: AtomicUsize::new(0),
                 pending_clears: Mutex::new(PendingClears::default()),
                 pending_clear_count: AtomicUsize::new(0),
                 kernel_timestamp_profile_samples: AtomicU64::new(0),
                 kernel_timestamp_profile_dispatches: AtomicU64::new(0),
                 kernel_timestamp_profile_gpu_ns_total: AtomicU64::new(0),
                 submissions: AtomicU64::new(0),
+                timeline_completion_submissions: AtomicU64::new(0),
+                fence_completion_submissions: AtomicU64::new(0),
+                timeline_wait_calls: AtomicU64::new(0),
+                fence_wait_calls: AtomicU64::new(0),
+                deferred_wait_completions: AtomicU64::new(0),
+                #[cfg(test)]
+                force_fence_completion: AtomicBool::new(false),
+                #[cfg(any(test, feature = "diagnostics"))]
+                submission_fault: Mutex::new(None),
                 layout_interner: Mutex::new(LayoutInterner::default()),
                 memory_allocator: Mutex::new(MemorySuballocator::default()),
+                reusable_buffer_pool_max_entries,
+                reusable_buffer_pool_max_bytes,
                 physical_device_index: primary_global_index,
                 name: logical_name,
                 device_group_physical_device_count: group_devices.len() as u32,
@@ -1624,6 +2498,8 @@ impl VulkanDevice {
                 // feature/extension sets of every physical member explicitly.
                 mixed_precision_capabilities: VulkanMixedPrecisionCapabilities::default(),
                 device_lost: AtomicBool::new(false),
+                #[cfg(any(test, feature = "diagnostics"))]
+                simulated_device_lost: AtomicBool::new(false),
             });
 
             let views = requested
@@ -1660,6 +2536,13 @@ impl VulkanDevice {
                             inner: Arc::clone(&inner),
                             physical_device,
                             physical_device_index,
+                            forward_only: false,
+                            #[cfg(target_os = "android")]
+                            android_ordered: false,
+                            #[cfg(target_os = "android")]
+                            android_vector: false,
+                            #[cfg(target_os = "android")]
+                            android_avx2_oracle: false,
                             device_group_local_index: local_index,
                             device_mask: 1u32 << local_index,
                             queue_index: (local_index as usize) % inner.queues.len(),
@@ -2047,6 +2930,7 @@ impl VulkanDevice {
                 return Err(anyhow!("creating Vulkan command pool: {err:?}"));
             }
         };
+        crate::profile::record_command_pool(true);
 
         let name: Arc<str> = Arc::from(name);
         let properties = unsafe { instance.get_physical_device_properties(physical_device) };
@@ -2060,6 +2944,14 @@ impl VulkanDevice {
         } else {
             Arc::clone(&name)
         };
+        let watchdog_submission_policy = WatchdogSubmissionPolicy::from_environment(
+            WatchdogPlatform::current(),
+            properties.vendor_id,
+            properties.device_id,
+            0,
+        );
+        let (reusable_buffer_pool_max_entries, reusable_buffer_pool_max_bytes) =
+            reusable_buffer_pool_limits();
         let inner = Arc::new(DeviceInner {
             _entry: entry,
             instance,
@@ -2073,8 +2965,9 @@ impl VulkanDevice {
             command_pool_lock: Mutex::new(()),
             host_memory_map_lock: Mutex::new(()),
             command_buffer_ring: Mutex::new(CommandBufferRing::default()),
+            deferred_pipeline_submissions: Mutex::new(VecDeque::new()),
             submission_resource_arena: Mutex::new(TimelineSubmissionResourceArena::default()),
-            recyclable_buffer_timeline_uses: Mutex::new(HashMap::new()),
+            buffer_timeline_uses: Mutex::new(HashMap::new()),
             scratch_lease_timeline_uses: Mutex::new(HashMap::new()),
             scratch_buffer_arena: Mutex::new(ScratchBufferArena::default()),
             submission_timelines: vec![Mutex::new(None)],
@@ -2082,14 +2975,27 @@ impl VulkanDevice {
             submission_timeline_enabled: timeline_semaphore_enabled,
             scheduler_kernel_timestamp_collection_enabled: AtomicBool::new(false),
             watchdog_slice_dispatch_budget_hint: AtomicUsize::new(0),
+            watchdog_submission_policy,
+            deferred_pipeline_peak: AtomicUsize::new(0),
             pending_clears: Mutex::new(PendingClears::default()),
             pending_clear_count: AtomicUsize::new(0),
             kernel_timestamp_profile_samples: AtomicU64::new(0),
             kernel_timestamp_profile_dispatches: AtomicU64::new(0),
             kernel_timestamp_profile_gpu_ns_total: AtomicU64::new(0),
             submissions: AtomicU64::new(0),
+            timeline_completion_submissions: AtomicU64::new(0),
+            fence_completion_submissions: AtomicU64::new(0),
+            timeline_wait_calls: AtomicU64::new(0),
+            fence_wait_calls: AtomicU64::new(0),
+            deferred_wait_completions: AtomicU64::new(0),
+            #[cfg(test)]
+            force_fence_completion: AtomicBool::new(false),
+            #[cfg(any(test, feature = "diagnostics"))]
+            submission_fault: Mutex::new(None),
             layout_interner: Mutex::new(LayoutInterner::default()),
             memory_allocator: Mutex::new(MemorySuballocator::default()),
+            reusable_buffer_pool_max_entries,
+            reusable_buffer_pool_max_bytes,
             physical_device_index,
             name: name.to_string(),
             device_group_physical_device_count: 1,
@@ -2100,11 +3006,20 @@ impl VulkanDevice {
             mixed_precision_capabilities,
             wmma_capabilities,
             device_lost: AtomicBool::new(false),
+            #[cfg(any(test, feature = "diagnostics"))]
+            simulated_device_lost: AtomicBool::new(false),
         });
         Ok(Self {
             inner,
             physical_device,
             physical_device_index,
+            forward_only: false,
+            #[cfg(target_os = "android")]
+            android_ordered: false,
+            #[cfg(target_os = "android")]
+            android_vector: false,
+            #[cfg(target_os = "android")]
+            android_avx2_oracle: false,
             device_group_local_index: 0,
             device_mask: 1,
             queue_index: 0,
@@ -2329,8 +3244,17 @@ impl VulkanDevice {
     /// The flag is sticky: once Vulkan reports it, no later submission can be
     /// trusted. Callers that would otherwise degrade gracefully must treat it
     /// as fatal rather than as a recoverable optimisation failure.
-    pub(crate) fn is_device_lost(&self) -> bool {
-        self.inner.device_lost.load(std::sync::atomic::Ordering::Acquire)
+    pub fn is_device_lost(&self) -> bool {
+        self.inner.terminal_device_unavailable()
+    }
+
+    /// True only when the terminal state came from the checks-only simulation,
+    /// never from a driver-reported `VK_ERROR_DEVICE_LOST`.
+    #[cfg(any(test, feature = "diagnostics"))]
+    pub fn device_loss_is_simulated(&self) -> bool {
+        self.inner
+            .simulated_device_lost
+            .load(std::sync::atomic::Ordering::Acquire)
     }
 
     pub fn is_multi_physical_device_logical_device(&self) -> bool {
@@ -2590,6 +3514,8 @@ impl VulkanDevice {
     }
 
     pub(crate) fn supports_compute_subgroup_arithmetic(&self) -> bool {
+        // Android reports physical capabilities separately. No subgroup shapes qualified yet.
+        if cfg!(target_os = "android") { return false; }
         let caps = self.subgroup_capabilities();
         caps.subgroup_size > 0
             && caps.compute_supported
@@ -2598,6 +3524,8 @@ impl VulkanDevice {
     }
 
     pub(crate) fn supports_compute_subgroup_clustered_arithmetic(&self) -> bool {
+        // Android reports physical capabilities separately. No subgroup shapes qualified yet.
+        if cfg!(target_os = "android") { return false; }
         let caps = self.subgroup_capabilities();
         caps.subgroup_size >= 4
             && caps.compute_supported
@@ -2607,6 +3535,8 @@ impl VulkanDevice {
     }
 
     pub(crate) fn supports_compute_subgroup_shuffle(&self) -> bool {
+        // Android reports physical capabilities separately. No subgroup shapes qualified yet.
+        if cfg!(target_os = "android") { return false; }
         let caps = self.subgroup_capabilities();
         caps.subgroup_size >= 2
             && caps.compute_supported
@@ -2675,27 +3605,156 @@ impl VulkanDevice {
 
     /// Snapshot the allocator state used by Hierarchos storage buffers.
     ///
-    /// `reserved_bytes` is the amount of Vulkan device memory currently held
-    /// by pooled blocks, while `live_buffer_bytes` is the logical size of live
-    /// storage buffers. The difference is reusable arena slack rather than a
-    /// second copy of model tensors.
+    /// Completed submission resources are reaped before the snapshot, so a
+    /// release followed by this call reports the released state. The legacy
+    /// fields keep their established meaning: `live_buffer_bytes` is the
+    /// requested byte size of every buffer currently allocated in the
+    /// suballocator (live application buffers, reusable pool entries, pending
+    /// retirements and scratch slab capacity), while `reserved_bytes` is the
+    /// backing block capacity. The accounting fields split those categories;
+    /// see [`VulkanMemoryStats`].
     pub fn memory_stats(&self) -> Result<VulkanMemoryStats> {
-        let properties = unsafe {
-            self.inner
-                .instance
-                .get_physical_device_properties(self.physical_device)
-        };
+        let _ = self.inner.reap_completed_submission_resources()?;
+        self.memory_accounting()
+    }
+
+    /// Passive authoritative memory-accounting snapshot.
+    ///
+    /// Unlike [`Self::memory_stats`], this does not reap completed submission
+    /// resources or trim reusable caches. Queued resources whose timeline wait
+    /// is already satisfied are reported in `completed_unreaped_bytes` without
+    /// changing device state. Every category is derived from the actual owner
+    /// of that memory: the suballocator (backing blocks, logical live buffers,
+    /// dedicated allocations), the submission-resource arena (reusable pool,
+    /// in-flight and pending retirement) and the scratch arena (slab capacity).
+    pub fn memory_accounting(&self) -> Result<VulkanMemoryStats> {
+        // Coherent snapshot: hold the submission-resource arena, the
+        // scratch-buffer arena and the memory allocator locks together in the
+        // same order used by `capture_at_drop` and `submission_arena_stats`
+        // (arena -> scratch -> allocator). No allocation, release, retirement,
+        // pool recycle or trim can interleave between the three reads, so every
+        // category comes from one consistent device state. These locks are
+        // never taken in the reverse order on the hot recording path, and a
+        // snapshot is a host observation, never a submission-path operation.
+        let arena = self
+            .inner
+            .submission_resource_arena
+            .lock()
+            .map_err(|_| anyhow!("Vulkan submission-resource arena lock was poisoned"))?;
+        let scratch = self
+            .inner
+            .scratch_buffer_arena
+            .lock()
+            .map_err(|_| anyhow!("Vulkan scratch-buffer arena lock was poisoned"))?;
         let allocator = self
             .inner
             .memory_allocator
             .lock()
             .map_err(|_| anyhow!("Vulkan memory allocator lock was poisoned"))?;
-        Ok(allocator.stats(properties.limits.max_memory_allocation_count))
+        let pending_retirement_bytes = arena
+            .in_flight_buffer_allocations
+            .iter()
+            .chain(arena.in_flight_bound_buffer_allocations.iter())
+            .map(|retirement| retirement.allocation.size_bytes)
+            .fold(0usize, usize::saturating_add);
+        let upload_bytes = arena
+            .in_flight
+            .iter()
+            .flat_map(|submission| submission.local_upload_allocations.iter())
+            .map(|allocation| allocation.size_bytes)
+            .fold(0usize, usize::saturating_add);
+        let completed_unreaped_bytes = self.completed_unreaped_buffer_bytes(&arena)?;
+        let scratch_slab_capacity_bytes = scratch.stats().1;
+        let properties = unsafe {
+            self.inner
+                .instance
+                .get_physical_device_properties(self.physical_device)
+        };
+        Ok(allocator.stats(
+            properties.limits.max_memory_allocation_count,
+            MemoryAccountingView {
+                reusable_pool_bytes: arena.reusable_buffer_retained_bytes,
+                in_flight_bytes: pending_retirement_bytes.saturating_add(upload_bytes),
+                pending_retirement_bytes,
+                scratch_slab_capacity_bytes,
+                completed_unreaped_bytes,
+            },
+        ))
+    }
+
+    /// Bytes of queued retirements whose timeline wait points are already
+    /// satisfied but which were not reaped before this passive snapshot.
+    fn completed_unreaped_buffer_bytes(
+        &self,
+        arena: &TimelineSubmissionResourceArena,
+    ) -> Result<usize> {
+        let mut observed = HashMap::<u64, u64>::new();
+        let mut completed = 0usize;
+        for retirement in arena
+            .in_flight_buffer_allocations
+            .iter()
+            .chain(arena.in_flight_bound_buffer_allocations.iter())
+        {
+            let mut ready = true;
+            for point in &retirement.waits {
+                let key = point.semaphore.as_raw();
+                let value = match observed.get(&key) {
+                    Some(value) => *value,
+                    None => {
+                        let value = self
+                            .inner
+                            .submission_timeline_counter_value(point.semaphore)?;
+                        observed.insert(key, value);
+                        value
+                    }
+                };
+                if value < point.value {
+                    ready = false;
+                    break;
+                }
+            }
+            if ready {
+                completed = completed.saturating_add(retirement.allocation.size_bytes);
+            }
+        }
+        for submission in &arena.in_flight {
+            let key = submission.semaphore.as_raw();
+            let value = match observed.get(&key) {
+                Some(value) => *value,
+                None => {
+                    let value = self
+                        .inner
+                        .submission_timeline_counter_value(submission.semaphore)?;
+                    observed.insert(key, value);
+                    value
+                }
+            };
+            if value >= submission.value {
+                for allocation in &submission.local_upload_allocations {
+                    completed = completed.saturating_add(allocation.size_bytes);
+                }
+            }
+        }
+        Ok(completed)
     }
 
     /// Snapshot the device-owned transient submission scheduler. Unlike
     /// `memory_stats`, these counters describe command/descriptor/buffer reuse
     /// after queue timeline epochs retire rather than persistent model storage.
+    /// Report which queue-completion synchronization route this device selects
+    /// for new submissions: `"timeline"` or the genuine fence-backed `"fence"`
+    /// route. Diagnostic evidence records the actual selection.
+    pub fn submission_completion_route(&self) -> &'static str {
+        self.inner.submission_completion_route_label()
+    }
+
+    /// Terminal device state: true after a real `VK_ERROR_DEVICE_LOST` report
+    /// or a checks-only simulated terminal device loss. Ordinary production
+    /// builds have no simulation path and only a driver report sets this.
+    pub fn device_is_lost(&self) -> bool {
+        self.is_device_lost()
+    }
+
     pub fn submission_arena_stats(&self) -> Result<VulkanSubmissionArenaStats> {
         let _ = self.inner.reap_completed_submission_resources()?;
         let arena = self
@@ -2703,15 +3762,7 @@ impl VulkanDevice {
             .submission_resource_arena
             .lock()
             .map_err(|_| anyhow!("Vulkan submission-resource arena lock was poisoned"))?;
-        let reusable_buffer_bytes =
-            arena
-                .reusable_buffer_allocations
-                .iter()
-                .try_fold(0usize, |total, allocation| {
-                    total
-                        .checked_add(allocation.size_bytes)
-                        .context("Vulkan reusable-buffer byte count overflow")
-                })?;
+        let reusable_buffer_bytes = arena.reusable_buffer_retained_bytes;
         let scratch = self
             .inner
             .scratch_buffer_arena
@@ -2734,7 +3785,17 @@ impl VulkanDevice {
         Ok(VulkanSubmissionArenaStats {
             in_flight_submissions: arena.in_flight.len(),
             in_flight_buffer_allocations: arena.in_flight_buffer_allocations.len(),
+            in_flight_bound_buffer_allocations: arena.in_flight_bound_buffer_allocations.len(),
             in_flight_scratch_leases: arena.in_flight_scratch_leases.len(),
+            in_flight_submissions_peak: arena.in_flight_submissions_peak,
+            in_flight_buffer_allocations_peak: arena.in_flight_buffer_allocations_peak,
+            in_flight_bound_buffer_allocations_peak: arena
+                .in_flight_bound_buffer_allocations_peak,
+            in_flight_scratch_leases_peak: arena.in_flight_scratch_leases_peak,
+            deferred_pipeline_peak: self
+                .inner
+                .deferred_pipeline_peak
+                .load(Ordering::Relaxed),
             timeline_reaped_submissions: arena.timeline_reaped,
             timeline_retirement_latency_ns_total: arena.timeline_retirement_latency_ns_total,
             timeline_retirement_latency_ns_max: arena.timeline_retirement_latency_ns_max,
@@ -2762,11 +3823,18 @@ impl VulkanDevice {
             timeline_reaped_buffer_allocations: arena.buffer_timeline_reaped,
             timeline_reaped_scratch_leases: arena.scratch_timeline_reaped,
             reusable_descriptor_pool_count: arena.reusable_descriptor_pools.len(),
+            reusable_descriptor_pools_peak: arena.reusable_descriptor_pools_peak,
             descriptor_pool_allocated: arena.descriptor_pool_allocated,
             descriptor_pool_reused: arena.descriptor_pool_reused,
+            descriptor_pool_resets: arena.descriptor_pool_resets,
             reusable_buffer_count: arena.reusable_buffer_allocations.len(),
             reusable_buffer_bytes,
+            reusable_buffer_max_entries: self.inner.reusable_buffer_pool_max_entries,
+            reusable_buffer_max_bytes: self.inner.reusable_buffer_pool_max_bytes,
+            reusable_buffer_evictions: arena.reusable_buffer_evictions,
+            reusable_buffer_trimmed: arena.reusable_buffer_trimmed,
             buffer_allocation_reused: arena.buffer_allocation_reused,
+            buffer_allocation_reuse_misses: arena.buffer_allocation_reuse_misses,
             scratch_slab_count,
             scratch_slab_capacity_bytes,
             scratch_slab_free_bytes,
@@ -2778,6 +3846,20 @@ impl VulkanDevice {
             command_buffer_allocated: ring.allocated,
             command_buffer_reused: ring.reused,
             command_buffer_timeline_reaped: ring.timeline_reaped,
+            timeline_completion_submissions: self
+                .inner
+                .timeline_completion_submissions
+                .load(Ordering::Acquire),
+            fence_completion_submissions: self
+                .inner
+                .fence_completion_submissions
+                .load(Ordering::Acquire),
+            timeline_wait_calls: self.inner.timeline_wait_calls.load(Ordering::Acquire),
+            fence_wait_calls: self.inner.fence_wait_calls.load(Ordering::Acquire),
+            deferred_wait_completions: self
+                .inner
+                .deferred_wait_completions
+                .load(Ordering::Acquire),
         })
     }
 
@@ -2791,6 +3873,13 @@ impl VulkanDevice {
     /// as a conservative usage floor. The fallback is intentionally marked by
     /// `budget_extension_supported == false` so callers can distinguish an OS-
     /// aware budget from a heap-size estimate.
+    /// Release every pooled buffer allocation retained for reuse. Retained
+    /// allocations have already retired from the GPU timeline. Returns the
+    /// number of allocations released.
+    pub fn trim_reusable_buffer_pool(&self) -> usize {
+        self.inner.trim_reusable_buffer_pool_locked()
+    }
+
     pub fn memory_budget(&self) -> Result<VulkanMemoryBudget> {
         let extension_properties = unsafe {
             self.inner
@@ -2903,6 +3992,42 @@ pub struct VulkanMemoryStats {
     pub buffer_allocations_total: u64,
     /// Suballocated storage buffers released since device construction.
     pub buffer_frees_total: u64,
+    /// Requested bytes of live application-owned storage buffers whose host
+    /// views are alive. Excludes reusable-pool entries, pending retirements
+    /// and scratch slab capacity; includes dedicated allocations. Aliased
+    /// views (`GpuBuffer` clones) share one allocation and count once.
+    pub logical_live_buffer_bytes: usize,
+    /// Requested bytes of detached buffer allocations retained in the bounded
+    /// reusable buffer pool. This memory is already released logically and is
+    /// reclaimable safely with `trim_reusable_buffer_pool`.
+    pub reusable_pool_bytes: usize,
+    /// Requested bytes of detached buffer allocations still referenced by
+    /// incomplete GPU submissions: pending retirements plus submission-local
+    /// upload allocations. Includes `pending_retirement_bytes`.
+    pub in_flight_bytes: usize,
+    /// Requested bytes of buffers whose last host view dropped while GPU work
+    /// still referenced them and which wait on timeline completion before they
+    /// can be recycled or released. Subset of `in_flight_bytes`.
+    pub pending_retirement_bytes: usize,
+    /// Committed device memory: suballocator backing blocks plus dedicated
+    /// allocations.
+    pub committed_allocation_bytes: usize,
+    /// Capacity reserved by suballocator backing blocks, including scratch
+    /// slab capacity and the backing blocks of pooled allocations.
+    pub reserved_capacity_bytes: usize,
+    /// Highest simultaneous `logical_live_buffer_bytes` observed.
+    pub peak_logical_live_buffer_bytes: usize,
+    /// Highest simultaneous `committed_allocation_bytes` observed.
+    pub peak_committed_allocation_bytes: usize,
+    /// Bytes held by dedicated (non-suballocated) Vulkan allocations.
+    pub dedicated_allocation_bytes: usize,
+    /// Capacity of scratch buffer slabs; included in `reserved_capacity_bytes`
+    /// and excluded from `logical_live_buffer_bytes` to avoid double counting.
+    pub scratch_slab_capacity_bytes: usize,
+    /// Bytes queued for retirement whose timeline wait is already satisfied
+    /// but which were not reaped before this snapshot. Always zero after
+    /// `memory_stats()`; the passive `memory_accounting()` can report it.
+    pub completed_unreaped_bytes: usize,
 }
 
 /// Diagnostic view of the deferred zero-fill list. See [`GpuBuffer::zeros_f32`].
@@ -2924,7 +4049,13 @@ pub struct VulkanPendingClearStats {
 pub struct VulkanSubmissionArenaStats {
     pub in_flight_submissions: usize,
     pub in_flight_buffer_allocations: usize,
+    pub in_flight_bound_buffer_allocations: usize,
     pub in_flight_scratch_leases: usize,
+    pub in_flight_submissions_peak: usize,
+    pub in_flight_buffer_allocations_peak: usize,
+    pub in_flight_bound_buffer_allocations_peak: usize,
+    pub in_flight_scratch_leases_peak: usize,
+    pub deferred_pipeline_peak: usize,
     pub timeline_reaped_submissions: u64,
     /// Sum of host-observed submit-to-timeline-retirement latency for completed
     /// asynchronous command buffers. This includes device execution, queue
@@ -2949,11 +4080,18 @@ pub struct VulkanSubmissionArenaStats {
     pub timeline_reaped_buffer_allocations: u64,
     pub timeline_reaped_scratch_leases: u64,
     pub reusable_descriptor_pool_count: usize,
+    pub reusable_descriptor_pools_peak: usize,
     pub descriptor_pool_allocated: u64,
     pub descriptor_pool_reused: u64,
+    pub descriptor_pool_resets: u64,
     pub reusable_buffer_count: usize,
     pub reusable_buffer_bytes: usize,
+    pub reusable_buffer_max_entries: usize,
+    pub reusable_buffer_max_bytes: usize,
+    pub reusable_buffer_evictions: u64,
+    pub reusable_buffer_trimmed: u64,
     pub buffer_allocation_reused: u64,
+    pub buffer_allocation_reuse_misses: u64,
     pub scratch_slab_count: usize,
     pub scratch_slab_capacity_bytes: usize,
     pub scratch_slab_free_bytes: usize,
@@ -2965,6 +4103,16 @@ pub struct VulkanSubmissionArenaStats {
     pub command_buffer_allocated: u64,
     pub command_buffer_reused: u64,
     pub command_buffer_timeline_reaped: u64,
+    /// Queue submissions completed through the timeline route.
+    pub timeline_completion_submissions: u64,
+    /// Queue submissions completed through the genuine fence-backed path.
+    pub fence_completion_submissions: u64,
+    /// Host waits performed on the timeline completion route.
+    pub timeline_wait_calls: u64,
+    /// Host waits performed on the genuine fence-backed route.
+    pub fence_wait_calls: u64,
+    /// Deferred pipeline slices whose timeline wait succeeded.
+    pub deferred_wait_completions: u64,
 }
 
 /// Per-heap memory telemetry used to construct the aggregate Vulkan working-set
@@ -3231,6 +4379,9 @@ unsafe fn select_physical_device(
 
 const DEFAULT_MEMORY_BLOCK_BYTES: usize = 16 * 1024 * 1024;
 const DEFAULT_SCRATCH_SLAB_BYTES: usize = 16 * 1024 * 1024;
+/// Default retention bounds for the reusable host-visible buffer pool.
+const DEFAULT_REUSABLE_BUFFER_MAX_ENTRIES: usize = 64;
+const DEFAULT_REUSABLE_BUFFER_MAX_BYTES: usize = 64 * 1024 * 1024;
 const SCRATCH_SLAB_MIN_ALIGNMENT: usize = 16;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -3387,6 +4538,15 @@ struct MemoryLease {
     span_bytes: usize,
 }
 
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+struct MemoryAccountingView {
+    reusable_pool_bytes: usize,
+    in_flight_bytes: usize,
+    pending_retirement_bytes: usize,
+    scratch_slab_capacity_bytes: usize,
+    completed_unreaped_bytes: usize,
+}
+
 #[derive(Default)]
 struct MemorySuballocator {
     blocks: Vec<MemoryBlock>,
@@ -3397,6 +4557,16 @@ struct MemorySuballocator {
     reserved_bytes: usize,
     buffer_allocations: u64,
     buffer_frees: u64,
+    /// Requested bytes of live application-owned buffers with a live host
+    /// view (suballocated and dedicated). Scratch leases are excluded because
+    /// their slab capacity is reported separately. Maintained on every view
+    /// creation and release, not derived from snapshots.
+    logical_live_buffer_bytes: usize,
+    peak_logical_live_buffer_bytes: usize,
+    /// Actual memory held by dedicated allocations (not suballocated).
+    dedicated_allocation_bytes: usize,
+    dedicated_allocation_count: usize,
+    peak_committed_allocation_bytes: usize,
 }
 
 impl MemorySuballocator {
@@ -3483,6 +4653,7 @@ impl MemorySuballocator {
             .reserved_bytes
             .checked_add(actual_block_bytes)
             .context("Vulkan reserved-memory byte count overflow")?;
+        self.refresh_committed_peak();
         self.note_live_allocation(requested_bytes)?;
         self.blocks.push(block);
         Ok(MemoryLease {
@@ -3536,6 +4707,40 @@ impl MemorySuballocator {
         }
     }
 
+    fn note_logical_alloc(&mut self, bytes: usize) {
+        self.logical_live_buffer_bytes = self.logical_live_buffer_bytes.saturating_add(bytes);
+        self.peak_logical_live_buffer_bytes = self
+            .peak_logical_live_buffer_bytes
+            .max(self.logical_live_buffer_bytes);
+    }
+
+    fn note_logical_release(&mut self, bytes: usize) {
+        self.logical_live_buffer_bytes = self.logical_live_buffer_bytes.saturating_sub(bytes);
+    }
+
+    fn note_dedicated_alloc(&mut self, span_bytes: usize) {
+        self.dedicated_allocation_count = self.dedicated_allocation_count.saturating_add(1);
+        self.dedicated_allocation_bytes = self
+            .dedicated_allocation_bytes
+            .saturating_add(span_bytes);
+        self.refresh_committed_peak();
+    }
+
+    fn note_dedicated_free(&mut self, span_bytes: usize) {
+        self.dedicated_allocation_count = self.dedicated_allocation_count.saturating_sub(1);
+        self.dedicated_allocation_bytes = self
+            .dedicated_allocation_bytes
+            .saturating_sub(span_bytes);
+    }
+
+    fn refresh_committed_peak(&mut self) {
+        let committed = self
+            .reserved_bytes
+            .saturating_add(self.dedicated_allocation_bytes);
+        self.peak_committed_allocation_bytes =
+            self.peak_committed_allocation_bytes.max(committed);
+    }
+
     fn note_live_allocation(&mut self, requested_bytes: usize) -> Result<()> {
         self.live_buffer_count = self
             .live_buffer_count
@@ -3551,7 +4756,7 @@ impl MemorySuballocator {
         Ok(())
     }
 
-    fn stats(&self, max_driver_allocation_count: u32) -> VulkanMemoryStats {
+    fn stats(&self, max_driver_allocation_count: u32, view: MemoryAccountingView) -> VulkanMemoryStats {
         VulkanMemoryStats {
             live_buffer_count: self.live_buffer_count,
             live_buffer_bytes: self.live_buffer_bytes,
@@ -3562,6 +4767,19 @@ impl MemorySuballocator {
             max_driver_allocation_count,
             buffer_allocations_total: self.buffer_allocations,
             buffer_frees_total: self.buffer_frees,
+            logical_live_buffer_bytes: self.logical_live_buffer_bytes,
+            reusable_pool_bytes: view.reusable_pool_bytes,
+            in_flight_bytes: view.in_flight_bytes,
+            pending_retirement_bytes: view.pending_retirement_bytes,
+            committed_allocation_bytes: self
+                .reserved_bytes
+                .saturating_add(self.dedicated_allocation_bytes),
+            reserved_capacity_bytes: self.reserved_bytes,
+            peak_logical_live_buffer_bytes: self.peak_logical_live_buffer_bytes,
+            peak_committed_allocation_bytes: self.peak_committed_allocation_bytes,
+            dedicated_allocation_bytes: self.dedicated_allocation_bytes,
+            scratch_slab_capacity_bytes: view.scratch_slab_capacity_bytes,
+            completed_unreaped_bytes: view.completed_unreaped_bytes,
         }
     }
 
@@ -3572,7 +4790,37 @@ impl MemorySuballocator {
         self.live_buffer_count = 0;
         self.live_buffer_bytes = 0;
         self.reserved_bytes = 0;
+        self.logical_live_buffer_bytes = 0;
+        self.dedicated_allocation_bytes = 0;
+        self.dedicated_allocation_count = 0;
     }
+}
+
+/// Explicit bounds for the reusable buffer-allocation pool. Retention is
+/// bounded both by entry count and by bytes so pooling cannot grow resident
+/// memory without limit. `0` disables retention: every retired allocation is
+/// released immediately. `HIERARCHOS_VULKAN_BUFFER_POOL_ENTRIES` accepts
+/// `0..=4096` and `HIERARCHOS_VULKAN_BUFFER_POOL_MIB` accepts `0..=1024`;
+/// unparsable or out-of-range values fall back to the defaults so an
+/// environment value can never request an unbounded pool. The bounds are
+/// parsed once when a device is created, not on every recycle.
+fn parse_reusable_buffer_pool_limits(entries: Option<&str>, mib: Option<&str>) -> (usize, usize) {
+    let entries = entries
+        .and_then(|value| value.trim().parse::<usize>().ok())
+        .filter(|&entries| entries <= 4096)
+        .unwrap_or(DEFAULT_REUSABLE_BUFFER_MAX_ENTRIES);
+    let bytes = mib
+        .and_then(|value| value.trim().parse::<usize>().ok())
+        .filter(|&mib| mib <= 1024)
+        .and_then(|mib| mib.checked_mul(1024 * 1024))
+        .unwrap_or(DEFAULT_REUSABLE_BUFFER_MAX_BYTES);
+    (entries, bytes)
+}
+
+fn reusable_buffer_pool_limits() -> (usize, usize) {
+    let entries = std::env::var("HIERARCHOS_VULKAN_BUFFER_POOL_ENTRIES").ok();
+    let mib = std::env::var("HIERARCHOS_VULKAN_BUFFER_POOL_MIB").ok();
+    parse_reusable_buffer_pool_limits(entries.as_deref(), mib.as_deref())
 }
 
 fn memory_block_bytes() -> usize {
@@ -3787,6 +5035,36 @@ struct GpuBufferAllocation {
 /// final view is dropped. This is the ownership primitive needed for tied
 /// parameters such as `lm_head.weight`, which are consumed by multiple graph
 /// branches but must retain one physical parameter identity.
+/// Only reachable below the graph's training gate or on standalone operators.
+/// The private forward-only handle cannot be obtained by standalone callers.
+/// Absent buffers have no allocation, region, descriptor or pending clear.
+pub(crate) struct ReverseBuffer(Option<GpuBuffer>);
+
+impl ReverseBuffer {
+    fn allocate(device: &VulkanDevice, make: impl FnOnce() -> Result<GpuBuffer>) -> Result<Self> {
+        Ok(Self((!device.forward_only()).then(make).transpose()?))
+    }
+    pub(crate) fn zeros_f32(device: &VulkanDevice, len: usize) -> Result<Self> {
+        Self::allocate(device, || GpuBuffer::zeros_f32(device, len))
+    }
+    pub(crate) fn zeros_host_f32(device: &VulkanDevice, len: usize) -> Result<Self> {
+        Self::allocate(device, || GpuBuffer::zeros_host_f32(device, len))
+    }
+    pub(crate) fn zeros_u32(device: &VulkanDevice, len: usize) -> Result<Self> {
+        Self::allocate(device, || GpuBuffer::zeros_u32(device, len))
+    }
+    pub(crate) fn from_u32(device: &VulkanDevice, values: &[u32]) -> Result<Self> {
+        Self::allocate(device, || GpuBuffer::from_u32(device, values))
+    }
+}
+
+impl std::ops::Deref for ReverseBuffer {
+    type Target = GpuBuffer;
+    fn deref(&self) -> &GpuBuffer {
+        self.0.as_ref().expect("missing internal training capability")
+    }
+}
+
 #[derive(Clone)]
 pub struct GpuBuffer {
     allocation: Arc<GpuBufferAllocation>,
@@ -3816,6 +5094,11 @@ impl GpuBuffer {
             panic!("local Vulkan upload chunk unexpectedly has shared ownership")
         });
         let allocation = std::mem::ManuallyDrop::new(allocation);
+        if allocation.scratch_lease.is_none() {
+            if let Ok(mut allocator) = allocation.inner.memory_allocator.lock() {
+                allocator.note_logical_release(allocation.size_bytes);
+            }
+        }
         let detached = DetachedGpuBufferAllocation {
             buffer: allocation.buffer,
             memory: allocation.memory,
@@ -3899,6 +5182,12 @@ fn create_exportable_opaque_external_f32_buffer(
         return Err(anyhow!("binding exportable Vulkan memory: {err:?}"));
     }
 
+    let allocation_span_bytes = usize::try_from(requirements.size)
+        .context("exportable Vulkan allocation exceeds host usize range")?;
+    if let Ok(mut allocator) = device.inner.memory_allocator.lock() {
+        allocator.note_logical_alloc(size_bytes);
+        allocator.note_dedicated_alloc(allocation_span_bytes);
+    }
     Ok(GpuBuffer {
         allocation: Arc::new(GpuBufferAllocation {
             inner: Arc::clone(&device.inner),
@@ -3907,8 +5196,7 @@ fn create_exportable_opaque_external_f32_buffer(
             buffer_offset_bytes: 0,
             memory,
             memory_offset: 0,
-            allocation_span_bytes: usize::try_from(requirements.size)
-                .context("exportable Vulkan allocation exceeds host usize range")?,
+            allocation_span_bytes,
             size_bytes,
             memory_flags,
             dedicated_memory: true,
@@ -4112,6 +5400,12 @@ fn import_opaque_external_f32_buffer(
         return Err(anyhow!("binding imported opaque Vulkan memory: {err:?}"));
     }
 
+    let allocation_span_bytes = usize::try_from(requirements.size)
+        .context("imported Vulkan allocation exceeds host usize range")?;
+    if let Ok(mut allocator) = destination.inner.memory_allocator.lock() {
+        allocator.note_logical_alloc(size_bytes);
+        allocator.note_dedicated_alloc(allocation_span_bytes);
+    }
     Ok(GpuBuffer {
         allocation: Arc::new(GpuBufferAllocation {
             inner: Arc::clone(&destination.inner),
@@ -4120,8 +5414,7 @@ fn import_opaque_external_f32_buffer(
             buffer_offset_bytes: 0,
             memory,
             memory_offset: 0,
-            allocation_span_bytes: usize::try_from(requirements.size)
-                .context("imported Vulkan allocation exceeds host usize range")?,
+            allocation_span_bytes,
             size_bytes,
             memory_flags,
             dedicated_memory: true,
@@ -4213,10 +5506,12 @@ impl GpuBuffer {
         )
     }
 
+    #[cfg_attr(all(target_os = "android", debug_assertions), track_caller)]
     pub fn zeros_f32(device: &VulkanDevice, len: usize) -> Result<Self> {
         Self::zeroed(device, len)
     }
 
+    #[cfg_attr(all(target_os = "android", debug_assertions), track_caller)]
     pub fn zeros_u32(device: &VulkanDevice, len: usize) -> Result<Self> {
         Self::zeroed(device, len)
     }
@@ -4230,6 +5525,7 @@ impl GpuBuffer {
     /// a staging copy plus fence wait per zero was the largest single source of
     /// host submission cost. Every path that reads the buffer back or overwrites
     /// it flushes or cancels the pending fill first.
+    #[cfg_attr(all(target_os = "android", debug_assertions), track_caller)]
     fn zeroed(device: &VulkanDevice, len: usize) -> Result<Self> {
         let size_bytes = len.checked_mul(4).context("buffer size overflow")?;
         let buffer = Self::new(device, size_bytes)?;
@@ -4302,6 +5598,7 @@ impl GpuBuffer {
         Ok(())
     }
 
+    #[cfg_attr(all(target_os = "android", debug_assertions), track_caller)]
     pub(crate) fn zeros_host_f32(device: &VulkanDevice, len: usize) -> Result<Self> {
         let size_bytes = len.checked_mul(4).context("buffer size overflow")?;
         let buffer = Self::new_host_visible(device, size_bytes)?;
@@ -4312,6 +5609,7 @@ impl GpuBuffer {
     /// Allocate a host-visible FP32 transport window without a temporary Rust
     /// heap payload. The cross-adapter streamer overwrites the active range only
     /// after the producer fence has completed.
+    #[cfg_attr(all(target_os = "android", debug_assertions), track_caller)]
     pub(crate) fn uninitialized_host_f32(device: &VulkanDevice, len: usize) -> Result<Self> {
         let size_bytes = len.checked_mul(4).context("buffer size overflow")?;
         Self::new_host_visible(device, size_bytes)
@@ -4475,6 +5773,12 @@ impl GpuBuffer {
             ));
         }
 
+        let allocation_span_bytes = usize::try_from(requirements.size)
+            .context("Vulkan device-group allocation exceeds host usize range")?;
+        if let Ok(mut allocator) = destination.inner.memory_allocator.lock() {
+            allocator.note_logical_alloc(size_bytes);
+            allocator.note_dedicated_alloc(allocation_span_bytes);
+        }
         Ok(Self {
             allocation: Arc::new(GpuBufferAllocation {
                 inner: Arc::clone(&destination.inner),
@@ -4483,8 +5787,7 @@ impl GpuBuffer {
                 buffer_offset_bytes: 0,
                 memory,
                 memory_offset: 0,
-                allocation_span_bytes: usize::try_from(requirements.size)
-                    .context("Vulkan device-group allocation exceeds host usize range")?,
+                allocation_span_bytes,
                 size_bytes,
                 memory_flags,
                 dedicated_memory: true,
@@ -4495,6 +5798,7 @@ impl GpuBuffer {
     }
 
     #[cfg_attr(test, track_caller)]
+    #[cfg_attr(all(target_os = "android", debug_assertions), track_caller)]
     pub fn from_f32(device: &VulkanDevice, values: &[f32]) -> Result<Self> {
         // Inside a recording session the upload joins the session's command
         // buffer instead of retiring it and waiting. Any later host read
@@ -4517,6 +5821,7 @@ impl GpuBuffer {
     }
 
     #[cfg_attr(test, track_caller)]
+    #[cfg_attr(all(target_os = "android", debug_assertions), track_caller)]
     pub fn from_u32(device: &VulkanDevice, values: &[u32]) -> Result<Self> {
         // Same session rule as `from_f32`: record the copy when the device is
         // already recording, so metadata uploads stop retiring the graph.
@@ -4558,6 +5863,7 @@ impl GpuBuffer {
         Ok(buffer)
     }
 
+    #[cfg_attr(all(target_os = "android", debug_assertions), track_caller)]
     pub(crate) fn from_f32_recorded(
         device: &VulkanDevice,
         commands: &mut ComputeBatch,
@@ -4578,6 +5884,7 @@ impl GpuBuffer {
     /// Immutable parameters admitted as a bounded group can share the batch's
     /// reusable host staging arena. Streamed tensors keep from_f32_recorded's
     /// exact-size staging and its existing release boundary.
+    #[cfg_attr(all(target_os = "android", debug_assertions), track_caller)]
     pub(crate) fn from_f32_in_upload_arena(
         device: &VulkanDevice,
         commands: &mut ComputeBatch,
@@ -4595,6 +5902,7 @@ impl GpuBuffer {
     /// Upload immutable stage metadata into the enclosing compute session.
     /// Staging preserves byte order without retiring earlier GPU work for a
     /// host write. Outside a session the owned batch still submits immediately.
+    #[cfg_attr(all(target_os = "android", debug_assertions), track_caller)]
     pub(crate) fn from_u32_scheduled(device: &VulkanDevice, values: &[u32]) -> Result<Self> {
         let buffer = Self::new(
             device,
@@ -4609,6 +5917,7 @@ impl GpuBuffer {
         Ok(buffer)
     }
 
+    #[cfg_attr(all(target_os = "android", debug_assertions), track_caller)]
     fn new(device: &VulkanDevice, size_bytes: usize) -> Result<Self> {
         Self::new_with_memory(
             device,
@@ -4618,6 +5927,7 @@ impl GpuBuffer {
         )
     }
 
+    #[cfg_attr(all(target_os = "android", debug_assertions), track_caller)]
     fn new_host_visible(device: &VulkanDevice, size_bytes: usize) -> Result<Self> {
         Self::new_with_memory(
             device,
@@ -4637,6 +5947,7 @@ impl GpuBuffer {
         )
     }
 
+    #[cfg_attr(all(target_os = "android", debug_assertions), track_caller)]
     fn new_with_memory(
         device: &VulkanDevice,
         size_bytes: usize,
@@ -4646,6 +5957,7 @@ impl GpuBuffer {
         Self::new_with_memory_policy(device, size_bytes, preferred, fallback, false)
     }
 
+    #[cfg_attr(all(target_os = "android", debug_assertions), track_caller)]
     fn new_with_memory_policy(
         device: &VulkanDevice,
         size_bytes: usize,
@@ -4656,11 +5968,16 @@ impl GpuBuffer {
         if size_bytes == 0 {
             bail!("Vulkan storage buffer size must be positive");
         }
+        crate::profile::record_buffer_request(size_bytes, recycle_on_drop);
         if recycle_on_drop {
             if let Some(allocation) = device
                 .inner
                 .acquire_recycled_buffer_allocation(size_bytes, preferred, fallback)?
             {
+                crate::profile::record_buffer_recycled(size_bytes);
+                if let Ok(mut allocator) = device.inner.memory_allocator.lock() {
+                    allocator.note_logical_alloc(allocation.size_bytes);
+                }
                 return Ok(Self {
                     allocation: Arc::new(GpuBufferAllocation {
                         inner: Arc::clone(&device.inner),
@@ -4689,6 +6006,7 @@ impl GpuBuffer {
             .sharing_mode(vk::SharingMode::EXCLUSIVE);
         let buffer = unsafe { device.inner.device.create_buffer(&buffer_info, None) }
             .map_err(|err| anyhow!("creating Vulkan storage buffer: {err:?}"))?;
+        crate::profile::record_vk_buffer(size_bytes);
         let requirements = unsafe { device.inner.device.get_buffer_memory_requirements(buffer) };
         let (memory_type_index, memory_flags) =
             find_memory_type_prefer(device, requirements.memory_type_bits, preferred, fallback)?;
@@ -4701,6 +6019,22 @@ impl GpuBuffer {
             .memory_allocator
             .lock()
             .map_err(|_| anyhow!("Vulkan memory allocator lock was poisoned"))?;
+        let profile_memory_before = if crate::profile::is_enabled() {
+            let stats = allocator.stats(
+                unsafe {
+                    device
+                        .inner
+                        .instance
+                        .get_physical_device_properties(device.physical_device)
+                }
+                .limits
+                .max_memory_allocation_count,
+                MemoryAccountingView::default(),
+            );
+            Some((stats.driver_allocation_count, stats.reserved_bytes))
+        } else {
+            None
+        };
         let lease = match allocator.allocate(
             &device.inner.device,
             memory_type_index,
@@ -4721,6 +6055,7 @@ impl GpuBuffer {
                     }
                     .limits
                     .max_memory_allocation_count,
+                    MemoryAccountingView::default(),
                 );
                 unsafe { device.inner.device.destroy_buffer(buffer, None) };
                 return Err(anyhow!(
@@ -4757,8 +6092,28 @@ impl GpuBuffer {
             unsafe { device.inner.device.destroy_buffer(buffer, None) };
             return Err(anyhow!("binding Vulkan buffer memory: {err:?}"));
         }
+        if let Some((count_before, reserved_before)) = profile_memory_before {
+            let stats = allocator.stats(
+                unsafe {
+                    device
+                        .inner
+                        .instance
+                        .get_physical_device_properties(device.physical_device)
+                }
+                .limits
+                .max_memory_allocation_count,
+                MemoryAccountingView::default(),
+            );
+            let driver_bytes = if stats.driver_allocation_count > count_before {
+                stats.reserved_bytes.saturating_sub(reserved_before).max(1) as u64
+            } else {
+                0
+            };
+            crate::profile::record_buffer_memory(size_bytes, driver_bytes);
+        }
+        allocator.note_logical_alloc(size_bytes);
         drop(allocator);
-        Ok(Self {
+        let buffer = Self {
             allocation: Arc::new(GpuBufferAllocation {
                 inner: Arc::clone(&device.inner),
                 device: device.clone(),
@@ -4773,7 +6128,10 @@ impl GpuBuffer {
                 recycle_on_drop,
                 scratch_lease: None,
             }),
-        })
+        };
+        #[cfg(all(target_os = "android", feature = "diagnostics"))]
+        android::track(&buffer, std::panic::Location::caller());
+        Ok(buffer)
     }
 
     #[cfg_attr(test, track_caller)]
@@ -4791,6 +6149,7 @@ impl GpuBuffer {
 
     #[cfg_attr(test, track_caller)]
     fn write_bytes(&self, bytes: &[u8]) -> Result<()> {
+        let _profile_op = crate::profile::OpGuard::enter("upload");
         if bytes.len() > self.allocation.size_bytes {
             bail!(
                 "upload of {} bytes exceeds buffer size {}",
@@ -4809,7 +6168,10 @@ impl GpuBuffer {
             // A real upload replaces whatever the buffer held, so a deferred
             // zero fill for it must not be recorded afterwards.
             device.cancel_zero_clear(self);
-            let staging = Self::new_host_visible(&device, bytes.len())?;
+            // This staging buffer is consumed by one synchronous copy whose
+            // wait completes before the staging buffer drops, so it can return
+            // to the bounded reuse pool instead of forcing a driver allocation.
+            let staging = Self::new_recyclable_host_visible(&device, bytes.len())?;
             staging.write_mapped(bytes)?;
             copy_buffer(&device, &staging, self, bytes.len(), "upload_bytes")?;
         }
@@ -4881,8 +6243,190 @@ impl GpuBuffer {
         Ok(())
     }
 
+    /// Stable physical identity of this buffer allocation. Clones, tied
+    /// aliases and ALBERT-shared parameters return the same value, so callers
+    /// can deduplicate logical names onto one optimizer identity.
+    pub(crate) fn allocation_identity(&self) -> usize {
+        Arc::as_ptr(&self.allocation) as usize
+    }
+
+    /// Download one bounded FP32 window starting at `offset`. The staging
+    /// allocation is exactly `len` elements, so a full-parameter checkpoint
+    /// can stream a large tensor in bounded chunks instead of materializing
+    /// the whole tensor on the host.
+    #[cfg_attr(test, track_caller)]
+    pub fn read_f32_range(&self, offset: usize, len: usize) -> Result<Vec<f32>> {
+        let _profile_op = crate::profile::OpGuard::enter("readback");
+        #[cfg(test)]
+        submission_report::record(std::panic::Location::caller());
+        retire_active_compute_session(&self.allocation.device)?;
+        let end = offset
+            .checked_add(len)
+            .context("read range offset/length overflow")?;
+        let bytes = end.checked_mul(4).context("read range size overflow")?;
+        if bytes > self.allocation.size_bytes {
+            bail!(
+                "read range {offset}..{end} ({} bytes) exceeds buffer size {}",
+                bytes,
+                self.allocation.size_bytes
+            );
+        }
+        if len == 0 {
+            return Ok(Vec::new());
+        }
+        let device = self.allocation.device.clone();
+        // Synchronous staging: the wait below finishes before this buffer is
+        // dropped, so a retired allocation can be pooled safely.
+        let staging = Self::new_recyclable_host_visible(&device, len * 4)?;
+        let mut commands = ComputeBatch::new(&device)?;
+        commands.readback_f32_range(self, offset, &staging, 0, len)?;
+        commands.submit()?;
+        staging.read_mapped_f32(len)
+    }
+
+    /// Upload one bounded FP32 window starting at `offset` without replacing
+    /// the rest of the buffer. A full-training checkpoint restore uses this to
+    /// stream weights and optimizer moments in chunks.
+    #[cfg_attr(test, track_caller)]
+    pub fn write_f32_range(&self, offset: usize, values: &[f32]) -> Result<()> {
+        let _profile_op = crate::profile::OpGuard::enter("upload");
+        if values.iter().any(|value| !value.is_finite()) {
+            bail!("refusing to upload non-finite FP32 values");
+        }
+        let bytes = values
+            .len()
+            .checked_mul(4)
+            .context("range upload size overflow")?;
+        let offset_bytes = offset
+            .checked_mul(4)
+            .context("range upload offset overflow")?;
+        let end = offset_bytes
+            .checked_add(bytes)
+            .context("range upload range overflow")?;
+        if end > self.allocation.size_bytes {
+            bail!(
+                "range upload {offset_bytes}..{end} exceeds buffer size {}",
+                self.allocation.size_bytes
+            );
+        }
+        if values.is_empty() {
+            return Ok(());
+        }
+        if self
+            .allocation
+            .memory_flags
+            .contains(vk::MemoryPropertyFlags::HOST_VISIBLE)
+        {
+            return self.write_mapped_range(offset_bytes, bytemuck::cast_slice(values));
+        }
+        let device = self.allocation.device.clone();
+        device.cancel_zero_clear(self);
+        // Synchronous staging: submit waits before the buffer drops.
+        let staging = Self::new_recyclable_host_visible(&device, bytes)?;
+        staging.write_mapped(bytemuck::cast_slice(values))?;
+        let mut commands = ComputeBatch::new(&device)?;
+        commands.copy_f32_range(&staging, 0, self, offset, values.len())?;
+        commands.submit()
+    }
+
+    /// Upload several FP32 buffers with one bounded submission per chunk.
+    ///
+    /// Every value is validated before any buffer is touched. Each chunk is
+    /// written into one recyclable host-visible staging buffer and recorded as
+    /// ordered buffer-to-buffer copies in a single `ComputeBatch`. The bytes
+    /// written and the per-buffer offsets are identical to calling
+    /// `write_f32` on each item in order; only the number of submissions and
+    /// host waits changes.
+    #[cfg_attr(test, track_caller)]
+    pub fn write_many_f32(items: &[(&GpuBuffer, &[f32])]) -> Result<()> {
+        #[cfg(test)]
+        submission_report::record(std::panic::Location::caller());
+        const MAX_BATCHED_UPLOAD_BYTES: usize = 16 * 1024 * 1024;
+        if items.is_empty() {
+            return Ok(());
+        }
+        let device = items[0].0.allocation.device.clone();
+        for (buffer, values) in items {
+            if !buffer.belongs_to_device(&device) {
+                bail!("batched upload mixes buffers from different Vulkan devices");
+            }
+            let bytes = values
+                .len()
+                .checked_mul(4)
+                .context("batched upload size overflow")?;
+            if bytes > buffer.allocation.size_bytes {
+                bail!(
+                    "batched upload of {bytes} bytes exceeds buffer size {}",
+                    buffer.allocation.size_bytes
+                );
+            }
+            if values.iter().any(|value| !value.is_finite()) {
+                bail!("refusing to upload non-finite FP32 values");
+            }
+        }
+        let _profile_op = crate::profile::OpGuard::enter("upload");
+        let mut index = 0usize;
+        let mut item_offset = 0usize;
+        while index < items.len() {
+            // One chunk carries whole tensors up to the bound and splits a
+            // single larger tensor across consecutive chunks. Each plan
+            // entry is (destination buffer, source slice, destination
+            // float offset, staging byte offset).
+            let mut plan: Vec<(&GpuBuffer, &[f32], usize, usize)> = Vec::new();
+            let mut chunk_bytes = 0usize;
+            let mut scan_index = index;
+            let mut scan_offset = item_offset;
+            while scan_index < items.len() && chunk_bytes < MAX_BATCHED_UPLOAD_BYTES {
+                let (buffer, values) = items[scan_index];
+                let remaining = &values[scan_offset..];
+                if remaining.is_empty() {
+                    scan_index += 1;
+                    scan_offset = 0;
+                    continue;
+                }
+                let room = MAX_BATCHED_UPLOAD_BYTES - chunk_bytes;
+                let take = remaining.len().min(room / 4);
+                plan.push((buffer, &remaining[..take], scan_offset, chunk_bytes));
+                chunk_bytes += take * 4;
+                if take == remaining.len() {
+                    scan_index += 1;
+                    scan_offset = 0;
+                } else {
+                    scan_offset += take;
+                }
+            }
+            if chunk_bytes > 0 {
+                let staging = Self::new_recyclable_host_visible(&device, chunk_bytes)?;
+                for (_, slice, _, staging_offset) in &plan {
+                    staging.write_mapped_range(*staging_offset, bytemuck::cast_slice(*slice))?;
+                }
+                let mut commands = ComputeBatch::new(&device)?;
+                for (buffer, slice, destination_offset, staging_offset) in &plan {
+                    commands.copy_f32_range(
+                        &staging,
+                        staging_offset / 4,
+                        buffer,
+                        *destination_offset,
+                        slice.len(),
+                    )?;
+                }
+                // Copies do not pass through upload_bytes_with_staging; report
+                // the same transferred bytes for profile attribution.
+                commands.upload_bytes = commands.upload_bytes.saturating_add(chunk_bytes);
+                commands.submit()?;
+            }
+            index = scan_index;
+            item_offset = scan_offset;
+            if index >= items.len() {
+                break;
+            }
+        }
+        Ok(())
+    }
+
     #[cfg_attr(test, track_caller)]
     pub fn read_f32(&self, len: usize) -> Result<Vec<f32>> {
+        let _profile_op = crate::profile::OpGuard::enter("readback");
         #[cfg(test)]
         submission_report::record(std::panic::Location::caller());
         // A session's stages are recorded, not submitted; a host read must see
@@ -4903,7 +6447,7 @@ impl GpuBuffer {
             return self.read_mapped_f32(len);
         }
         let device = self.allocation.device.clone();
-        let staging = Self::new_host_visible(&device, bytes)?;
+        let staging = Self::new_recyclable_host_visible(&device, bytes)?;
         copy_buffer(&device, self, &staging, bytes, "read_f32")?;
         staging.read_mapped_f32(len)
     }
@@ -4919,6 +6463,7 @@ impl GpuBuffer {
     /// individual reads would return; only the number of submissions changes.
     #[cfg_attr(test, track_caller)]
     pub fn read_many_f32(items: &[(&GpuBuffer, usize)]) -> Result<Vec<Vec<f32>>> {
+        let _profile_op = crate::profile::OpGuard::enter("batched_readback");
         #[cfg(test)]
         submission_report::record(std::panic::Location::caller());
         if items.is_empty() {
@@ -4942,7 +6487,10 @@ impl GpuBuffer {
                 .context("batched read length overflow")?;
         }
         let slab_bytes = total.checked_mul(4).context("batched read size overflow")?;
-        let slab = Self::new_host_visible(&device, slab_bytes)?;
+        // The slab is fully read out before this call returns in every path
+        // (the session slice and the standalone batch both wait), so a retired
+        // allocation can return to the bounded pool.
+        let slab = Self::new_recyclable_host_visible(&device, slab_bytes)?;
         // If this thread already has a matching recording session, put the
         // copies in that command buffer and retire it once. The old path
         // retired first and then allocated a second batch for the copies, so
@@ -4991,6 +6539,7 @@ impl GpuBuffer {
 
     #[cfg_attr(test, track_caller)]
     pub fn read_u32(&self, len: usize) -> Result<Vec<u32>> {
+        let _profile_op = crate::profile::OpGuard::enter("readback");
         #[cfg(test)]
         submission_report::record(std::panic::Location::caller());
         retire_active_compute_session(&self.allocation.device)?;
@@ -5009,7 +6558,7 @@ impl GpuBuffer {
             return self.read_mapped_u32(len);
         }
         let device = self.allocation.device.clone();
-        let staging = Self::new_host_visible(&device, bytes)?;
+        let staging = Self::new_recyclable_host_visible(&device, bytes)?;
         copy_buffer(&device, self, &staging, bytes, "read_u32")?;
         staging.read_mapped_u32(len)
     }
@@ -5382,9 +6931,28 @@ impl Drop for GpuBufferAllocation {
                 .retire_scratch_lease_after_timelines(lease, waits);
             return;
         }
+        if let Ok(mut allocator) = self.inner.memory_allocator.lock() {
+            allocator.note_logical_release(self.size_bytes);
+        }
         if self.recycle_on_drop {
-            let waits = self.inner.take_recyclable_buffer_timeline_uses(self.buffer);
+            let waits = self.inner.take_buffer_timeline_uses(self.buffer);
             self.inner.retire_recyclable_buffer_after_timelines(
+                DetachedGpuBufferAllocation {
+                    buffer: self.buffer,
+                    memory: self.memory,
+                    memory_offset: self.memory_offset,
+                    allocation_span_bytes: self.allocation_span_bytes,
+                    size_bytes: self.size_bytes,
+                    memory_flags: self.memory_flags,
+                    dedicated_memory: self.dedicated_memory,
+                },
+                waits,
+            );
+            return;
+        }
+        let waits = self.inner.take_buffer_timeline_uses(self.buffer);
+        if !waits.is_empty() {
+            self.inner.retire_bound_buffer_after_timelines(
                 DetachedGpuBufferAllocation {
                     buffer: self.buffer,
                     memory: self.memory,
@@ -5403,6 +6971,9 @@ impl Drop for GpuBufferAllocation {
         }
         if self.dedicated_memory {
             unsafe { self.inner.device.free_memory(self.memory, None) };
+            if let Ok(mut allocator) = self.inner.memory_allocator.lock() {
+                allocator.note_dedicated_free(self.allocation_span_bytes);
+            }
             return;
         }
         if let Ok(mut allocator) = self.inner.memory_allocator.lock() {
@@ -5477,6 +7048,8 @@ fn copy_buffer(
 }
 
 pub(crate) struct ComputeBatch {
+    #[cfg(target_os = "android")]
+    android_dispatches: Vec<serde_json::Value>,
     inner: Arc<DeviceInner>,
     device: VulkanDevice,
     command_buffer: vk::CommandBuffer,
@@ -5519,17 +7092,25 @@ pub(crate) struct ComputeBatch {
     barrier_since_last_dispatch: bool,
     dispatch_dependency_trace: Option<DispatchDependencyTrace>,
     kernel_timestamp_profile: Option<KernelTimestampProfile>,
-    watchdog_submission_slicing_recommended: bool,
+    /// Authoritative scheduling configuration for this recording stream. It is
+    /// resolved once when the stream is created and carried across every
+    /// submission retirement, so one stream never mixes policies.
+    watchdog_policy: WatchdogSubmissionPolicy,
+    /// Whether this batch actually slices. The plain constructor leaves it
+    /// false; the training-path constructor enables it from the policy.
     watchdog_submission_slicing: bool,
-    watchdog_slice_dispatch_budget: usize,
-    /// The count window a measured retirement may move the budget within, or
-    /// `None` when the budget is pinned by an explicit
-    /// `HIERARCHOS_VULKAN_WATCHDOG_SLICE_DISPATCHES` or is a device class's
-    /// constant rather than a measured bound.
-    watchdog_slice_budget_window: Option<(usize, usize)>,
+    /// Synchronization route for this batch's next submission. The default is
+    /// a host-consumption boundary; the deferred slice path installs a permit
+    /// issued by the device drain authority.
+    submission_lifecycle: SubmissionLifecycle,
     /// Dispatches recorded since the last retirement. Separate from
     /// `dispatch_count`, which reports the whole recorded stream.
     dispatches_since_submission: usize,
+    /// Exact per-operation membership of the dispatches this command buffer
+    /// recorded, populated only while attribution is enabled. Passed to the
+    /// profile submission event so a mixed submission is never assigned to one
+    /// operation class.
+    profile_membership: Vec<(&'static str, u64)>,
     /// This command buffer belongs to a layer session, which retires it. A
     /// retirement therefore never tries to retire the session ahead of itself,
     /// and the replacement buffer inherits the mark.
@@ -5942,6 +7523,7 @@ impl DeviceGroupSemaphore {
             }
         }
         .map_err(|err| anyhow!("creating Vulkan device-group semaphore: {err:?}"))?;
+        crate::profile::record_synchronization();
         Ok(Self {
             shared: Arc::new(DeviceGroupSemaphoreShared {
                 inner: Arc::clone(&source.inner),
@@ -6037,6 +7619,7 @@ impl OpaqueExternalSemaphorePair {
         let source_semaphore =
             unsafe { source.inner.device.create_semaphore(&source_create, None) }
                 .map_err(|err| anyhow!("creating exportable Vulkan semaphore: {err:?}"))?;
+        crate::profile::record_synchronization();
 
         let destination_semaphore = match unsafe {
             destination
@@ -6187,6 +7770,231 @@ const KERNEL_PROFILE_SAMPLE_STRIDE_ENV: &str = "HIERARCHOS_VULKAN_PROFILE_SAMPLE
 const KERNEL_PROFILE_DEFAULT_SAMPLE_STRIDE: usize = 17;
 const WATCHDOG_SUBMISSIONS_ENV: &str = "HIERARCHOS_VULKAN_WATCHDOG_SUBMISSIONS";
 const WATCHDOG_SLICE_DISPATCHES_ENV: &str = "HIERARCHOS_VULKAN_WATCHDOG_SLICE_DISPATCHES";
+const WATCHDOG_PHASE_COALESCE_DISPATCHES_ENV: &str =
+    "HIERARCHOS_VULKAN_WATCHDOG_PHASE_COALESCE_DISPATCHES";
+/// Deferred-wait submission pipeline for watchdog slices. When enabled, a
+/// watchdog slice submits asynchronously (timeline completion on capable
+/// devices) and its host wait is deferred to the next genuine host-consumption
+/// boundary: a non-pipeline submission, a readback batch, or the step's final
+/// submit. The slices are still separate, small queue submissions executed in
+/// the same order, so the per-submission GPU job length (the driver-watchdog
+/// safety property) is unchanged and only the host wait is moved. Off by
+/// default; the Android native enables it for the Adreno 830 watchdog scope.
+const WATCHDOG_ASYNC_PIPELINE_ENV: &str = "HIERARCHOS_VULKAN_WATCHDOG_ASYNC";
+/// Maximum watchdog slices that may be in flight before the pipeline waits for
+/// the oldest one. Bounds command-buffer growth and retained resources.
+const DEFERRED_PIPELINE_DEPTH: usize = 4;
+/// Diagnostics-only completion-route control. It selects the genuine
+/// fence-backed synchronous submission path without changing the detected
+/// hardware capability. The variable is read only in builds with the
+/// `diagnostics` feature, so production natives have no override.
+#[cfg(feature = "diagnostics")]
+const COMPLETION_ROUTE_DIAGNOSTIC_ENV: &str = "HIERARCHOS_VULKAN_COMPLETION_MODE";
+
+fn fence_completion_route_from_env() -> bool {
+    #[cfg(feature = "diagnostics")]
+    {
+        return matches!(
+            std::env::var(COMPLETION_ROUTE_DIAGNOSTIC_ENV).as_deref(),
+            Ok("fence" | "fence-backed" | "fence_backed")
+        );
+    }
+    #[cfg(not(feature = "diagnostics"))]
+    {
+        false
+    }
+}
+
+/// Environment overrides for the scheduling policy. Read once when a
+/// recording stream is created so one stream never mixes policies.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(crate) struct WatchdogPolicyOverrides {
+    pub submissions: Option<std::ffi::OsString>,
+    pub slice_dispatch_budget: Option<std::ffi::OsString>,
+    pub async_pipeline: Option<std::ffi::OsString>,
+    pub phase_coalesce_dispatches: Option<std::ffi::OsString>,
+}
+
+impl WatchdogPolicyOverrides {
+    fn from_environment() -> Self {
+        Self {
+            submissions: std::env::var_os(WATCHDOG_SUBMISSIONS_ENV),
+            slice_dispatch_budget: std::env::var_os(WATCHDOG_SLICE_DISPATCHES_ENV),
+            async_pipeline: std::env::var_os(WATCHDOG_ASYNC_PIPELINE_ENV),
+            phase_coalesce_dispatches: std::env::var_os(WATCHDOG_PHASE_COALESCE_DISPATCHES_ENV),
+        }
+    }
+}
+
+fn watchdog_async_override_enabled(value: &OsStr) -> bool {
+    let text = value.to_string_lossy();
+    matches!(text.trim(), "1" | "true" | "on")
+}
+
+/// Which platform's scheduling defaults seed a scheduling policy.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum WatchdogPlatform {
+    Android,
+    Desktop,
+}
+
+impl WatchdogPlatform {
+    fn current() -> Self {
+        if cfg!(target_os = "android") {
+            Self::Android
+        } else {
+            Self::Desktop
+        }
+    }
+}
+
+/// Platform defaults for the scheduling policy.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct WatchdogPlatformDefaults {
+    /// Ordinary dispatch watchdog slicing request (`None` = vendor class).
+    pub submissions: Option<bool>,
+    /// Ordinary dispatch watchdog limit (`None` = vendor class).
+    pub slice_dispatch_budget: Option<usize>,
+    /// Deferred-wait completion pipeline.
+    pub async_pipeline: bool,
+    /// Optional phase-boundary flush coalescing limit.
+    /// `0` flushes at every optional phase boundary.
+    pub phase_coalesce_dispatches: usize,
+}
+
+pub(crate) const fn watchdog_platform_defaults(
+    platform: WatchdogPlatform,
+) -> WatchdogPlatformDefaults {
+    match platform {
+        // Android's Adreno 830 watchdog scope: slicing at the 1024-dispatch
+        // limit with the deferred-wait completion route. Phase-boundary
+        // coalescing is OFF by default: the experimental 128-dispatch bound
+        // did not show a reliable user-visible benefit, so the default keeps
+        // the established per-phase submission behavior.
+        WatchdogPlatform::Android => WatchdogPlatformDefaults {
+            submissions: Some(true),
+            slice_dispatch_budget: Some(1024),
+            async_pipeline: true,
+            phase_coalesce_dispatches: 0,
+        },
+        WatchdogPlatform::Desktop => WatchdogPlatformDefaults {
+            submissions: None,
+            slice_dispatch_budget: None,
+            async_pipeline: false,
+            phase_coalesce_dispatches: 0,
+        },
+    }
+}
+
+/// One authoritative scheduling configuration for a recording stream.
+///
+/// `slice_dispatch_budget` is the ordinary dispatch watchdog limit;
+/// `phase_coalesce_dispatches` is the optional phase-boundary coalescing limit
+/// (`0` retires at every optional phase boundary). Mandatory boundaries --
+/// the watchdog budget, resource lifetime, readback, cancellation and explicit
+/// final completion -- never consult the coalescing limit.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct WatchdogSubmissionPolicy {
+    /// Ordinary dispatch watchdog slicing is requested for this stream.
+    pub slicing_requested: bool,
+    /// Retire watchdog slices through the deferred-wait completion pipeline.
+    pub async_pipeline: bool,
+    /// Ordinary dispatch watchdog limit in dispatches.
+    pub slice_dispatch_budget: usize,
+    /// Measurement window for an adaptive slice budget, or `None` when pinned
+    /// by an explicit limit or by a device-class constant.
+    pub slice_budget_window: Option<(usize, usize)>,
+    /// Optional phase-boundary flush coalescing limit; `0` disables coalescing.
+    pub phase_coalesce_dispatches: usize,
+}
+
+
+impl WatchdogSubmissionPolicy {
+    /// Resolve one policy from platform defaults, the device class and the
+    /// diagnostic environment overrides. Pure: tests call it directly.
+    pub(crate) fn resolve(
+        platform: WatchdogPlatform,
+        vendor_id: u32,
+        device_id: u32,
+        slice_budget_hint: usize,
+        overrides: &WatchdogPolicyOverrides,
+    ) -> Self {
+        let defaults = watchdog_platform_defaults(platform);
+        let slicing_requested = match overrides.submissions.as_deref() {
+            Some(value) => !matches!(
+                value.to_string_lossy().trim().to_ascii_lowercase().as_str(),
+                "0" | "false" | "off" | "no" | "disable" | "disabled"
+            ),
+            None => match defaults.submissions {
+                Some(requested) => requested,
+                None => watchdog_submission_slicing_enabled_for(
+                    vendor_id,
+                    device_id,
+                    None,
+                    AMD_WATCHDOG_PLATFORM,
+                    INTEL_WATCHDOG_PLATFORM,
+                    GEN9_WATCHDOG_SLICING_DEFAULT,
+                ),
+            },
+        };
+        let async_pipeline = match overrides.async_pipeline.as_deref() {
+            Some(value) => watchdog_async_override_enabled(value),
+            None => defaults.async_pipeline,
+        };
+        let (slice_dispatch_budget, slice_budget_window) = match (
+            overrides.slice_dispatch_budget.as_deref(),
+            defaults.slice_dispatch_budget,
+        ) {
+            (Some(value), _) => (
+                watchdog_slice_dispatch_budget_for(vendor_id, device_id, Some(value)),
+                None,
+            ),
+            (None, Some(budget)) => (budget, None),
+            (None, None) => (
+                watchdog_slice_dispatch_budget_for(vendor_id, device_id, None)
+                    .max(slice_budget_hint),
+                watchdog_slice_budget_window_for(vendor_id, device_id),
+            ),
+        };
+        let phase_coalesce_dispatches = match overrides.phase_coalesce_dispatches.as_deref() {
+            Some(value) => value
+                .to_string_lossy()
+                .trim()
+                .parse::<usize>()
+                .unwrap_or(defaults.phase_coalesce_dispatches),
+            None => defaults.phase_coalesce_dispatches,
+        };
+        Self {
+            slicing_requested,
+            async_pipeline,
+            slice_dispatch_budget,
+            slice_budget_window,
+            phase_coalesce_dispatches,
+        }
+    }
+
+    fn from_environment(
+        platform: WatchdogPlatform,
+        vendor_id: u32,
+        device_id: u32,
+        slice_budget_hint: usize,
+    ) -> Self {
+        Self::resolve(
+            platform,
+            vendor_id,
+            device_id,
+            slice_budget_hint,
+            &WatchdogPolicyOverrides::from_environment(),
+        )
+    }
+
+    /// Whether an optional phase-boundary flush is due at this dispatch count.
+    pub(crate) fn phase_boundary_due(&self, dispatches_since_submission: usize) -> bool {
+        self.phase_coalesce_dispatches == 0
+            || dispatches_since_submission >= self.phase_coalesce_dispatches
+    }
+}
+
 const AMD_PCI_VENDOR_ID: u32 = 0x1002;
 const INTEL_PCI_VENDOR_ID: u32 = 0x8086;
 
@@ -6398,6 +8206,451 @@ fn watchdog_submission_slicing_enabled_for(
 /// length. An explicit override wins in every case, and a value that does not
 /// parse as a positive count falls back to the device's own policy rather than
 /// silently disabling the bound.
+impl DeviceInner {
+    /// Register a deferred pipeline slice completion point. When the in-flight
+    /// bound is exceeded, return the oldest point that must be waited on. The
+    /// point stays registered until its wait succeeds, so an error path never
+    /// loses ownership of in-flight GPU work.
+    fn defer_pipeline_submission(
+        &self,
+        point: SubmissionTimelinePoint,
+    ) -> Result<Option<SubmissionTimelinePoint>> {
+        let mut deferred = self
+            .deferred_pipeline_submissions
+            .lock()
+            .map_err(|_| anyhow!("Vulkan deferred pipeline submission lock was poisoned"))?;
+        deferred.push_back(point);
+        self.deferred_pipeline_peak
+            .fetch_max(deferred.len(), Ordering::Relaxed);
+        if deferred.len() > DEFERRED_PIPELINE_DEPTH {
+            Ok(deferred.front().copied())
+        } else {
+            Ok(None)
+        }
+    }
+
+    /// Wait for one registered deferred point and remove it only after its
+    /// timeline value is observed. On error the point stays registered, so a
+    /// later drain or device destruction still owns the in-flight work.
+    fn wait_deferred_pipeline_point(&self, point: SubmissionTimelinePoint) -> Result<()> {
+        #[cfg(any(test, feature = "diagnostics"))]
+        if self.take_submission_fault(submission_faults::SubmissionFault::DeferredWait) {
+            // The point stays registered: a later drain or device destruction
+            // still owns the in-flight GPU work. Nothing is reported complete.
+            return Err(anyhow!(
+                "simulated deferred timeline wait diagnostic failure; registration retained"
+            ));
+        }
+        let wait_started = Instant::now();
+        let result = self.wait_submission_timeline(point.semaphore, point.value);
+        let wait_finished = Instant::now();
+        crate::profile::record_wait(
+            wait_started.elapsed().as_nanos().min(u64::MAX as u128) as u64,
+        );
+        emit_completion_wait(
+            "deferred",
+            "wait",
+            point.value,
+            point.semaphore.as_raw() as u64,
+            wait_started,
+            wait_finished,
+            result.is_ok(),
+        );
+        result?;
+        self.deferred_wait_completions
+            .fetch_add(1, Ordering::Relaxed);
+        let mut deferred = self
+            .deferred_pipeline_submissions
+            .lock()
+            .map_err(|_| anyhow!("Vulkan deferred pipeline submission lock was poisoned"))?;
+        if deferred.front() == Some(&point) {
+            deferred.pop_front();
+        } else if let Some(index) = deferred.iter().position(|queued| *queued == point) {
+            deferred.remove(index);
+        }
+        Ok(())
+    }
+
+    /// Wait for every registered deferred pipeline slice and clear the pending
+    /// list. This is the genuine host-consumption boundary: every non-pipeline
+    /// submission (readback, inference, step completion) passes through
+    /// [`DeviceInner::begin_submission`] before its own queue submission, so it
+    /// never relies on another batch's hazard tracking for memory an in-flight
+    /// slice produced.
+    fn wait_deferred_pipeline_submissions(&self) -> Result<()> {
+        loop {
+            let point = {
+                let deferred = self.deferred_pipeline_submissions.lock().map_err(|_| {
+                    anyhow!("Vulkan deferred pipeline submission lock was poisoned")
+                })?;
+                deferred.front().copied()
+            };
+            let Some(point) = point else {
+                break;
+            };
+            self.wait_deferred_pipeline_point(point)?;
+            let _ = self.reap_completed_submission_resources()?;
+        }
+        Ok(())
+    }
+
+    /// Issue the one-shot capability that lets a submission continue the
+    /// deferred watchdog pipeline instead of draining it.
+    fn begin_deferred_pipeline_slice(&self) -> DeferredPipelinePermit {
+        DeferredPipelinePermit { _private: () }
+    }
+
+    /// Authoritative drain gate for every queue submission. A batch without a
+    /// deferred-pipeline permit is a host-consumption boundary and drains all
+    /// deferred slices before it can reach the queue.
+    fn begin_submission(&self, lifecycle: SubmissionLifecycle) -> Result<()> {
+        match lifecycle {
+            SubmissionLifecycle::HostConsumption => self.wait_deferred_pipeline_submissions(),
+            SubmissionLifecycle::DeferredPipeline(_permit) => Ok(()),
+        }
+    }
+
+    /// Whether this device's submissions decline the timeline completion route
+    /// and use the genuine fence-backed synchronous fallback.
+    fn fence_completion_route_selected(&self) -> bool {
+        #[cfg(test)]
+        if self.force_fence_completion.load(Ordering::Relaxed) {
+            return true;
+        }
+        if !self.submission_timeline_enabled {
+            return true;
+        }
+        fence_completion_route_from_env()
+    }
+
+    fn submission_completion_route_label(&self) -> &'static str {
+        if self.fence_completion_route_selected() {
+            "fence"
+        } else {
+            "timeline"
+        }
+    }
+}
+
+/// Arm or clear one process-wide diagnostics-only queue-submission fault.
+/// Compiled only in test and explicit `diagnostics` builds.
+#[cfg(any(test, feature = "diagnostics"))]
+pub fn set_diagnostic_submission_fault(name: Option<&str>) -> Result<bool> {
+    match name {
+        None | Some("") | Some("none") | Some("clear") => {
+            submission_faults::arm_diagnostic(None);
+            Ok(false)
+        }
+        Some(name) => {
+            let fault = submission_faults::SubmissionFault::parse(name)
+                .with_context(|| format!("Unknown diagnostic submission fault {name:?}"))?;
+            submission_faults::arm_diagnostic(Some(fault));
+            Ok(true)
+        }
+    }
+}
+
+/// Report the currently armed process-wide diagnostics-only submission fault.
+#[cfg(any(test, feature = "diagnostics"))]
+pub fn diagnostic_submission_fault_armed() -> Option<&'static str> {
+    submission_faults::diagnostic_armed().map(submission_faults::SubmissionFault::label)
+}
+
+#[cfg(any(test, feature = "diagnostics"))]
+fn deferred_pipeline_len(device: &VulkanDevice) -> Result<usize> {
+    Ok(device
+        .inner
+        .deferred_pipeline_submissions
+        .lock()
+        .map_err(|_| anyhow!("Vulkan deferred pipeline submission lock was poisoned"))?
+        .len())
+}
+
+/// Lock the in-flight arena without reaping, so intermediate ownership state is
+/// observed exactly as it stands after a failed wait or a refused submission.
+#[cfg(any(test, feature = "diagnostics"))]
+fn arena_ownership_counts(device: &VulkanDevice) -> Result<(usize, usize, usize)> {
+    let arena = device
+        .inner
+        .submission_resource_arena
+        .lock()
+        .map_err(|_| anyhow!("Vulkan submission-resource arena lock was poisoned"))?;
+    Ok((
+        arena.in_flight.len(),
+        arena.in_flight_buffer_allocations.len(),
+        arena.in_flight_bound_buffer_allocations.len(),
+    ))
+}
+
+/// Checks-build only: drive the real deferred-wait boundary on one device.
+///
+/// The injected wait error fires inside the production hook, keeps the
+/// registered slice and its in-flight resources owned, then a later successful
+/// host-consumption wait drains the registration and retires the work once.
+#[cfg(any(test, feature = "diagnostics"))]
+pub fn diagnostic_deferred_wait_ownership_control() -> Result<serde_json::Value> {
+    use anyhow::ensure;
+    use serde_json::json;
+    use submission_faults::SubmissionFault;
+    let device = VulkanDevice::new()?;
+    #[cfg(target_os = "android")]
+    crate::android::admit(&device)?;
+    ensure!(
+        device.inner.submission_timeline_enabled,
+        "diagnostic deferred-wait control requires timeline semaphores"
+    );
+    let route = device.submission_completion_route().to_string();
+    let input = GpuBuffer::zeros_f32(&device, 4)?;
+    let weight = GpuBuffer::zeros_f32(&device, 4)?;
+    let output = GpuBuffer::zeros_f32(&device, 1)?;
+    let kernel = ComputeKernel::new(
+        &device,
+        include_bytes!("../shaders/linear_forward.spv"),
+        3,
+        16,
+    )?;
+    let mut commands = ComputeBatch::new(&device)?;
+    commands.watchdog_submission_slicing = true;
+    commands.watchdog_policy.async_pipeline = true;
+    commands.watchdog_policy.slice_dispatch_budget = 1;
+    commands.upload_f32(&input, &[1.0, 2.0, 3.0, 4.0])?;
+    commands.upload_f32(&weight, &[2.0, 3.0, 4.0, 5.0])?;
+    let push_words = [1u32, 4, 1, 0];
+    kernel.record_dispatch(
+        &mut commands,
+        &[&input, &weight, &output],
+        bytemuck::cast_slice(&push_words),
+        [1, 1, 1],
+    )?;
+    let registered = deferred_pipeline_len(&device)?;
+    ensure!(
+        registered == 1,
+        "deferred wait route was not selected: registered {registered}"
+    );
+    let before = device.submission_arena_stats()?;
+    device
+        .inner
+        .arm_submission_fault(Some(SubmissionFault::DeferredWait));
+    let mut host = ComputeBatch::new(&device)?;
+    let destination = GpuBuffer::zeros_f32(&device, 1)?;
+    host.copy_f32(&output, &destination, 1)?;
+    let error = host
+        .submit()
+        .err()
+        .context("deferred wait fault did not fire")?;
+    let error_text = format!("{error:#}");
+    ensure!(
+        error_text.contains("simulated deferred timeline wait")
+            && error_text.contains("registration retained"),
+        "unexpected deferred wait error: {error_text}"
+    );
+    let retained = deferred_pipeline_len(&device)?;
+    let (in_flight, in_flight_buffers, in_flight_bound) = arena_ownership_counts(&device)?;
+    let completions_after_failure = device
+        .inner
+        .deferred_wait_completions
+        .load(Ordering::Relaxed);
+    let deferred_output = output.read_f32(1)?;
+    let after_drain = device.submission_arena_stats()?;
+    let drained = deferred_pipeline_len(&device)?;
+    ensure!(
+        deferred_output.first() == Some(&40.0),
+        "deferred slice value after the failed wait: {deferred_output:?}"
+    );
+    ensure!(
+        drained == 0,
+        "later successful wait did not drain the registration"
+    );
+    ensure!(
+        after_drain.deferred_wait_completions == before.deferred_wait_completions + 1,
+        "later successful wait must complete one deferred point"
+    );
+    let mut valid = ComputeBatch::new(&device)?;
+    valid.copy_f32(&input, &output, 1)?;
+    valid.submit()?;
+    let subsequent_output = output.read_f32(1)?;
+    ensure!(
+        subsequent_output.first() == Some(&1.0),
+        "subsequent valid execution produced {subsequent_output:?}"
+    );
+    Ok(json!({
+        "control": "deferred_wait_ownership",
+        "route": "deferred_timeline",
+        "completionRoute": route,
+        "fault": "deferred_wait",
+        "faultArmed": true,
+        "faultFired": true,
+        "faultError": error_text,
+        "registeredBeforeFault": registered,
+        "registrationRetainedAfterFailure": retained,
+        "inFlightSubmissionsAfterFailure": in_flight,
+        "inFlightBufferAllocationsAfterFailure": in_flight_buffers,
+        "inFlightBoundBufferAllocationsAfterFailure": in_flight_bound,
+        "deferredWaitCompletionsAfterFailure": completions_after_failure,
+        "deferredWaitCompletionsBefore": before.deferred_wait_completions,
+        "deferredWaitCompletionsAfterLaterWait": after_drain.deferred_wait_completions,
+        "deferredRegistrationsAfterLaterWait": drained,
+        "inFlightSubmissionsAfterLaterWait": after_drain.in_flight_submissions,
+        "timelineReapedSubmissionsAfterLaterWait": after_drain.timeline_reaped_submissions,
+        "producedValue": deferred_output.first().copied(),
+        "subsequentValue": subsequent_output.first().copied(),
+    }))
+}
+
+/// Checks-build only: exercise simulated terminal device loss on one live
+/// device with real in-flight GPU work. The simulation never frees in-flight
+/// resources, refuses later submissions before vkQueueSubmit, lets the live
+/// GPU finish and retire the owned work, tears the device down on the live
+/// wait-idle path, and proves recovery needs a new device/session.
+#[cfg(any(test, feature = "diagnostics"))]
+pub fn diagnostic_device_loss_control() -> Result<serde_json::Value> {
+    use anyhow::ensure;
+    use serde_json::json;
+    use submission_faults::SubmissionFault;
+    let device = VulkanDevice::new()?;
+    #[cfg(target_os = "android")]
+    crate::android::admit(&device)?;
+    ensure!(
+        device.inner.submission_timeline_enabled,
+        "diagnostic device-loss control requires timeline semaphores"
+    );
+    let source = GpuBuffer::from_f32(&device, &[3.0, 1.0, 4.0, 1.5])?;
+    let destination = GpuBuffer::zeros_f32(&device, 4)?;
+    // Record every batch before the first submission so recording later
+    // batches cannot reap the in-flight one before ownership is observed.
+    let mut first = ComputeBatch::new(&device)?;
+    first.copy_f32_range(&source, 0, &destination, 0, 4)?;
+    let mut trigger = ComputeBatch::new(&device)?;
+    trigger.copy_f32_range(&source, 0, &destination, 0, 4)?;
+    let mut refused = ComputeBatch::new(&device)?;
+    refused.copy_f32_range(&source, 0, &destination, 0, 4)?;
+    let submitted = first.submit_async()?;
+    let completion_is_timeline = submitted.timeline_wait().is_some();
+    let submissions_before_loss = device.submission_count();
+    let ownership_before_loss = arena_ownership_counts(&device)?;
+    ensure!(
+        ownership_before_loss.0 >= 1,
+        "in-flight work was not registered before simulated loss: {ownership_before_loss:?}"
+    );
+    device
+        .inner
+        .arm_submission_fault(Some(SubmissionFault::DeviceLost));
+    let fault_error = trigger
+        .submit()
+        .err()
+        .context("simulated device loss did not fire")?;
+    let fault_text = format!("{fault_error:#}");
+    ensure!(
+        fault_text.contains("simulated terminal device loss"),
+        "unexpected device-loss error: {fault_text}"
+    );
+    let terminal_recorded = device.device_is_lost()
+        && device.device_loss_is_simulated()
+        && !device.inner.device_lost.load(Ordering::Acquire);
+    ensure!(
+        terminal_recorded,
+        "simulated terminal state was not recorded distinctly from a genuine loss"
+    );
+    let ownership_after_loss = arena_ownership_counts(&device)?;
+    ensure!(
+        ownership_after_loss == ownership_before_loss,
+        "simulated loss released in-flight ownership: {ownership_after_loss:?} != {ownership_before_loss:?}"
+    );
+    let refused_error = refused
+        .submit()
+        .err()
+        .context("terminal device accepted a later submission")?;
+    let refused_text = format!("{refused_error:#}");
+    ensure!(
+        refused_text.contains("terminal lost state"),
+        "unexpected refused-submission error: {refused_text}"
+    );
+    let submissions_after_refusal = device.submission_count();
+    let ownership_after_refusal = arena_ownership_counts(&device)?;
+    ensure!(
+        submissions_after_refusal == submissions_before_loss,
+        "a refused submission reached vkQueueSubmit"
+    );
+    ensure!(
+        ownership_after_refusal == ownership_before_loss,
+        "a refused submission changed in-flight ownership: {ownership_after_refusal:?} != {ownership_before_loss:?}"
+    );
+    submitted
+        .wait()
+        .context("owned in-flight work did not complete after simulated loss")?;
+    let after_completion = device.submission_arena_stats()?;
+    let ownership_after_completion = arena_ownership_counts(&device)?;
+    ensure!(
+        ownership_after_completion == (0, 0, 0),
+        "owned work was not retired exactly once: {ownership_after_completion:?}"
+    );
+    ensure!(
+        after_completion.timeline_reaped_submissions >= 1,
+        "owned completion was not reaped"
+    );
+    let teardown_values = after_completion.timeline_reaped_submissions;
+    let simulated_flag = device.device_loss_is_simulated();
+    drop(destination);
+    drop(source);
+    drop(device);
+    let replacement = VulkanDevice::new()?;
+    #[cfg(target_os = "android")]
+    crate::android::admit(&replacement)?;
+    ensure!(
+        !replacement.device_is_lost(),
+        "replacement device is unexpectedly terminal"
+    );
+    let replacement_source = GpuBuffer::from_f32(&replacement, &[5.0, 6.0, 7.0, 8.0])?;
+    let replacement_destination = GpuBuffer::zeros_f32(&replacement, 4)?;
+    let mut valid = ComputeBatch::new(&replacement)?;
+    valid.copy_f32_range(&replacement_source, 0, &replacement_destination, 0, 4)?;
+    valid.submit()?;
+    let replacement_values = replacement_destination.read_f32(4)?;
+    ensure!(
+        replacement_values == vec![5.0, 6.0, 7.0, 8.0],
+        "replacement device execution produced {replacement_values:?}"
+    );
+    Ok(json!({
+        "control": "simulated_device_loss",
+        "simulated": true,
+        "genuineDriverErrorObserved": false,
+        "fault": "device_lost",
+        "faultFired": true,
+        "faultError": fault_text,
+        "terminalRecorded": terminal_recorded,
+        "simulatedFlag": simulated_flag,
+        "genuineDeviceLostFlag": false,
+        "completionIsTimeline": completion_is_timeline,
+        "submissionsBeforeLoss": submissions_before_loss,
+        "submissionsAfterRefusal": submissions_after_refusal,
+        "refusedError": refused_text,
+        "ownershipBeforeLoss": {
+            "inFlight": ownership_before_loss.0,
+            "inFlightBuffers": ownership_before_loss.1,
+            "inFlightBoundBuffers": ownership_before_loss.2,
+        },
+        "ownershipAfterLoss": {
+            "inFlight": ownership_after_loss.0,
+            "inFlightBuffers": ownership_after_loss.1,
+            "inFlightBoundBuffers": ownership_after_loss.2,
+        },
+        "ownershipAfterRefusal": {
+            "inFlight": ownership_after_refusal.0,
+            "inFlightBuffers": ownership_after_refusal.1,
+            "inFlightBoundBuffers": ownership_after_refusal.2,
+        },
+        "ownershipAfterCompletion": {
+            "inFlight": ownership_after_completion.0,
+            "inFlightBuffers": ownership_after_completion.1,
+            "inFlightBoundBuffers": ownership_after_completion.2,
+        },
+        "timelineReapedSubmissions": teardown_values,
+        "teardown": "live device_wait_idle path (simulated loss does not skip it)",
+        "replacementDevice": "new device and session",
+        "replacementValues": replacement_values,
+    }))
+}
+
 fn watchdog_slice_dispatch_budget_for(
     vendor_id: u32,
     device_id: u32,
@@ -6541,6 +8794,10 @@ struct KernelTimestampSample {
     /// contains execution only, so the two populations are kept apart instead of
     /// averaged together.
     after_barrier: bool,
+    /// Operation class active when the dispatch was recorded, captured on the
+    /// recording thread so later retirement attributes the interval correctly.
+    op: &'static str,
+    phase: Option<&'static str>,
 }
 
 struct KernelTimestampQueryChunk {
@@ -6629,6 +8886,8 @@ struct ComputePipelineSignature {
 /// each kernel because those annotations belong to the command recorder.
 /// Weak interner entries release driver memory when the last kernel is dropped.
 struct SharedComputePipeline {
+    #[cfg(target_os = "android")]
+    trace: android::Pipeline,
     inner: Arc<DeviceInner>,
     pipeline: vk::Pipeline,
 }
@@ -6657,6 +8916,8 @@ fn intern_kernel_layouts(
     {
         layout
     } else {
+        let _descriptor_phase =
+            crate::profile::PhaseGuard::enter("graph.open.kernels.descriptors");
         let bindings: Vec<_> = (0..descriptor_signature.binding_count)
             .map(|binding| {
                 vk::DescriptorSetLayoutBinding::default()
@@ -6684,6 +8945,8 @@ fn intern_kernel_layouts(
         if let Some(layout) = interner.pipeline_layouts.get(&pipeline_signature).copied() {
             layout
         } else {
+            let _pipeline_phase =
+                crate::profile::PhaseGuard::enter("graph.open.kernels.pipelines");
             let set_layouts = [descriptor_set_layout];
             let push_ranges = [vk::PushConstantRange::default()
                 .stage_flags(vk::ShaderStageFlags::COMPUTE)
@@ -6882,14 +9145,44 @@ pub(crate) mod submission_report {
     }
 }
 
+impl DeviceInner {
+    /// Scheduling policy for a new command batch on this device. The stable
+    /// configuration was resolved once at device creation; only the adaptive
+    /// slice-budget hint is folded in here, exactly as before.
+    fn compute_batch_watchdog_policy(&self) -> WatchdogSubmissionPolicy {
+        let mut policy = self.watchdog_submission_policy;
+        if policy.slice_budget_window.is_some() {
+            let hint = self
+                .watchdog_slice_dispatch_budget_hint
+                .load(Ordering::Relaxed);
+            policy.slice_dispatch_budget = policy.slice_dispatch_budget.max(hint);
+        }
+        policy
+    }
+}
+
 impl ComputeBatch {
     pub(crate) fn new(device: &VulkanDevice) -> Result<Self> {
-        Self::new_with_upload_storage(device, UploadArenaStorage::Local(Vec::new()))
+        let policy = device.inner.compute_batch_watchdog_policy();
+        Self::new_with_upload_storage_and_policy(
+            device,
+            UploadArenaStorage::Local(Vec::new()),
+            policy,
+        )
     }
 
     pub(crate) fn new_with_persistent_upload_arena(
         device: &VulkanDevice,
         upload_arena: Arc<PersistentUploadArena>,
+    ) -> Result<Self> {
+        let policy = device.inner.compute_batch_watchdog_policy();
+        Self::new_with_persistent_upload_arena_and_policy(device, upload_arena, policy)
+    }
+
+    fn new_with_persistent_upload_arena_and_policy(
+        device: &VulkanDevice,
+        upload_arena: Arc<PersistentUploadArena>,
+        policy: WatchdogSubmissionPolicy,
     ) -> Result<Self> {
         upload_arena.acquire()?;
         {
@@ -6904,9 +9197,10 @@ impl ComputeBatch {
                 chunk.used_bytes = 0;
             }
         }
-        let mut batch = Self::new_with_upload_storage(
+        let mut batch = Self::new_with_upload_storage_and_policy(
             device,
             UploadArenaStorage::Persistent(Arc::clone(&upload_arena)),
+            policy,
         );
         if batch.is_err() {
             upload_arena.release();
@@ -6917,9 +9211,10 @@ impl ComputeBatch {
         batch
     }
 
-    fn new_with_upload_storage(
+    fn new_with_upload_storage_and_policy(
         device: &VulkanDevice,
         upload_arena: UploadArenaStorage,
+        watchdog_policy: WatchdogSubmissionPolicy,
     ) -> Result<Self> {
         let command_buffer = device.inner.acquire_compute_command_buffer()?;
         let begin = vk::CommandBufferBeginInfo::default()
@@ -7032,32 +9327,14 @@ impl ComputeBatch {
         } else {
             None
         };
-        let physical_properties = unsafe {
-            device
-                .inner
-                .instance
-                .get_physical_device_properties(device.physical_device)
-        };
-        let watchdog_slice_dispatch_budget_override =
-            std::env::var_os(WATCHDOG_SLICE_DISPATCHES_ENV);
-        let watchdog_slice_dispatch_budget_hint = device
-            .inner
-            .watchdog_slice_dispatch_budget_hint
-            .load(Ordering::Relaxed);
-        let watchdog_submission_slicing_recommended = watchdog_submission_slicing_enabled_for(
-            physical_properties.vendor_id,
-            physical_properties.device_id,
-            std::env::var_os(WATCHDOG_SUBMISSIONS_ENV).as_deref(),
-            AMD_WATCHDOG_PLATFORM,
-            INTEL_WATCHDOG_PLATFORM,
-            GEN9_WATCHDOG_SLICING_DEFAULT,
-        );
         Ok(Self {
             inner: Arc::clone(&device.inner),
             device: device.clone(),
             command_buffer,
             descriptor_pools: Vec::new(),
             descriptor_set_cache: HashMap::new(),
+            #[cfg(target_os = "android")]
+            android_dispatches: Vec::new(),
             descriptor_sets_allocated: 0,
             dispatch_count: 0,
             shader_barrier_count: 0,
@@ -7090,47 +9367,18 @@ impl ComputeBatch {
                     distinct_view_pairs_examined: 0,
                 }),
             kernel_timestamp_profile,
-            watchdog_submission_slicing_recommended,
+            watchdog_policy,
             watchdog_submission_slicing: false,
+            submission_lifecycle: SubmissionLifecycle::HostConsumption,
             dispatches_since_submission: 0,
-            // A forced budget is authoritative on its own terms, so the device's
-            // measured hint is only consulted when nothing was forced: it is the
-            // widest this device's own retirements have been measured to be, and
-            // it keeps every batch after the first from re-learning it at the
-            // floor. Devices outside the ported class never publish a hint, so
-            // their policy constant is what this evaluates to.
-            watchdog_slice_dispatch_budget: if watchdog_slice_dispatch_budget_override.is_some() {
-                watchdog_slice_dispatch_budget_for(
-                    physical_properties.vendor_id,
-                    physical_properties.device_id,
-                    watchdog_slice_dispatch_budget_override.as_deref(),
-                )
-            } else {
-                watchdog_slice_dispatch_budget_for(
-                    physical_properties.vendor_id,
-                    physical_properties.device_id,
-                    None,
-                )
-                .max(watchdog_slice_dispatch_budget_hint)
-            },
-            // An explicit budget is the one this batch must keep, so it is not a
-            // seed for a measurement: a forced budget is how the granularity A/B
-            // and the per-device validation arms are made reproducible.
-            watchdog_slice_budget_window: if watchdog_slice_dispatch_budget_override.is_some() {
-                None
-            } else {
-                watchdog_slice_budget_window_for(
-                    physical_properties.vendor_id,
-                    physical_properties.device_id,
-                )
-            },
+            profile_membership: Vec::new(),
             session_owned: false,
             finished: false,
         })
     }
 
     pub(crate) fn enable_watchdog_submission_slicing(&mut self) {
-        self.watchdog_submission_slicing = self.watchdog_submission_slicing_recommended;
+        self.watchdog_submission_slicing = self.watchdog_policy.slicing_requested;
     }
 
     /// Split long synchronous command streams at safe command boundaries on
@@ -7144,29 +9392,79 @@ impl ComputeBatch {
     /// Set HIERARCHOS_VULKAN_WATCHDOG_SUBMISSIONS=0 to restore the legacy
     /// single-submit path, or =1 to force this behavior on another platform.
     pub(crate) fn watchdog_checkpoint(&mut self) -> Result<()> {
-        self.watchdog_checkpoint_when(
-            self.dispatches_since_submission >= self.watchdog_slice_dispatch_budget,
-        )
+        let due = self.dispatches_since_submission >= self.watchdog_policy.slice_dispatch_budget;
+        self.watchdog_checkpoint_when(due)
     }
 
-    /// Retire the current submission unconditionally when slicing is on. Phase
-    /// boundaries ask for a host-visible completion point at a known place, not
-    /// for a length estimate, so they do not consult the dispatch budget.
-    pub(crate) fn force_watchdog_checkpoint(&mut self) -> Result<()> {
-        self.watchdog_checkpoint_when(true)
+    /// Retire an optional phase boundary. This is the only checkpoint class the
+    /// policy's `phase_coalesce_dispatches` bound may defer; a bound of zero
+    /// retires every optional phase boundary, as the shipping default does.
+    /// Host readback, cancellation and final completion retire the batch
+    /// through their own unconditional submission paths, not through this
+    /// optional phase hook.
+    pub(crate) fn optional_phase_checkpoint(&mut self) -> Result<()> {
+        let due = self
+            .watchdog_policy
+            .phase_boundary_due(self.dispatches_since_submission);
+        self.watchdog_checkpoint_when(due)
     }
 
     fn watchdog_checkpoint_when(&mut self, due: bool) -> Result<()> {
         if self.watchdog_submission_slicing && due && self.dispatches_since_submission > 0 {
-            // `submit_and_restart` replaces the batch and therefore clears the
-            // ordinary per-batch hazard sets. Publish shader writes before the
-            // split so a dependent dispatch recorded in the next submission
-            // still has an explicit Vulkan memory dependency.
-            if !self.pending_shader_writes.is_empty() {
-                self.shader_barrier()?;
+            if self.watchdog_policy.async_pipeline {
+                // Deferred-wait route: publish this slice's memory effects with
+                // one full compute-to-compute barrier (it covers read after
+                // write, write after read and write after write across the
+                // submission boundary), submit the slice asynchronously, and
+                // keep recording into a fresh command buffer. The host wait is
+                // deferred to the next genuine host-consumption boundary.
+                self.slice_boundary_barrier()?;
+                self.submit_and_restart_impl(true)?;
+            } else {
+                // `submit_and_restart` replaces the batch and therefore clears
+                // the ordinary per-batch hazard sets. Publish shader writes
+                // before the split so a dependent dispatch recorded in the next
+                // submission still has an explicit Vulkan memory dependency.
+                if !self.pending_shader_writes.is_empty() {
+                    self.shader_barrier()?;
+                }
+                self.submit_and_restart_impl(false)?;
             }
-            self.submit_and_restart()?;
         }
+        Ok(())
+    }
+
+    /// Full compute-to-compute memory barrier used at a deferred-pipeline slice
+    /// boundary. Unlike the elided `shader_barrier` (source access shader
+    /// write only), it also orders a later write against an earlier read, so
+    /// every hazard class across the submission split has an explicit Vulkan
+    /// memory dependency; queue submission order alone is not relied on.
+    fn slice_boundary_barrier(&mut self) -> Result<()> {
+        if self.pending_shader_buffers.is_empty() {
+            return Ok(());
+        }
+        let barriers = [vk::MemoryBarrier::default()
+            .src_access_mask(vk::AccessFlags::SHADER_READ | vk::AccessFlags::SHADER_WRITE)
+            .dst_access_mask(vk::AccessFlags::SHADER_READ | vk::AccessFlags::SHADER_WRITE)];
+        self.inner.with_command_pool_host_access(|| unsafe {
+            self.inner.device.cmd_pipeline_barrier(
+                self.command_buffer,
+                vk::PipelineStageFlags::COMPUTE_SHADER,
+                vk::PipelineStageFlags::COMPUTE_SHADER,
+                vk::DependencyFlags::empty(),
+                &barriers,
+                &[],
+                &[],
+            );
+        })?;
+        self.shader_barrier_count = self
+            .shader_barrier_count
+            .checked_add(1)
+            .context("Vulkan compute-batch shader-barrier count overflow")?;
+        self.barrier_since_last_dispatch = true;
+        self.pending_shader_buffers.clear();
+        self.pending_shader_reads.clear();
+        self.pending_shader_writes.clear();
         Ok(())
     }
 
@@ -7341,24 +9639,39 @@ impl ComputeBatch {
         }
     }
 
+    fn validate_local_upload_arena_ownership(&self) -> Result<()> {
+        if let UploadArenaStorage::Local(chunks) = &self.upload_arena {
+            if chunks
+                .iter()
+                .any(|chunk| Arc::strong_count(&chunk.buffer.allocation) != 1)
+            {
+                bail!("local Vulkan upload arena unexpectedly contains a shared staging buffer");
+            }
+        }
+        Ok(())
+    }
+
     fn retire_recyclable_buffers_on_timeline(&mut self, semaphore: vk::Semaphore, value: u64) {
         for buffer in self.recyclable_buffer_keepalives.values() {
-            self.inner.register_recyclable_buffer_timeline_use(
+            self.inner.register_buffer_timeline_use(
                 buffer.allocation.buffer,
                 semaphore,
                 value,
             );
         }
         self.recyclable_buffer_keepalives.clear();
+        // Register every bound buffer against the completion point before the
+        // batch releases its keepalive clones. If a caller already dropped the
+        // last external view, the clone's Drop detaches the raw allocation into
+        // the device arena behind this timeline point. The arena therefore
+        // holds no `Arc<GpuBufferAllocation>`, which would keep `DeviceInner`
+        // alive in a reference cycle.
         let bound = std::mem::take(&mut self.bound_buffer_keepalives);
-        self.inner.retire_bound_buffers_on_timeline(
-            bound
-                .into_values()
-                .map(|buffer| Arc::clone(&buffer.allocation))
-                .collect(),
-            semaphore,
-            value,
-        );
+        for buffer in bound.values() {
+            self.inner
+                .register_buffer_timeline_use(buffer.allocation.buffer, semaphore, value);
+        }
+        drop(bound);
         for buffer in self.scratch_lease_keepalives.values() {
             if let Some(lease) = buffer.allocation.scratch_lease {
                 self.inner
@@ -7368,21 +9681,9 @@ impl ComputeBatch {
         self.scratch_lease_keepalives.clear();
     }
 
-    fn detach_timeline_submission_resources(
-        &mut self,
-        semaphore: vk::Semaphore,
-        value: u64,
-    ) -> Result<()> {
+    fn detach_timeline_submission_resources(&mut self, semaphore: vk::Semaphore, value: u64) {
         let local_upload_allocations = match &self.upload_arena {
             UploadArenaStorage::Local(chunks) => {
-                if chunks
-                    .iter()
-                    .any(|chunk| Arc::strong_count(&chunk.buffer.allocation) != 1)
-                {
-                    bail!(
-                        "local Vulkan upload arena unexpectedly contains a shared staging buffer"
-                    );
-                }
                 let chunks = match std::mem::replace(
                     &mut self.upload_arena,
                     UploadArenaStorage::Local(Vec::new()),
@@ -7401,6 +9702,8 @@ impl ComputeBatch {
         let descriptor_pools = std::mem::take(&mut self.descriptor_pools);
         let kernel_timestamp_profile = self.kernel_timestamp_profile.take();
         self.inner.retire_submission_resources_on_timeline(
+            #[cfg(target_os = "android")]
+            std::mem::take(&mut self.android_dispatches),
             command_buffer,
             descriptor_pools,
             local_upload_allocations,
@@ -7408,7 +9711,6 @@ impl ComputeBatch {
             semaphore,
             value,
         );
-        Ok(())
     }
 }
 
@@ -7976,6 +10278,7 @@ impl ComputeBatch {
             .map_err(|err| anyhow!("allocating Vulkan descriptor arena set: {err:?}"))?[0];
         chunk.remaining_sets -= 1;
         chunk.remaining_storage_descriptors -= required_descriptors;
+        crate::profile::record_descriptor_set();
         self.descriptor_sets_allocated = self
             .descriptor_sets_allocated
             .checked_add(1)
@@ -8001,6 +10304,7 @@ impl ComputeBatch {
             return Ok(*descriptor_set);
         }
 
+        let _phase = crate::profile::PhaseGuard::enter("descriptor.prepare");
         let descriptor_set = self.allocate_descriptor_set(layout, binding_count)?;
         let infos: Vec<_> = buffers
             .iter()
@@ -8023,6 +10327,7 @@ impl ComputeBatch {
             })
             .collect();
         unsafe { self.inner.device.update_descriptor_sets(&writes, &[]) };
+        crate::profile::record_descriptor_update();
         self.descriptor_set_cache.insert(key, descriptor_set);
         Ok(descriptor_set)
     }
@@ -8031,7 +10336,13 @@ impl ComputeBatch {
     pub(crate) fn submit(self) -> Result<()> {
         #[cfg(test)]
         submission_report::record(std::panic::Location::caller());
-        self.submit_async()?.wait()
+        let submitted = self.submit_async()?;
+        let wait_started = std::time::Instant::now();
+        let result = submitted.wait();
+        crate::profile::record_wait(
+            wait_started.elapsed().as_nanos().min(u64::MAX as u128) as u64,
+        );
+        result
     }
 
     /// Submit the current command stream synchronously and immediately replace
@@ -8041,15 +10352,19 @@ impl ComputeBatch {
     /// timeouts.
     #[cfg_attr(test, track_caller)]
     pub(crate) fn submit_and_restart(&mut self) -> Result<()> {
+        self.submit_and_restart_impl(false)
+    }
+
+    #[cfg_attr(test, track_caller)]
+    fn submit_and_restart_impl(&mut self, defer_wait: bool) -> Result<()> {
         #[cfg(test)]
         let caller = std::panic::Location::caller();
         #[cfg(test)]
         submission_report::record(caller);
         let device = self.device.clone();
+        let watchdog_policy = self.watchdog_policy;
         let session_owned = self.session_owned;
         let watchdog_submission_slicing = self.watchdog_submission_slicing;
-        let watchdog_slice_dispatch_budget = self.watchdog_slice_dispatch_budget;
-        let watchdog_slice_budget_window = self.watchdog_slice_budget_window;
         let persistent_arena = match &self.upload_arena {
             UploadArenaStorage::Persistent(arena) => Some(Arc::clone(arena)),
             UploadArenaStorage::Local(_) => None,
@@ -8073,23 +10388,67 @@ impl ComputeBatch {
         // submission and completion actually take. This is the one place where
         // "what one submission holds" is a measurement rather than an estimate.
         let retired_dispatches = self.dispatches_since_submission;
-        let budget_is_measured = watchdog_submission_slicing
-            && watchdog_slice_budget_window.is_some()
+        let budget_is_measured = !defer_wait
+            && watchdog_submission_slicing
+            && watchdog_policy.slice_budget_window.is_some()
             && retired_dispatches > 0;
         #[cfg(test)]
         let host_started = Instant::now();
-        let placeholder = Self::new(&device)?;
-        let current = std::mem::replace(self, placeholder);
+        let placeholder = Self::new_with_upload_storage_and_policy(
+            &device,
+            UploadArenaStorage::Local(Vec::new()),
+            watchdog_policy,
+        )?;
+        let mut current = std::mem::replace(self, placeholder);
         #[cfg(test)]
         let mut host_elapsed = host_started.elapsed();
         let started = Instant::now();
-        let submitted = current.submit();
-        let elapsed_micros = u64::try_from(started.elapsed().as_micros()).unwrap_or(u64::MAX);
-        submitted?;
+        let completion = if defer_wait {
+            let permit = self.inner.begin_deferred_pipeline_slice();
+            current.submission_lifecycle = SubmissionLifecycle::DeferredPipeline(permit);
+            let submitted = current.submit_async();
+            let elapsed_micros = u64::try_from(started.elapsed().as_micros()).unwrap_or(u64::MAX);
+            let submitted = submitted?;
+            if let Some(wait) = submitted.timeline_wait() {
+                let point = SubmissionTimelinePoint {
+                    semaphore: wait.semaphore,
+                    value: wait.value,
+                };
+                drop(wait);
+                // Timeline-capable device: the device arena owns the slice's
+                // command buffer, descriptor pools and keepalives until this
+                // value is observed, so dropping the handle is safe.
+                drop(submitted);
+                let oldest = self.inner.defer_pipeline_submission(point)?;
+                if let Some(oldest) = oldest {
+                    self.inner.wait_deferred_pipeline_point(oldest)?;
+                    let _ = self.inner.reap_completed_submission_resources()?;
+                }
+                Ok(())
+            } else {
+                // Genuine fence-backed route: keep the synchronous wait.
+                let wait_started = Instant::now();
+                let result = submitted.wait();
+                crate::profile::record_wait(
+                    wait_started.elapsed().as_nanos().min(u64::MAX as u128) as u64,
+                );
+                result
+            }
+            .map(|()| elapsed_micros)
+        } else {
+            let submitted = current.submit();
+            let elapsed_micros = u64::try_from(started.elapsed().as_micros()).unwrap_or(u64::MAX);
+            submitted.map(|()| elapsed_micros)
+        };
+        let elapsed_micros = completion?;
         if let Some(arena) = persistent_arena {
             #[cfg(test)]
             let arena_started = Instant::now();
-            *self = Self::new_with_persistent_upload_arena(&device, arena)?;
+            *self = Self::new_with_persistent_upload_arena_and_policy(
+                &device,
+                arena,
+                watchdog_policy,
+            )?;
             #[cfg(test)]
             {
                 host_elapsed += arena_started.elapsed();
@@ -8105,14 +10464,15 @@ impl ComputeBatch {
         retired_counts.carry_into(self);
         self.session_owned = session_owned;
         self.watchdog_submission_slicing = watchdog_submission_slicing;
-        self.watchdog_slice_budget_window = watchdog_slice_budget_window;
-        self.watchdog_slice_dispatch_budget = if budget_is_measured {
+        self.watchdog_policy = watchdog_policy;
+        self.submission_lifecycle = SubmissionLifecycle::HostConsumption;
+        self.watchdog_policy.slice_dispatch_budget = if budget_is_measured {
             let calibrated = watchdog_slice_budget_after_retirement(
-                watchdog_slice_dispatch_budget,
+                watchdog_policy.slice_dispatch_budget,
                 retired_dispatches,
                 elapsed_micros,
                 GEN9_WATCHDOG_SLICE_MICROS,
-                watchdog_slice_budget_window,
+                watchdog_policy.slice_budget_window,
             );
             // Publish it for the batches that follow this one, so a bound learned
             // while the graph warms up is not re-learned per step.
@@ -8121,7 +10481,7 @@ impl ComputeBatch {
                 .fetch_max(calibrated, Ordering::Relaxed);
             calibrated
         } else {
-            watchdog_slice_dispatch_budget
+            watchdog_policy.slice_dispatch_budget
         };
         Ok(())
     }
@@ -8212,7 +10572,7 @@ impl ComputeBatch {
     }
 
     fn submit_async_with_raw_binary_semaphores(
-        mut self,
+        self,
         wait: Option<vk::Semaphore>,
         signal: Option<vk::Semaphore>,
     ) -> Result<SubmittedComputeBatch> {
@@ -8222,83 +10582,14 @@ impl ComputeBatch {
         if wait == Some(vk::Semaphore::null()) || signal == Some(vk::Semaphore::null()) {
             bail!("raw external semaphore submission received a null semaphore");
         }
-
-        // A private batch recorded after a session's stages must not overtake
-        // them on the queue.
-        if !self.session_owned {
-            retire_active_compute_session(&self.device)?;
-        }
-        self.record_kernel_timestamp_span_end()?;
-        self.inner
-            .with_command_pool_host_access(|| unsafe {
-                self.inner.device.end_command_buffer(self.command_buffer)
-            })?
-            .map_err(|err| anyhow!("ending Vulkan compute batch: {err:?}"))?;
-
-        if std::env::var_os(SUBMIT_TRACE_ENV).is_some() {
-            eprintln!(
-                "hierarchos_vulkan_submit_trace dispatches={} uploads={} upload_bytes={} shader_barriers={}",
-                self.dispatch_count,
-                self.upload_count,
-                self.upload_bytes,
-                self.shader_barrier_count
-            );
-        }
-        let completion = {
-            let queue_index = self.device.queue_index;
-            let queue = self.inner.queues[queue_index];
-            let _queue_guard = self.inner.queue_locks[queue_index]
-                .lock()
-                .map_err(|_| anyhow!("Vulkan queue lock was poisoned"))?;
-            let timeline = self.inner.reserve_submission_timeline(queue_index)?;
-            let fence = if timeline.is_some() {
-                vk::Fence::null()
-            } else {
-                unsafe {
-                    self.inner
-                        .device
-                        .create_fence(&vk::FenceCreateInfo::default(), None)
-                }
-                .map_err(|err| anyhow!("creating Vulkan compute-batch fence: {err:?}"))?
-            };
-            let command_buffers = [self.command_buffer];
-            let wait_semaphores = wait.into_iter().collect::<Vec<_>>();
-            let wait_stages = vec![vk::PipelineStageFlags::ALL_COMMANDS; wait_semaphores.len()];
-            let mut signal_semaphores = signal.into_iter().collect::<Vec<_>>();
-            let wait_values = vec![0u64; wait_semaphores.len()];
-            let mut signal_values = vec![0u64; signal_semaphores.len()];
-            if let Some((semaphore, value)) = timeline {
-                signal_semaphores.push(semaphore);
-                signal_values.push(value);
-            }
-            let mut timeline_submit = vk::TimelineSemaphoreSubmitInfo::default()
-                .wait_semaphore_values(&wait_values)
-                .signal_semaphore_values(&signal_values);
-            let mut submit = vk::SubmitInfo::default()
-                .wait_semaphores(&wait_semaphores)
-                .wait_dst_stage_mask(&wait_stages)
-                .command_buffers(&command_buffers)
-                .signal_semaphores(&signal_semaphores);
-            if timeline.is_some() {
-                submit = submit.push_next(&mut timeline_submit);
-            }
-            let submits = [submit];
-            if let Err(err) = unsafe { self.inner.device.queue_submit(queue, &submits, fence) } {
-                self.inner.note_vulkan_error(err);
-                if fence != vk::Fence::null() {
-                    unsafe { self.inner.device.destroy_fence(fence, None) };
-                }
-                return Err(anyhow!(
-                    "submitting Vulkan compute batch with external semaphore: {err:?}"
-                ));
-            }
-            self.inner.submissions.fetch_add(1, Ordering::Relaxed);
-            match timeline {
-                Some((semaphore, value)) => SubmissionCompletion::Timeline { semaphore, value },
-                None => SubmissionCompletion::Fence(fence),
-            }
-        };
-        self.into_submitted(completion)
+        self.submit_recorded_with_dependencies(SubmissionDependencies {
+            raw_wait: wait,
+            raw_signal: signal,
+            submission_waits: &[],
+            device_group_waits: &[],
+            device_group_signals: &[],
+            error_context: "submitting Vulkan compute batch with external semaphore",
+        })
     }
 
     pub(crate) fn submit_async_signal_device_group(
@@ -8372,7 +10663,7 @@ impl ComputeBatch {
     }
 
     fn submit_async_with_device_group_semaphores_and_submission_waits(
-        mut self,
+        self,
         submission_waits: &[SubmissionTimelineWait],
         waits: &[(&DeviceGroupSemaphore, u64)],
         signals: &[(&DeviceGroupSemaphore, u64)],
@@ -8398,6 +10689,67 @@ impl ComputeBatch {
                 bail!("submission timeline semaphore values must be positive");
             }
         }
+        self.submit_recorded_with_dependencies(SubmissionDependencies {
+            raw_wait: None,
+            raw_signal: None,
+            submission_waits,
+            device_group_waits: waits,
+            device_group_signals: signals,
+            error_context: "submitting Vulkan compute batch",
+        })
+    }
+
+    /// The single queue-submission choke point. Every submit variant reaches
+    /// `vkQueueSubmit` through this function, so the drain contract is enforced
+    /// in one place: a batch without a deferred-pipeline permit is a
+    /// host-consumption boundary and drains every deferred slice first.
+    fn submit_recorded_with_dependencies(
+        mut self,
+        dependencies: SubmissionDependencies<'_>,
+    ) -> Result<SubmittedComputeBatch> {
+        let lifecycle = std::mem::replace(
+            &mut self.submission_lifecycle,
+            SubmissionLifecycle::HostConsumption,
+        );
+        // Terminal device state refuses every later submission before any
+        // command-buffer recording or queue handoff can reach an unsafe device.
+        if self.inner.terminal_device_unavailable() {
+            return Err(anyhow!(
+                "Vulkan device is in a terminal lost state; submission refused"
+            ));
+        }
+        #[cfg(any(test, feature = "diagnostics"))]
+        if self
+            .inner
+            .take_submission_fault(submission_faults::SubmissionFault::PreSubmit)
+        {
+            // Synthetic pre-submit failure: no completion identity is
+            // registered, no fence or timeline point exists, and the batch
+            // owner releases its command resources through its normal drop.
+            return Err(anyhow!(
+                "simulated pre-submit diagnostic failure before vkQueueSubmit"
+            ));
+        }
+        #[cfg(any(test, feature = "diagnostics"))]
+        if self
+            .inner
+            .take_submission_fault(submission_faults::SubmissionFault::DeviceLost)
+        {
+            // Simulation only: record a terminal state distinct from a genuine
+            // driver loss. In-flight GPU work is not freed by this flag; a
+            // live device still awaits and retires it normally.
+            self.inner.simulated_device_lost.store(true, Ordering::Release);
+            return Err(anyhow!(
+                "simulated terminal device loss diagnostic; submission refused"
+            ));
+        }
+        let deferred_pipeline = matches!(lifecycle, SubmissionLifecycle::DeferredPipeline(_));
+        self.inner.begin_submission(lifecycle)?;
+        // Validate the local upload arena before any GPU work is queued, so
+        // timeline resource detachment below cannot fail after vkQueueSubmit.
+        self.validate_local_upload_arena_ownership()?;
+        // A private batch recorded after a session's stages must not overtake
+        // them on the queue.
         if !self.session_owned {
             retire_active_compute_session(&self.device)?;
         }
@@ -8427,28 +10779,48 @@ impl ComputeBatch {
             let fence = if completion_timeline.is_some() {
                 vk::Fence::null()
             } else {
-                unsafe {
+                let fence = unsafe {
                     self.inner
                         .device
                         .create_fence(&vk::FenceCreateInfo::default(), None)
                 }
-                .map_err(|err| anyhow!("creating Vulkan compute-batch fence: {err:?}"))?
+                .map_err(|err| anyhow!("creating Vulkan compute-batch fence: {err:?}"))?;
+                crate::profile::record_synchronization();
+                fence
             };
             let command_buffers = [self.command_buffer];
             let command_buffer_masks = [self.device.device_mask];
-            let mut wait_semaphores = waits
-                .iter()
-                .map(|(semaphore, _)| semaphore.shared.semaphore)
-                .collect::<Vec<_>>();
-            wait_semaphores.extend(submission_waits.iter().map(|wait| wait.semaphore));
+            let mut wait_semaphores = dependencies.raw_wait.into_iter().collect::<Vec<_>>();
+            let mut wait_values = vec![0u64; wait_semaphores.len()];
+            wait_semaphores.extend(
+                dependencies
+                    .device_group_waits
+                    .iter()
+                    .map(|(semaphore, _)| semaphore.shared.semaphore),
+            );
+            wait_values.extend(dependencies.device_group_waits.iter().map(|(_, value)| *value));
+            wait_semaphores.extend(
+                dependencies
+                    .submission_waits
+                    .iter()
+                    .map(|wait| wait.semaphore),
+            );
+            wait_values.extend(dependencies.submission_waits.iter().map(|wait| wait.value));
             let wait_stages = vec![vk::PipelineStageFlags::ALL_COMMANDS; wait_semaphores.len()];
-            let mut signal_semaphores = signals
-                .iter()
-                .map(|(semaphore, _)| semaphore.shared.semaphore)
-                .collect::<Vec<_>>();
-            let mut wait_values = waits.iter().map(|(_, value)| *value).collect::<Vec<_>>();
-            wait_values.extend(submission_waits.iter().map(|wait| wait.value));
-            let mut signal_values = signals.iter().map(|(_, value)| *value).collect::<Vec<_>>();
+            let mut signal_semaphores = dependencies.raw_signal.into_iter().collect::<Vec<_>>();
+            let mut signal_values = vec![0u64; signal_semaphores.len()];
+            signal_semaphores.extend(
+                dependencies
+                    .device_group_signals
+                    .iter()
+                    .map(|(semaphore, _)| semaphore.shared.semaphore),
+            );
+            signal_values.extend(
+                dependencies
+                    .device_group_signals
+                    .iter()
+                    .map(|(_, value)| *value),
+            );
             let wait_device_indices =
                 vec![self.device.device_group_local_index; wait_semaphores.len()];
             let mut signal_device_indices =
@@ -8459,9 +10831,15 @@ impl ComputeBatch {
                 signal_device_indices.push(self.device.device_group_local_index);
             }
             let uses_timeline = completion_timeline.is_some()
-                || !submission_waits.is_empty()
-                || waits.iter().any(|(semaphore, _)| semaphore.is_timeline())
-                || signals.iter().any(|(semaphore, _)| semaphore.is_timeline());
+                || !dependencies.submission_waits.is_empty()
+                || dependencies
+                    .device_group_waits
+                    .iter()
+                    .any(|(semaphore, _)| semaphore.is_timeline())
+                || dependencies
+                    .device_group_signals
+                    .iter()
+                    .any(|(semaphore, _)| semaphore.is_timeline());
             let mut group_submit = vk::DeviceGroupSubmitInfo::default()
                 .wait_semaphore_device_indices(&wait_device_indices)
                 .command_buffer_device_masks(&command_buffer_masks)
@@ -8481,20 +10859,82 @@ impl ComputeBatch {
                 submit = submit.push_next(&mut group_submit);
             }
             let submits = [submit];
+            #[cfg(any(test, feature = "diagnostics"))]
+            if self
+                .inner
+                .take_submission_fault(submission_faults::SubmissionFault::QueueSubmit)
+            {
+                // Synthetic queue-submit failure: the driver call is skipped,
+                // no submission or completion identity is registered, and the
+                // fence created for this batch is destroyed exactly once.
+                if fence != vk::Fence::null() {
+                    unsafe { self.inner.device.destroy_fence(fence, None) };
+                }
+                return Err(anyhow!(
+                    "{}: simulated queue-submit diagnostic failure (driver call skipped)",
+                    dependencies.error_context
+                ));
+            }
             if let Err(err) = unsafe { self.inner.device.queue_submit(queue, &submits, fence) } {
                 self.inner.note_vulkan_error(err);
                 if fence != vk::Fence::null() {
                     unsafe { self.inner.device.destroy_fence(fence, None) };
                 }
-                return Err(anyhow!("submitting Vulkan compute batch: {err:?}"));
+                return Err(anyhow!("{}: {err:?}", dependencies.error_context));
             }
             self.inner.submissions.fetch_add(1, Ordering::Relaxed);
+            match completion_timeline {
+                Some(_) => {
+                    self.inner
+                        .timeline_completion_submissions
+                        .fetch_add(1, Ordering::Relaxed);
+                }
+                None => {
+                    self.inner
+                        .fence_completion_submissions
+                        .fetch_add(1, Ordering::Relaxed);
+                }
+            }
+            let default_op = if self.dispatches_since_submission > 0 {
+                "compute"
+            } else {
+                "transfer"
+            };
+            let completion_route = match (deferred_pipeline, completion_timeline.is_some()) {
+                (true, true) => "timeline_deferred",
+                (true, false) => "fence_deferred_wait",
+                (false, true) => "timeline_host_wait",
+                (false, false) => "fence_host_wait",
+            };
+            crate::profile::record_submission(
+                default_op,
+                self.dispatches_since_submission as u64,
+                self.upload_bytes as u64,
+                &self.profile_membership,
+                completion_route,
+            );
             match completion_timeline {
                 Some((semaphore, value)) => SubmissionCompletion::Timeline { semaphore, value },
                 None => SubmissionCompletion::Fence(fence),
             }
         };
-        self.into_submitted(completion)
+        let submitted = self.into_submitted(completion)?;
+        #[cfg(any(test, feature = "diagnostics"))]
+        if submitted
+            .inner
+            .take_submission_fault(submission_faults::SubmissionFault::PostSubmit)
+        {
+            // The driver accepted the work; the error is reported after the
+            // submission. Dropping the batch handle keeps the completion
+            // identity owned: the timeline route waits and reaps the detached
+            // resources exactly once, and the fence route joins and destroys
+            // its fence before returning.
+            drop(submitted);
+            return Err(anyhow!(
+                "simulated post-submit diagnostic failure after successful vkQueueSubmit"
+            ));
+        }
+        Ok(submitted)
     }
 
     fn into_submitted(mut self, completion: SubmissionCompletion) -> Result<SubmittedComputeBatch> {
@@ -8504,9 +10944,10 @@ impl ComputeBatch {
             SubmissionCompletion::Timeline { semaphore, value } => {
                 self.emit_dispatch_dependency_trace();
                 self.retire_recyclable_buffers_on_timeline(semaphore, value);
-                self.detach_timeline_submission_resources(semaphore, value)?;
-                // Bound-buffer keepalives were handed to the device arena above,
-                // so the higher-level owner can still disappear immediately.
+                self.detach_timeline_submission_resources(semaphore, value);
+                // Bound buffers were registered against the completion point
+                // above, so the higher-level owner can still disappear
+                // immediately while the arena retains any detached allocation.
                 self.uses_persistent_upload_arena().then_some(self)
             }
             SubmissionCompletion::Fence(_) => Some(self),
@@ -8520,6 +10961,8 @@ impl ComputeBatch {
     }
 
     fn finish_submission_diagnostics(&mut self) -> Result<()> {
+        #[cfg(target_os = "android")]
+        android::completed(&mut self.android_dispatches);
         self.emit_kernel_timestamp_profile()?;
         self.emit_dispatch_dependency_trace();
         Ok(())
@@ -8633,11 +11076,14 @@ impl ComputeBatch {
                 query,
             );
         })?;
+        let (phase, op) = crate::profile::dispatch_sample_context();
         chunk.samples.push(KernelTimestampSample {
             shader: shader_signature,
             shape,
             groups,
             after_barrier,
+            op,
+            phase,
         });
         profile.pending_sample = true;
         Ok(())
@@ -8891,6 +11337,21 @@ impl SubmittedComputeBatch {
                     .batch
                     .as_mut()
                     .context("fence-backed Vulkan submission lost its batch resource owner")?;
+                batch.inner.fence_wait_calls.fetch_add(1, Ordering::Relaxed);
+                #[cfg(any(test, feature = "diagnostics"))]
+                if batch
+                    .inner
+                    .take_submission_fault(submission_faults::SubmissionFault::FenceWait)
+                {
+                    // Synthetic fence wait failure: the fence stays owned by
+                    // this batch and is joined and destroyed by the drop path,
+                    // so GPU work is still awaited before its resources retire
+                    // and completion is never reported from the failed wait.
+                    return Err(anyhow!(
+                        "simulated fence wait diagnostic failure; fence retained by the batch"
+                    ));
+                }
+                let wait_started = Instant::now();
                 let wait_result = batch
                     .inner
                     .device
@@ -8899,13 +11360,36 @@ impl SubmittedComputeBatch {
                         batch.inner.note_vulkan_error(err);
                         anyhow!("waiting for Vulkan compute-batch fence: {err:?}")
                     });
+                let wait_finished = Instant::now();
+                emit_completion_wait(
+                    "fence",
+                    "wait",
+                    fence.as_raw() as u64,
+                    0,
+                    wait_started,
+                    wait_finished,
+                    wait_result.is_ok(),
+                );
+                let retire_started = Instant::now();
                 batch.inner.device.destroy_fence(fence, None);
+                emit_completion_retire("fence", 1, retire_started, Instant::now());
                 self.completed = true;
                 wait_result?;
                 return batch.finish_submission_diagnostics();
             },
             SubmissionCompletion::Timeline { semaphore, value } => {
+                let wait_started = Instant::now();
                 let wait_result = self.inner.wait_submission_timeline(semaphore, value);
+                let wait_finished = Instant::now();
+                emit_completion_wait(
+                    "timeline",
+                    "wait",
+                    value,
+                    semaphore.as_raw() as u64,
+                    wait_started,
+                    wait_finished,
+                    wait_result.is_ok(),
+                );
                 if wait_result.is_err() {
                     self.completed = true;
                 }
@@ -8934,8 +11418,21 @@ impl SubmissionTimelineWait {
     }
 
     pub(crate) fn wait(&self) -> Result<()> {
-        self.inner
-            .wait_submission_timeline(self.semaphore, self.value)?;
+        let wait_started = Instant::now();
+        let result = self
+            .inner
+            .wait_submission_timeline(self.semaphore, self.value);
+        let wait_finished = Instant::now();
+        emit_completion_wait(
+            "timeline",
+            "wait",
+            self.value,
+            self.semaphore.as_raw() as u64,
+            wait_started,
+            wait_finished,
+            result.is_ok(),
+        );
+        result?;
         let _ = self.inner.reap_completed_submission_resources()?;
         Ok(())
     }
@@ -8955,13 +11452,27 @@ impl Drop for SubmittedComputeBatch {
                     if let Some(batch) = self.batch.as_ref() {
                         unsafe {
                             if !batch.inner.device_lost.load(Ordering::Acquire) {
-                                if let Err(err) =
-                                    batch.inner.device.wait_for_fences(&[fence], true, u64::MAX)
-                                {
+                                batch.inner.fence_wait_calls.fetch_add(1, Ordering::Relaxed);
+                                let wait_started = Instant::now();
+                                let wait_result =
+                                    batch.inner.device.wait_for_fences(&[fence], true, u64::MAX);
+                                let wait_finished = Instant::now();
+                                emit_completion_wait(
+                                    "fence",
+                                    "drop",
+                                    fence.as_raw() as u64,
+                                    0,
+                                    wait_started,
+                                    wait_finished,
+                                    wait_result.is_ok(),
+                                );
+                                if let Err(err) = wait_result {
                                     batch.inner.note_vulkan_error(err);
                                 }
                             }
+                            let retire_started = Instant::now();
                             batch.inner.device.destroy_fence(fence, None);
+                            emit_completion_retire("fence", 1, retire_started, Instant::now());
                         }
                     }
                 }
@@ -9012,6 +11523,7 @@ fn emit_kernel_timestamp_profile_for_inner(
         by_shader.entry(signature).or_default().dispatches = dispatches;
     }
     let mut placement = HashMap::<(u64, u64), KernelTimestampPlacement>::new();
+    let mut by_op = std::collections::BTreeMap::<(Option<&'static str>, &'static str), (u128, u64)>::new();
     let mut total_ticks = 0u128;
     let mut total_dispatches = 0usize;
     for chunk in &profile.chunks {
@@ -9044,6 +11556,9 @@ fn emit_kernel_timestamp_profile_for_inner(
             let stats = by_shader.entry(sample.shader).or_default();
             stats.sampled = stats.sampled.saturating_add(1);
             stats.ticks = stats.ticks.saturating_add(ticks);
+            let op_entry = by_op.entry((sample.phase, sample.op)).or_default();
+            op_entry.0 = op_entry.0.saturating_add(ticks);
+            op_entry.1 = op_entry.1.saturating_add(1);
             let entry = placement.entry((sample.shader, sample.shape)).or_default();
             entry.groups = sample.groups;
             if sample.after_barrier {
@@ -9071,6 +11586,37 @@ fn emit_kernel_timestamp_profile_for_inner(
     let total_gpu_ns = (total_ticks as f64 * profile.timestamp_period_ns)
         .round()
         .clamp(0.0, u64::MAX as f64) as u64;
+    // Per-operation attribution has no per-operation dispatch count, so it is
+    // reported only when every dispatch was sampled (the production stride of
+    // one). A diagnostic stride above one would otherwise publish raw sampled
+    // ticks as if they were totals; kernel categories below stay scaled by
+    // their exact dispatch counts.
+    let every_dispatch_sampled = by_shader
+        .values()
+        .all(|stats| stats.sampled == stats.dispatches);
+    if every_dispatch_sampled {
+        crate::profile::note_operation_gpu_timing_available();
+        for ((phase, op), (ticks, sampled)) in by_op {
+            let gpu_ns = (ticks as f64 * profile.timestamp_period_ns)
+                .round()
+                .clamp(0.0, u64::MAX as f64) as u64;
+            crate::profile::record_gpu_dispatch(phase, op, gpu_ns, sampled);
+        }
+    } else {
+        crate::profile::note_operation_gpu_timing_unavailable("timestamp_sampling_incomplete");
+    }
+    for (&signature, stats) in &by_shader {
+        let name = shader_debug_name(signature).unwrap_or("unknown");
+        let gpu_ns = (stats.ticks as f64 * profile.timestamp_period_ns)
+            .round()
+            .clamp(0.0, u64::MAX as f64) as u64;
+        crate::profile::record_gpu_category(
+            kernel_profile_category(name),
+            gpu_ns,
+            stats.dispatches as u64,
+            stats.sampled as u64,
+        );
+    }
     inner
         .kernel_timestamp_profile_samples
         .fetch_add(1, Ordering::AcqRel);
@@ -9300,7 +11846,10 @@ fn kernel_profile_category(shader_name: &str) -> &'static str {
         }
     } else if shader_name.starts_with("cross_entropy_linear_") {
         "loss.lm-projection"
-    } else if shader_name.starts_with("cross_entropy_") {
+    } else if shader_name.starts_with("cross_entropy_")
+        || shader_name.contains("cross_entropy")
+        || shader_name == "ordered_f32_sum"
+    {
         "loss.cross-entropy"
     } else if shader_name.starts_with("embedding_") {
         "token.embedding"
@@ -9308,6 +11857,32 @@ fn kernel_profile_category(shader_name: &str) -> &'static str {
         "rwkv.recurrent"
     } else if shader_name.starts_with("layer_norm_") {
         "normalization.layer-norm"
+    } else if shader_name.contains("rms_norm")
+        || shader_name.starts_with("android_rms")
+        || shader_name.starts_with("android_welford")
+        || shader_name.starts_with("welford_")
+    {
+        "normalization.rms-norm"
+    } else if shader_name.starts_with("transformer_attention")
+        || shader_name.starts_with("android_attention")
+        || shader_name.starts_with("attention_")
+        || shader_name.contains("flash_attention")
+    {
+        "attention.core"
+    } else if shader_name.contains("rope") {
+        "attention.rope"
+    } else if shader_name.contains("lora_scaled_add") || shader_name.starts_with("lora_") {
+        "peft.lora"
+    } else if shader_name.starts_with("transformer_scale_copy")
+        || shader_name.starts_with("scale_copy")
+        || shader_name.starts_with("fill_zero")
+        || shader_name.starts_with("copy_")
+    {
+        "copies.clears"
+    } else if shader_name.starts_with("transformer_qkv_concat")
+        || shader_name.starts_with("qkv_concat")
+    {
+        "attention.qkv-concat"
     } else if shader_name.starts_with("linear") || shader_name.starts_with("parameter_matmul_") {
         "projection.linear"
     } else if shader_name.starts_with("rosa_") {
@@ -9328,6 +11903,8 @@ fn kernel_profile_category(shader_name: &str) -> &'static str {
         || shader_name.starts_with("relu2_")
         || shader_name.starts_with("sigmoid_")
         || shader_name.starts_with("silu_")
+        || shader_name.starts_with("android_silu")
+        || shader_name.starts_with("transformer_elementwise")
         || shader_name.starts_with("tanh_")
         || shader_name.starts_with("vector_add")
     {
@@ -9344,7 +11921,12 @@ fn align_up(value: usize, alignment: usize) -> Option<usize> {
         .map(|aligned| aligned & !(alignment - 1))
 }
 
-pub(crate) struct ComputeKernel {
+#[cfg(not(target_os = "android"))]
+pub(crate) type ComputeKernel = CompiledKernel;
+#[cfg(target_os = "android")]
+pub(crate) type ComputeKernel = android::DeferredKernel;
+
+pub(crate) struct CompiledKernel {
     inner: Arc<DeviceInner>,
     descriptor_set_layout: vk::DescriptorSetLayout,
     pipeline_layout: vk::PipelineLayout,
@@ -9376,7 +11958,7 @@ impl BindingAccess {
     }
 }
 
-impl ComputeKernel {
+impl CompiledKernel {
     /// FNV-1a signature of the SPIR-V this kernel was built from.
     ///
     /// This value is the shader component of the pipeline cache key, so it is
@@ -9446,6 +12028,8 @@ impl ComputeKernel {
         required_subgroup_size: Option<u32>,
     ) -> Result<Self> {
         let effective_subgroup_size = required_subgroup_size.or(device.inner.required_subgroup_size);
+        #[cfg(target_os = "android")]
+        android::admit_module(device, spirv, binding_accesses.len(), push_constant_size, effective_subgroup_size)?;
         let binding_count = binding_accesses.len();
         if binding_count == 0 {
             bail!("compute kernel requires at least one storage buffer binding");
@@ -9501,6 +12085,8 @@ impl ComputeKernel {
 
         let words = read_spv(&mut Cursor::new(spirv)).context("decoding embedded SPIR-V")?;
         let shader_info = vk::ShaderModuleCreateInfo::default().code(&words);
+        #[cfg(all(target_os = "android", debug_assertions))]
+        eprintln!("creating pipeline {:?} {shader_signature:016x}", shader_debug_name(shader_signature));
         let shader_module =
             match unsafe { device.inner.device.create_shader_module(&shader_info, None) } {
                 Ok(module) => module,
@@ -9545,6 +12131,8 @@ impl ComputeKernel {
             }
         };
         let shared_pipeline = Arc::new(SharedComputePipeline {
+            #[cfg(target_os = "android")]
+            trace: android::Pipeline::loaded(&words, shader_module, effective_subgroup_size),
             inner: Arc::clone(&device.inner),
             pipeline,
         });
@@ -9577,6 +12165,9 @@ impl ComputeKernel {
         if !Arc::ptr_eq(&self.inner, &batch.inner) {
             bail!("compute kernel and batch belong to different Vulkan devices");
         }
+        let profile_dispatch = crate::profile::dispatch_record_start();
+        #[cfg(target_os = "android")]
+        android::validate_regions(batch, buffers, groups)?;
         // Zero any freshly allocated intermediate this dispatch is the first
         // reader of. The fill lands in this command buffer ahead of the
         // dispatch, so the kernel sees the zeros the allocation promised.
@@ -9657,6 +12248,7 @@ impl ComputeKernel {
                     &[],
                 );
             })?;
+            crate::profile::record_descriptor_bind();
             batch.bound_descriptor_pipeline_layout = Some(self.pipeline_layout_signature);
             batch.bound_descriptor_layout = Some(self.descriptor_layout_signature);
             batch.bound_descriptor_set = Some(descriptor_set);
@@ -9710,7 +12302,11 @@ impl ComputeKernel {
                 .cmd_dispatch(batch.command_buffer, groups[0], groups[1], groups[2]);
         })?;
         batch.record_kernel_timestamp_end()?;
+        #[cfg(target_os = "android")]
+        android::record(self, batch, groups, push_constants);
         batch.finish_shader_dispatch(self.shader_signature, buffers, &self.binding_accesses);
+        #[cfg(all(target_os = "android", feature = "diagnostics"))]
+        android::snapshot(batch, buffers, &self.binding_accesses)?;
         // On the watchdog platforms (Linux AMD, and the Intel Gen9 target on
         // Windows), a single command buffer containing a full training phase can
         // run far beyond the driver's default job timeout even when each dispatch
@@ -9722,8 +12318,23 @@ impl ComputeKernel {
         // every other device keeps the legacy batching behavior, and the
         // environment overrides can disable/force or re-granulate the policy for
         // diagnosis.
+        if let Some(op) = crate::profile::dispatch_record_end(profile_dispatch) {
+            note_profile_dispatch(&mut batch.profile_membership, op);
+        }
         batch.watchdog_checkpoint()?;
         Ok(())
+    }
+}
+
+/// Accumulate one recorded dispatch into its submission's exact operation
+/// membership. Only called while attribution is enabled (the dispatch timer
+/// returns the operation class only then), so production recording never pays
+/// for this vector.
+fn note_profile_dispatch(membership: &mut Vec<(&'static str, u64)>, op: &'static str) {
+    if let Some(entry) = membership.iter_mut().find(|(name, _)| *name == op) {
+        entry.1 = entry.1.saturating_add(1);
+    } else {
+        membership.push((op, 1));
     }
 }
 
@@ -9752,9 +12363,96 @@ fn fnv1a64(bytes: &[u8]) -> u64 {
 #[cfg(test)]
 mod tests {
     #[test]
-    fn recorded_weight_uploads_retire_together_inside_a_session() -> anyhow::Result<()> {
+    fn reusable_buffer_pool_limits_parse_and_bound_overrides() {
+        assert_eq!(
+            super::parse_reusable_buffer_pool_limits(None, None),
+            (64, 64 << 20)
+        );
+        assert_eq!(
+            super::parse_reusable_buffer_pool_limits(Some("0"), Some("0")),
+            (0, 0)
+        );
+        assert_eq!(
+            super::parse_reusable_buffer_pool_limits(Some(" 16 "), Some(" 4 ")),
+            (16, 4 << 20)
+        );
+        assert_eq!(
+            super::parse_reusable_buffer_pool_limits(Some("4097"), Some("1025")),
+            (64, 64 << 20)
+        );
+        assert_eq!(
+            super::parse_reusable_buffer_pool_limits(Some("junk"), Some("-1")),
+            (64, 64 << 20)
+        );
+        assert_eq!(
+            super::parse_reusable_buffer_pool_limits(Some(""), Some("")),
+            (64, 64 << 20)
+        );
+    }
+
+    #[test]
+    fn profile_membership_accumulates_dispatches_per_operation() {
+        let mut membership = Vec::new();
+        super::note_profile_dispatch(&mut membership, "forward.norm");
+        super::note_profile_dispatch(&mut membership, "backward.base_linear_input_grad");
+        super::note_profile_dispatch(&mut membership, "forward.norm");
+        assert_eq!(
+            membership,
+            vec![
+                ("forward.norm", 2),
+                ("backward.base_linear_input_grad", 1),
+            ]
+        );
+    }
+
+    #[test]
+    fn recycled_host_visible_buffers_reuse_trim_with_exact_contents() -> anyhow::Result<()> {
         let device = super::VulkanDevice::new()?;
         let baseline_bytes = device.memory_stats()?.live_buffer_bytes;
+        let before = device.submission_arena_stats()?;
+        let first = super::GpuBuffer::new_recyclable_host_visible(&device, 64)?;
+        first.write_f32(&[1.5, -2.25, 0.0, 7.0])?;
+        assert_eq!(first.read_f32(4)?, vec![1.5, -2.25, 0.0, 7.0]);
+        drop(first);
+        let stats = device.submission_arena_stats()?;
+        assert_eq!(stats.reusable_buffer_count, 1);
+        assert_eq!(stats.reusable_buffer_bytes, 64);
+        // A smaller request reuses the pooled allocation and must not observe
+        // stale bytes from the previous user inside its own range.
+        let second = super::GpuBuffer::new_recyclable_host_visible(&device, 32)?;
+        let stats = device.submission_arena_stats()?;
+        assert_eq!(
+            stats.buffer_allocation_reused,
+            before.buffer_allocation_reused + 1
+        );
+        assert_eq!(stats.reusable_buffer_count, 0);
+        assert_eq!(stats.reusable_buffer_bytes, 0);
+        second.write_f32(&[-5.0, 9.0])?;
+        assert_eq!(second.read_f32(2)?, vec![-5.0, 9.0]);
+        drop(second);
+        let stats = device.submission_arena_stats()?;
+        assert_eq!(stats.reusable_buffer_count, 1);
+        assert_eq!(stats.reusable_buffer_bytes, 64);
+        // Adaptive trimming releases the pooled allocation without counting
+        // it as an eviction.
+        let trimmed = device.trim_reusable_buffer_pool();
+        assert_eq!(trimmed, 1);
+        let stats = device.submission_arena_stats()?;
+        assert_eq!(stats.reusable_buffer_count, 0);
+        assert_eq!(stats.reusable_buffer_bytes, 0);
+        assert_eq!(
+            stats.reusable_buffer_trimmed,
+            before.reusable_buffer_trimmed + 1
+        );
+        assert_eq!(stats.reusable_buffer_evictions, before.reusable_buffer_evictions);
+        assert_eq!(device.memory_stats()?.live_buffer_bytes, baseline_bytes);
+        Ok(())
+    }
+
+    #[test]
+    fn recorded_weight_uploads_retire_together_inside_a_session() -> anyhow::Result<()> {
+        let device = super::VulkanDevice::new()?;
+        let baseline = device.memory_stats()?;
         let session = device.begin_compute_session()?;
         let before = device.submission_count();
         let mut batch = device.compute_batch()?;
@@ -9767,7 +12465,232 @@ mod tests {
         assert_eq!(b.read_u32(2)?, vec![u32::MAX, 7]);
         session.finish(Ok(()))?;
         drop((a, b));
+        // Logical accounting reports the release without trimming the
+        // legitimate reuse cache: the retired upload buffers are gone while
+        // readback staging stays pooled.
+        let after = device.memory_stats()?;
+        assert_eq!(
+            after.logical_live_buffer_bytes,
+            baseline.logical_live_buffer_bytes
+        );
+        assert!(after.reusable_pool_bytes >= baseline.reusable_pool_bytes);
+        // Trimming the pool reclaims the cached staging and restores the legacy
+        // total as well.
+        let _ = device.trim_reusable_buffer_pool();
+        assert_eq!(device.memory_stats()?.live_buffer_bytes, baseline.live_buffer_bytes);
+        Ok(())
+    }
+
+    #[test]
+    fn batched_uploads_complete_in_one_submission_with_exact_values() -> anyhow::Result<()> {
+        let device = super::VulkanDevice::new()?;
+        let baseline_bytes = device.memory_stats()?.live_buffer_bytes;
+        let a = super::GpuBuffer::new(&device, 4 * 4)?;
+        let b = super::GpuBuffer::new(&device, 2 * 4)?;
+        a.write_f32(&[9.0, 9.0, 9.0, 9.0])?;
+        b.write_f32(&[8.0, 8.0])?;
+        let before = device.submission_count();
+        super::GpuBuffer::write_many_f32(&[
+            (&a, &[1.0, -2.0, 3.5, 0.0]),
+            (&b, &[4.25, -7.5]),
+        ])?;
+        assert_eq!(
+            device.submission_count() - before,
+            1,
+            "batched upload must use one submission for the whole group"
+        );
+        assert_eq!(a.read_f32(4)?, vec![1.0, -2.0, 3.5, 0.0]);
+        assert_eq!(b.read_f32(2)?, vec![4.25, -7.5]);
+        // Non-finite input must be rejected before any buffer is modified.
+        let error = super::GpuBuffer::write_many_f32(&[
+            (&a, &[5.0, 5.0, 5.0, 5.0]),
+            (&b, &[f32::NAN, 1.0]),
+        ])
+        .unwrap_err();
+        assert!(error.to_string().contains("non-finite"));
+        assert_eq!(a.read_f32(4)?, vec![1.0, -2.0, 3.5, 0.0]);
+        assert_eq!(b.read_f32(2)?, vec![4.25, -7.5]);
+        drop((a, b));
+        // A single tensor larger than the 16 MiB chunk bound must split into
+        // bounded submissions rather than allocate one oversized slab.
+        let large_len = (4 * 1024 * 1024) + 1;
+        let large = super::GpuBuffer::new(&device, large_len * 4)?;
+        let mut large_values = vec![0.0f32; large_len];
+        large_values[0] = 2.5;
+        large_values[large_len - 1] = -3.5;
+        let before_large = device.submission_count();
+        super::GpuBuffer::write_many_f32(&[(&large, &large_values)])?;
+        assert_eq!(device.submission_count() - before_large, 2);
+        let large_read = large.read_f32(large_len)?;
+        assert_eq!(large_read[0], 2.5);
+        assert_eq!(large_read[large_len - 1], -3.5);
+        drop((large, large_values, large_read));
+        // The batched upload stages through recyclable host-visible slabs.
+        // Trim the retired pool before comparing live device bytes.
+        let _ = device.trim_reusable_buffer_pool();
         assert_eq!(device.memory_stats()?.live_buffer_bytes, baseline_bytes);
+        Ok(())
+    }
+
+    #[test]
+    fn batched_transfer_controls_cover_boundaries_pending_clears_and_errors() -> anyhow::Result<()>
+    {
+        let device = super::VulkanDevice::new()?;
+        // Empty inputs cost no submission and return no spans.
+        let before = device.submission_count();
+        super::GpuBuffer::write_many_f32(&[])?;
+        assert!(super::GpuBuffer::read_many_f32(&[])?.is_empty());
+        assert_eq!(device.submission_count(), before);
+
+        // Non-aligned logical lengths keep exact values in one submission.
+        let one = super::GpuBuffer::new(&device, 4)?;
+        let three = super::GpuBuffer::new(&device, 12)?;
+        let seven = super::GpuBuffer::new(&device, 28)?;
+        let before = device.submission_count();
+        super::GpuBuffer::write_many_f32(&[
+            (&one, &[-1.5]),
+            (&three, &[2.0, -3.25, 4.5]),
+            (&seven, &[0.5, -0.25, 8.0, -9.5, 10.25, -11.0, 12.75]),
+        ])?;
+        assert_eq!(device.submission_count() - before, 1);
+        assert_eq!(one.read_f32(1)?, vec![-1.5]);
+        assert_eq!(three.read_f32(3)?, vec![2.0, -3.25, 4.5]);
+        assert_eq!(
+            seven.read_f32(7)?,
+            vec![0.5, -0.25, 8.0, -9.5, 10.25, -11.0, 12.75]
+        );
+        let before = device.submission_count();
+        let spans = super::GpuBuffer::read_many_f32(&[(&seven, 7), (&one, 1), (&three, 3)])?;
+        assert_eq!(device.submission_count() - before, 1);
+        assert_eq!(
+            spans,
+            vec![
+                vec![0.5, -0.25, 8.0, -9.5, 10.25, -11.0, 12.75],
+                vec![-1.5],
+                vec![2.0, -3.25, 4.5],
+            ]
+        );
+        let error = super::GpuBuffer::read_many_f32(&[(&one, 2)]).unwrap_err();
+        assert!(error.to_string().contains("exceeds buffer size"));
+
+        // A repeated destination applies items in order (last write wins).
+        let duplicate = super::GpuBuffer::new(&device, 16)?;
+        let before = device.submission_count();
+        super::GpuBuffer::write_many_f32(&[
+            (&duplicate, &[1.0, 2.0, 3.0, 4.0]),
+            (&duplicate, &[5.0, 6.0, 7.0, 8.0]),
+        ])?;
+        assert_eq!(device.submission_count() - before, 1);
+        assert_eq!(duplicate.read_f32(4)?, vec![5.0, 6.0, 7.0, 8.0]);
+
+        // Validation rejects the whole batch before touching any buffer.
+        let small = super::GpuBuffer::new(&device, 8)?;
+        small.write_f32(&[42.0, 43.0])?;
+        let error = super::GpuBuffer::write_many_f32(&[
+            (&small, &[1.0, 2.0]),
+            (&small, &[3.0, 4.0, 5.0]),
+        ])
+        .unwrap_err();
+        assert!(error.to_string().contains("exceeds buffer size"));
+        assert_eq!(small.read_f32(2)?, vec![42.0, 43.0]);
+
+        // Buffers from a different device are refused before any copy.
+        let other = super::VulkanDevice::new()?;
+        let foreign = super::GpuBuffer::new(&other, 8)?;
+        let error = super::GpuBuffer::write_many_f32(&[
+            (&small, &[9.0, 10.0]),
+            (&foreign, &[1.0, 2.0]),
+        ])
+        .unwrap_err();
+        assert!(error.to_string().contains("different Vulkan devices"));
+        assert_eq!(small.read_f32(2)?, vec![42.0, 43.0]);
+
+        // A pending zero clear must be consumed before the upload copy so the
+        // deferred fill can never overwrite the uploaded values later.
+        let clears_before = device.pending_clear_stats()?.pending_entries;
+        let pending = super::GpuBuffer::zeros_f32(&device, 8)?;
+        assert!(device.pending_clear_stats()?.pending_entries > clears_before);
+        super::GpuBuffer::write_many_f32(&[(
+            &pending,
+            &[1.0, -2.0, 3.0, -4.0, 5.5, -6.5, 7.25, -8.75],
+        )])?;
+        assert_eq!(
+            pending.read_f32(8)?,
+            vec![1.0, -2.0, 3.0, -4.0, 5.5, -6.5, 7.25, -8.75]
+        );
+        // A later unrelated write and read must not re-run a stale clear.
+        pending.write_f32(&[9.0, 9.0, 9.0, 9.0, 9.0, 9.0, 9.0, 9.0])?;
+        assert_eq!(pending.read_f32(8)?, vec![9.0; 8]);
+
+        // Host-visible destinations are visible to the host after the batch.
+        let host_visible = super::GpuBuffer::new_recyclable_host_visible(&device, 3 * 4)?;
+        super::GpuBuffer::write_many_f32(&[(&host_visible, &[0.25, -0.5, 0.75])])?;
+        assert_eq!(host_visible.read_f32(3)?, vec![0.25, -0.5, 0.75]);
+
+        // Exact bound: 4 Mi words (16 MiB) fits one submission.
+        let boundary_len = 4 * 1024 * 1024;
+        let boundary = super::GpuBuffer::new(&device, boundary_len * 4)?;
+        let mut boundary_values = vec![0.0f32; boundary_len];
+        boundary_values[0] = 1.25;
+        boundary_values[boundary_len - 1] = -2.25;
+        let before = device.submission_count();
+        super::GpuBuffer::write_many_f32(&[(&boundary, &boundary_values)])?;
+        assert_eq!(device.submission_count() - before, 1);
+        let boundary_read = boundary.read_f32(boundary_len)?;
+        assert_eq!(boundary_read[0], 1.25);
+        assert_eq!(boundary_read[boundary_len - 1], -2.25);
+        drop(boundary_read);
+
+        // Two tensors whose combined size crosses 16 MiB produce two bounded
+        // submissions; values at the chunk split stay exact.
+        let chunk_len = (5 * 1024 * 1024) / 2;
+        let split = 4 * 1024 * 1024 - chunk_len;
+        let first = super::GpuBuffer::new(&device, chunk_len * 4)?;
+        let second = super::GpuBuffer::new(&device, chunk_len * 4)?;
+        let mut first_values = vec![0.0f32; chunk_len];
+        first_values[0] = 11.0;
+        first_values[chunk_len - 1] = 12.0;
+        let mut second_values = vec![0.0f32; chunk_len];
+        second_values[0] = 21.0;
+        second_values[split - 1] = 22.0;
+        second_values[split] = 23.0;
+        second_values[chunk_len - 1] = 24.0;
+        let before = device.submission_count();
+        super::GpuBuffer::write_many_f32(&[(&first, &first_values), (&second, &second_values)])?;
+        assert_eq!(
+            device.submission_count() - before,
+            2,
+            "the combined upload must split into two bounded submissions"
+        );
+        let first_read = first.read_f32(chunk_len)?;
+        assert_eq!(first_read[0], 11.0);
+        assert_eq!(first_read[chunk_len - 1], 12.0);
+        drop(first_read);
+        let second_read = second.read_f32(chunk_len)?;
+        assert_eq!(second_read[0], 21.0);
+        assert_eq!(second_read[split - 1], 22.0);
+        assert_eq!(second_read[split], 23.0);
+        assert_eq!(second_read[chunk_len - 1], 24.0);
+
+        drop((
+            one,
+            three,
+            seven,
+            duplicate,
+            small,
+            foreign,
+            pending,
+            host_visible,
+            boundary,
+            boundary_values,
+            first,
+            first_values,
+            second,
+            second_values,
+            second_read,
+        ));
+        let _ = device.trim_reusable_buffer_pool();
+        let _ = other.trim_reusable_buffer_pool();
         Ok(())
     }
 
@@ -9836,7 +12759,8 @@ mod tests {
 
     use super::{
         insert_free_range, intern_kernel_layouts, is_intel_gen9_pci_id, kernel_profile_category,
-        take_aligned_range, timestamp_delta, view_key_overlaps,
+        take_aligned_range, timestamp_delta, view_key_overlaps, WatchdogPlatform,
+        WatchdogPolicyOverrides, WatchdogSubmissionPolicy,
         watchdog_slice_budget_after_retirement, watchdog_slice_budget_window_for,
         watchdog_slice_dispatch_budget_for, watchdog_submission_slicing_enabled_for,
         BufferRegionKey, ComputeBatch, ComputeKernel, DescriptorLayoutSignature, GpuBuffer,
@@ -10728,6 +13652,629 @@ mod tests {
     }
 
     #[test]
+    fn deferred_pipeline_drain_choke_point_preserves_dependent_results() -> Result<()> {
+        let device = VulkanDevice::new()?;
+        if !device.inner.submission_timeline_enabled {
+            eprintln!("skipping deferred pipeline drain test: timeline semaphore unavailable");
+            return Ok(());
+        }
+        assert_eq!(device.submission_completion_route(), "timeline");
+        let input = GpuBuffer::zeros_f32(&device, 4)?;
+        let first_weight = GpuBuffer::zeros_f32(&device, 4)?;
+        let intermediate = GpuBuffer::zeros_f32(&device, 1)?;
+        let second_weight = GpuBuffer::zeros_f32(&device, 1)?;
+        let output = GpuBuffer::zeros_f32(&device, 1)?;
+        let kernel = ComputeKernel::new(
+            &device,
+            include_bytes!("../shaders/linear_forward.spv"),
+            3,
+            16,
+        )?;
+        let mut commands = ComputeBatch::new(&device)?;
+        commands.watchdog_submission_slicing = true;
+        commands.watchdog_policy.async_pipeline = true;
+        commands.watchdog_policy.slice_dispatch_budget = 1;
+        commands.upload_f32(&input, &[1.0, 2.0, 3.0, 4.0])?;
+        commands.upload_f32(&first_weight, &[2.0, 3.0, 4.0, 5.0])?;
+        commands.upload_f32(&second_weight, &[2.0])?;
+        let first_push_words = [1u32, 4, 1, 0];
+        kernel.record_dispatch(
+            &mut commands,
+            &[&input, &first_weight, &intermediate],
+            bytemuck::cast_slice(&first_push_words),
+            [1, 1, 1],
+        )?;
+        assert_eq!(
+            device
+                .inner
+                .deferred_pipeline_submissions
+                .lock()
+                .map_err(|_| anyhow!("deferred pipeline lock poisoned"))?
+                .len(),
+            1,
+            "the first slice wait must be deferred"
+        );
+        let second_push_words = [1u32, 1, 1, 0];
+        kernel.record_dispatch(
+            &mut commands,
+            &[&intermediate, &second_weight, &output],
+            bytemuck::cast_slice(&second_push_words),
+            [1, 1, 1],
+        )?;
+        assert_eq!(
+            device
+                .inner
+                .deferred_pipeline_submissions
+                .lock()
+                .map_err(|_| anyhow!("deferred pipeline lock poisoned"))?
+                .len(),
+            2
+        );
+        // No permit: this ordinary submission is a host-consumption boundary
+        // and must drain both deferred slices before queueing its own work.
+        commands.submit()?;
+        assert!(device
+            .inner
+            .deferred_pipeline_submissions
+            .lock()
+            .map_err(|_| anyhow!("deferred pipeline lock poisoned"))?
+            .is_empty());
+        let actual = output.read_f32(1)?[0];
+        assert!(
+            (actual - 80.0).abs() <= 1.0e-6,
+            "deferred-sliced dependent dispatches produced {actual}"
+        );
+        let stats = device.submission_arena_stats()?;
+        assert_eq!(stats.in_flight_submissions, 0);
+        assert!(stats.timeline_completion_submissions >= 3);
+        Ok(())
+    }
+
+    #[test]
+    fn fence_backed_deferred_fallback_executes_exact_work_and_reports_route() -> Result<()> {
+        let device = VulkanDevice::new()?;
+        // The hardware capability is unchanged; only the completion route is
+        // declined so the production fence-backed fallback runs verbatim.
+        assert!(device.inner.submission_timeline_enabled);
+        device
+            .inner
+            .force_fence_completion
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+        assert_eq!(device.submission_completion_route(), "fence");
+        let before = device.submission_arena_stats()?;
+        let input = GpuBuffer::zeros_f32(&device, 4)?;
+        let first_weight = GpuBuffer::zeros_f32(&device, 4)?;
+        let intermediate = GpuBuffer::zeros_f32(&device, 1)?;
+        let second_weight = GpuBuffer::zeros_f32(&device, 1)?;
+        let output = GpuBuffer::zeros_f32(&device, 1)?;
+        let kernel = ComputeKernel::new(
+            &device,
+            include_bytes!("../shaders/linear_forward.spv"),
+            3,
+            16,
+        )?;
+        let mut commands = ComputeBatch::new(&device)?;
+        commands.watchdog_submission_slicing = true;
+        commands.watchdog_policy.async_pipeline = true;
+        commands.watchdog_policy.slice_dispatch_budget = 1;
+        commands.upload_f32(&input, &[1.0, 2.0, 3.0, 4.0])?;
+        commands.upload_f32(&first_weight, &[2.0, 3.0, 4.0, 5.0])?;
+        commands.upload_f32(&second_weight, &[2.0])?;
+        let first_push_words = [1u32, 4, 1, 0];
+        kernel.record_dispatch(
+            &mut commands,
+            &[&input, &first_weight, &intermediate],
+            bytemuck::cast_slice(&first_push_words),
+            [1, 1, 1],
+        )?;
+        // The fence-backed slice is joined synchronously: no deferred point.
+        assert!(device
+            .inner
+            .deferred_pipeline_submissions
+            .lock()
+            .map_err(|_| anyhow!("deferred pipeline lock poisoned"))?
+            .is_empty());
+        let second_push_words = [1u32, 1, 1, 0];
+        kernel.record_dispatch(
+            &mut commands,
+            &[&intermediate, &second_weight, &output],
+            bytemuck::cast_slice(&second_push_words),
+            [1, 1, 1],
+        )?;
+        assert!(device
+            .inner
+            .deferred_pipeline_submissions
+            .lock()
+            .map_err(|_| anyhow!("deferred pipeline lock poisoned"))?
+            .is_empty());
+        commands.submit()?;
+        let actual = output.read_f32(1)?[0];
+        assert!(
+            (actual - 80.0).abs() <= 1.0e-6,
+            "fence-backed deferred dispatches produced {actual}"
+        );
+        let after = device.submission_arena_stats()?;
+        assert!(
+            after.fence_completion_submissions > before.fence_completion_submissions,
+            "the fence completion route must have executed"
+        );
+        assert_eq!(
+            after.timeline_completion_submissions,
+            before.timeline_completion_submissions,
+            "the fence route must not signal a completion timeline"
+        );
+        assert_eq!(after.in_flight_submissions, 0);
+        Ok(())
+    }
+
+    #[test]
+    fn fence_backed_submission_waits_and_releases_when_dropped() -> Result<()> {
+        let device = VulkanDevice::new()?;
+        device
+            .inner
+            .force_fence_completion
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+        assert_eq!(device.submission_completion_route(), "fence");
+        let source = GpuBuffer::from_f32(&device, &[1.25, -2.5, 3.75, 4.5])?;
+        let destination = GpuBuffer::zeros_f32(&device, 4)?;
+        let before = device.submission_arena_stats()?;
+        {
+            let mut commands = ComputeBatch::new(&device)?;
+            commands.copy_f32_range(&source, 0, &destination, 0, 4)?;
+            let submitted = commands.submit_async()?;
+            assert!(
+                submitted.timeline_wait().is_none(),
+                "the fence-backed route must expose no timeline wait"
+            );
+            // Drop without wait: the fence path joins the queue and releases
+            // the batch and its fence before returning.
+        }
+        let after = device.submission_arena_stats()?;
+        assert!(after.fence_completion_submissions > before.fence_completion_submissions);
+        assert_eq!(after.in_flight_submissions, 0);
+        assert_eq!(destination.read_f32(4)?, vec![1.25, -2.5, 3.75, 4.5]);
+        Ok(())
+    }
+
+    #[test]
+    fn dropped_deferred_pipeline_batch_keeps_in_flight_slice_owned() -> Result<()> {
+        let device = VulkanDevice::new()?;
+        if !device.inner.submission_timeline_enabled {
+            eprintln!("skipping deferred drop test: timeline semaphore unavailable");
+            return Ok(());
+        }
+        let input = GpuBuffer::zeros_f32(&device, 4)?;
+        let weight = GpuBuffer::zeros_f32(&device, 4)?;
+        let intermediate = GpuBuffer::zeros_f32(&device, 1)?;
+        let kernel = ComputeKernel::new(
+            &device,
+            include_bytes!("../shaders/linear_forward.spv"),
+            3,
+            16,
+        )?;
+        let mut commands = ComputeBatch::new(&device)?;
+        commands.watchdog_submission_slicing = true;
+        commands.watchdog_policy.async_pipeline = true;
+        commands.watchdog_policy.slice_dispatch_budget = 1;
+        commands.upload_f32(&input, &[1.0, 2.0, 3.0, 4.0])?;
+        commands.upload_f32(&weight, &[2.0, 3.0, 4.0, 5.0])?;
+        let push_words = [1u32, 4, 1, 0];
+        kernel.record_dispatch(
+            &mut commands,
+            &[&input, &weight, &intermediate],
+            bytemuck::cast_slice(&push_words),
+            [1, 1, 1],
+        )?;
+        assert_eq!(
+            device
+                .inner
+                .deferred_pipeline_submissions
+                .lock()
+                .map_err(|_| anyhow!("deferred pipeline lock poisoned"))?
+                .len(),
+            1
+        );
+        // Simulate an error/cancellation path that drops the recording batch
+        // after a deferred slice was queued, without its final submit.
+        drop(commands);
+        assert_eq!(
+            device
+                .inner
+                .deferred_pipeline_submissions
+                .lock()
+                .map_err(|_| anyhow!("deferred pipeline lock poisoned"))?
+                .len(),
+            1,
+            "the dropped batch must not lose ownership of the in-flight slice"
+        );
+        let pending = device.submission_arena_stats()?;
+        assert!(
+            pending.in_flight_submissions >= 1,
+            "the slice resources stay owned by the device arena"
+        );
+        // The next genuine host read is a host-consumption boundary: it drains
+        // the slice before submitting and the produced value is valid.
+        assert_eq!(intermediate.read_f32(1)?[0], 40.0);
+        assert!(device
+            .inner
+            .deferred_pipeline_submissions
+            .lock()
+            .map_err(|_| anyhow!("deferred pipeline lock poisoned"))?
+            .is_empty());
+        Ok(())
+    }
+
+    #[test]
+    fn device_release_drains_pending_deferred_slice() -> Result<()> {
+        let device = VulkanDevice::new()?;
+        if !device.inner.submission_timeline_enabled {
+            eprintln!("skipping device release test: timeline semaphore unavailable");
+            return Ok(());
+        }
+        let input = GpuBuffer::zeros_f32(&device, 4)?;
+        let weight = GpuBuffer::zeros_f32(&device, 4)?;
+        let output = GpuBuffer::zeros_f32(&device, 1)?;
+        let kernel = ComputeKernel::new(
+            &device,
+            include_bytes!("../shaders/linear_forward.spv"),
+            3,
+            16,
+        )?;
+        let mut commands = ComputeBatch::new(&device)?;
+        commands.watchdog_submission_slicing = true;
+        commands.watchdog_policy.async_pipeline = true;
+        commands.watchdog_policy.slice_dispatch_budget = 1;
+        commands.upload_f32(&input, &[1.0, 2.0, 3.0, 4.0])?;
+        commands.upload_f32(&weight, &[2.0, 3.0, 4.0, 5.0])?;
+        let push_words = [1u32, 4, 1, 0];
+        kernel.record_dispatch(
+            &mut commands,
+            &[&input, &weight, &output],
+            bytemuck::cast_slice(&push_words),
+            [1, 1, 1],
+        )?;
+        assert_eq!(
+            device
+                .inner
+                .deferred_pipeline_submissions
+                .lock()
+                .map_err(|_| anyhow!("deferred pipeline lock poisoned"))?
+                .len(),
+            1
+        );
+        // Release every owner while the deferred slice is still unobserved:
+        // DeviceInner::drop waits the device idle before destroying the
+        // timeline semaphore and the arena resources.
+        let queued = device.memory_accounting()?;
+        assert!(
+            queued.in_flight_bytes > 0,
+            "pending deferred slice must hold in-flight upload accounting"
+        );
+        let weak_inner = Arc::downgrade(&device.inner);
+        drop(commands);
+        drop(kernel);
+        drop(output);
+        drop(weight);
+        drop(input);
+        drop(device);
+        assert!(
+            weak_inner.upgrade().is_none(),
+            "releasing the last owner must drop DeviceInner after draining the deferred slice"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn diagnostic_presubmit_failure_registers_no_completion_and_releases_resources() -> Result<()> {
+        use super::submission_faults::SubmissionFault;
+        let device = VulkanDevice::new()?;
+        let source = GpuBuffer::from_f32(&device, &[1.0, 2.0, 3.0, 4.0])?;
+        let destination = GpuBuffer::zeros_f32(&device, 4)?;
+        let before = device.submission_arena_stats()?;
+        device
+            .inner
+            .arm_submission_fault(Some(SubmissionFault::PreSubmit));
+        let mut commands = ComputeBatch::new(&device)?;
+        commands.copy_f32_range(&source, 0, &destination, 0, 4)?;
+        let error = commands.submit().expect_err("pre-submit fault must fail");
+        assert!(format!("{error:#}").contains("simulated pre-submit"));
+        let after = device.submission_arena_stats()?;
+        assert_eq!(
+            after.timeline_completion_submissions, before.timeline_completion_submissions,
+            "pre-submit failure must not register a timeline completion"
+        );
+        assert_eq!(
+            after.fence_completion_submissions, before.fence_completion_submissions,
+            "pre-submit failure must not register a fence submission"
+        );
+        assert_eq!(after.in_flight_submissions, 0);
+        assert_eq!(after.in_flight_buffer_allocations, 0);
+        assert_eq!(after.in_flight_bound_buffer_allocations, 0);
+        // The same device accepts a later valid submission with exact results.
+        let mut commands = ComputeBatch::new(&device)?;
+        commands.copy_f32_range(&source, 0, &destination, 0, 4)?;
+        commands.submit()?;
+        assert_eq!(destination.read_f32(4)?, vec![1.0, 2.0, 3.0, 4.0]);
+        Ok(())
+    }
+
+    #[test]
+    fn diagnostic_queue_submit_failure_skips_driver_and_keeps_resources_owned() -> Result<()> {
+        use super::submission_faults::SubmissionFault;
+        let device = VulkanDevice::new()?;
+        let source = GpuBuffer::from_f32(&device, &[4.0, 3.0, 2.0, 1.0])?;
+        let destination = GpuBuffer::zeros_f32(&device, 4)?;
+        let before = device.submission_arena_stats()?;
+        device
+            .inner
+            .arm_submission_fault(Some(SubmissionFault::QueueSubmit));
+        let mut commands = ComputeBatch::new(&device)?;
+        commands.copy_f32_range(&source, 0, &destination, 0, 4)?;
+        let error = commands.submit().expect_err("queue-submit fault must fail");
+        let text = format!("{error:#}");
+        assert!(text.contains("simulated queue-submit"));
+        assert!(text.contains("driver call skipped"));
+        let after = device.submission_arena_stats()?;
+        assert_eq!(
+            after.timeline_completion_submissions, before.timeline_completion_submissions
+        );
+        assert_eq!(
+            after.fence_completion_submissions, before.fence_completion_submissions
+        );
+        assert_eq!(after.in_flight_submissions, 0);
+        assert_eq!(after.in_flight_bound_buffer_allocations, 0);
+        // A genuine fence-route batch also fails synthetically without leaking.
+        device
+            .inner
+            .force_fence_completion
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+        device
+            .inner
+            .arm_submission_fault(Some(SubmissionFault::QueueSubmit));
+        let mut commands = ComputeBatch::new(&device)?;
+        commands.copy_f32_range(&source, 0, &destination, 0, 4)?;
+        assert!(commands.submit().is_err());
+        let after_fence = device.submission_arena_stats()?;
+        assert_eq!(
+            after_fence.fence_completion_submissions, before.fence_completion_submissions,
+            "synthetic queue-submit failure must not count as a fence submission"
+        );
+        assert_eq!(after_fence.in_flight_submissions, 0);
+        device
+            .inner
+            .force_fence_completion
+            .store(false, std::sync::atomic::Ordering::SeqCst);
+        let mut commands = ComputeBatch::new(&device)?;
+        commands.copy_f32_range(&source, 0, &destination, 0, 4)?;
+        commands.submit()?;
+        assert_eq!(destination.read_f32(4)?, vec![4.0, 3.0, 2.0, 1.0]);
+        Ok(())
+    }
+
+    #[test]
+    fn diagnostic_post_submit_error_keeps_completion_registered_and_retires_once() -> Result<()> {
+        use super::submission_faults::SubmissionFault;
+        let device = VulkanDevice::new()?;
+        if !device.inner.submission_timeline_enabled {
+            eprintln!("skipping post-submit fault test: timeline semaphore unavailable");
+            return Ok(());
+        }
+        let source = GpuBuffer::from_f32(&device, &[8.0, 7.0, 6.0, 5.0])?;
+        let destination = GpuBuffer::zeros_f32(&device, 4)?;
+        let before = device.submission_arena_stats()?;
+        device
+            .inner
+            .arm_submission_fault(Some(SubmissionFault::PostSubmit));
+        let mut commands = ComputeBatch::new(&device)?;
+        commands.copy_f32_range(&source, 0, &destination, 0, 4)?;
+        let error = commands
+            .submit_async()
+            .err()
+            .expect("post-submit fault must report an error");
+        assert!(format!("{error:#}").contains("simulated post-submit"));
+        let mut after = device.submission_arena_stats()?;
+        assert_eq!(
+            after.timeline_completion_submissions,
+            before.timeline_completion_submissions + 1,
+            "the queue submission itself must have succeeded"
+        );
+        assert!(
+            after.in_flight_submissions <= before.in_flight_submissions + 1,
+            "completion identity must stay registered or retire, never duplicate"
+        );
+        // The lightweight handle does not join the queue on Drop; the device
+        // arena owns the registered completion until the GPU reaches it.
+        let started = std::time::Instant::now();
+        while after.in_flight_submissions > before.in_flight_submissions
+            && started.elapsed() < std::time::Duration::from_secs(10)
+        {
+            std::thread::sleep(std::time::Duration::from_millis(1));
+            after = device.submission_arena_stats()?;
+        }
+        assert_eq!(after.in_flight_submissions, before.in_flight_submissions);
+        assert_eq!(
+            after.timeline_reaped_submissions,
+            before.timeline_reaped_submissions + 1,
+            "owned completion retires exactly once after the error"
+        );
+        assert_eq!(after.in_flight_bound_buffer_allocations, 0);
+        assert_eq!(destination.read_f32(4)?, vec![8.0, 7.0, 6.0, 5.0]);
+        let mut commands = ComputeBatch::new(&device)?;
+        commands.copy_f32_range(&source, 0, &destination, 0, 4)?;
+        commands.submit()?;
+        Ok(())
+    }
+
+    #[test]
+    fn diagnostic_deferred_wait_failure_retains_registration_until_later_success() -> Result<()> {
+        use super::submission_faults::SubmissionFault;
+        let device = VulkanDevice::new()?;
+        if !device.inner.submission_timeline_enabled {
+            eprintln!("skipping deferred wait fault test: timeline semaphore unavailable");
+            return Ok(());
+        }
+        let input = GpuBuffer::zeros_f32(&device, 4)?;
+        let weight = GpuBuffer::zeros_f32(&device, 4)?;
+        let output = GpuBuffer::zeros_f32(&device, 1)?;
+        let kernel = ComputeKernel::new(
+            &device,
+            include_bytes!("../shaders/linear_forward.spv"),
+            3,
+            16,
+        )?;
+        let mut commands = ComputeBatch::new(&device)?;
+        commands.watchdog_submission_slicing = true;
+        commands.watchdog_policy.async_pipeline = true;
+        commands.watchdog_policy.slice_dispatch_budget = 1;
+        commands.upload_f32(&input, &[1.0, 2.0, 3.0, 4.0])?;
+        commands.upload_f32(&weight, &[2.0, 3.0, 4.0, 5.0])?;
+        let push_words = [1u32, 4, 1, 0];
+        kernel.record_dispatch(
+            &mut commands,
+            &[&input, &weight, &output],
+            bytemuck::cast_slice(&push_words),
+            [1, 1, 1],
+        )?;
+        assert_eq!(
+            device
+                .inner
+                .deferred_pipeline_submissions
+                .lock()
+                .map_err(|_| anyhow!("deferred pipeline lock poisoned"))?
+                .len(),
+            1
+        );
+        device
+            .inner
+            .arm_submission_fault(Some(SubmissionFault::DeferredWait));
+        // A host-consumption boundary drains the deferred slice; the injected
+        // wait error leaves the completion point registered.
+        let mut host = ComputeBatch::new(&device)?;
+        let destination = GpuBuffer::zeros_f32(&device, 1)?;
+        host.copy_f32(&output, &destination, 1)?;
+        let error = host.submit().expect_err("deferred wait fault must fail");
+        assert!(format!("{error:#}").contains("simulated deferred timeline wait"));
+        assert_eq!(
+            device
+                .inner
+                .deferred_pipeline_submissions
+                .lock()
+                .map_err(|_| anyhow!("deferred pipeline lock poisoned"))?
+                .len(),
+            1,
+            "failed deferred wait must retain the in-flight registration"
+        );
+        let pending = device.submission_arena_stats()?;
+        // `submission_arena_stats` reaps completed GPU work, so on a fast host
+        // the slice may already be complete while its failed wait registration
+        // is retained in `deferred_pipeline_submissions` (asserted above). No
+        // deferred completion may be reported until a later wait succeeds.
+        assert_eq!(pending.deferred_wait_completions, 0);
+        let before_drain = pending.deferred_wait_completions;
+        assert_eq!(output.read_f32(1)?[0], 40.0);
+        let after = device.submission_arena_stats()?;
+        assert!(after.deferred_wait_completions > before_drain);
+        assert!(device
+            .inner
+            .deferred_pipeline_submissions
+            .lock()
+            .map_err(|_| anyhow!("deferred pipeline lock poisoned"))?
+            .is_empty());
+        let mut commands = ComputeBatch::new(&device)?;
+        commands.copy_f32(&input, &output, 1)?;
+        commands.submit()?;
+        assert_eq!(output.read_f32(1)?[0], 1.0);
+        Ok(())
+    }
+
+    #[test]
+    fn diagnostic_fence_wait_failure_keeps_fence_owned_and_later_wait_retires() -> Result<()> {
+        use super::submission_faults::SubmissionFault;
+        let device = VulkanDevice::new()?;
+        device
+            .inner
+            .force_fence_completion
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+        assert_eq!(device.submission_completion_route(), "fence");
+        let source = GpuBuffer::from_f32(&device, &[9.0, 8.0, 7.0, 6.0])?;
+        let destination = GpuBuffer::zeros_f32(&device, 4)?;
+        let before = device.submission_arena_stats()?;
+        device
+            .inner
+            .arm_submission_fault(Some(SubmissionFault::FenceWait));
+        let mut commands = ComputeBatch::new(&device)?;
+        commands.copy_f32_range(&source, 0, &destination, 0, 4)?;
+        let submitted = commands.submit_async()?;
+        assert!(submitted.timeline_wait().is_none());
+        let error = submitted.wait().expect_err("fence wait fault must fail");
+        assert!(format!("{error:#}").contains("simulated fence wait"));
+        let after = device.submission_arena_stats()?;
+        assert_eq!(
+            after.fence_completion_submissions,
+            before.fence_completion_submissions + 1
+        );
+        assert!(
+            after.fence_wait_calls >= before.fence_wait_calls + 2,
+            "failed wait and owner drop join the fence before destroy"
+        );
+        assert_eq!(after.in_flight_submissions, 0);
+        assert_eq!(
+            destination.read_f32(4)?,
+            vec![9.0, 8.0, 7.0, 6.0],
+            "fence ownership kept the GPU work awaited before retirement"
+        );
+        let mut commands = ComputeBatch::new(&device)?;
+        commands.copy_f32_range(&source, 0, &destination, 0, 4)?;
+        commands.submit()?;
+        Ok(())
+    }
+
+    #[test]
+    fn diagnostic_simulated_device_lost_refuses_further_submissions() -> Result<()> {
+        use super::submission_faults::SubmissionFault;
+        let device = VulkanDevice::new()?;
+        assert!(!device.device_is_lost());
+        let source = GpuBuffer::from_f32(&device, &[1.0, 1.0, 1.0, 1.0])?;
+        let destination = GpuBuffer::zeros_f32(&device, 4)?;
+        device
+            .inner
+            .arm_submission_fault(Some(SubmissionFault::DeviceLost));
+        let mut commands = ComputeBatch::new(&device)?;
+        commands.copy_f32_range(&source, 0, &destination, 0, 4)?;
+        let error = commands
+            .submit()
+            .expect_err("simulated device loss must refuse the submission");
+        assert!(format!("{error:#}").contains("simulated terminal device loss"));
+        assert!(
+            device.device_is_lost(),
+            "simulated terminal device state must be recorded as terminal"
+        );
+        let before = device.submission_arena_stats()?;
+        let mut commands = ComputeBatch::new(&device)?;
+        commands.copy_f32_range(&source, 0, &destination, 0, 4)?;
+        let terminal = commands
+            .submit()
+            .expect_err("terminal device must refuse further work");
+        assert!(format!("{terminal:#}").contains("terminal lost state"));
+        let after = device.submission_arena_stats()?;
+        assert_eq!(
+            after.timeline_completion_submissions + after.fence_completion_submissions,
+            before.timeline_completion_submissions + before.fence_completion_submissions,
+            "no work may enter a terminal device"
+        );
+        assert!(
+            device.device_loss_is_simulated() && !device.inner.device_lost.load(std::sync::atomic::Ordering::Acquire),
+            "simulation must stay distinct from a genuine driver-reported loss"
+        );
+        // A simulated loss keeps the live wait-idle teardown path; only a
+        // genuine driver loss skips it.
+        drop(destination);
+        drop(source);
+        drop(device);
+        Ok(())
+    }
+
+    #[test]
     fn timeline_submission_arena_defers_transient_scratch_reuse_until_epoch() -> Result<()> {
         let device = VulkanDevice::new()?;
         if !device.inner.submission_timeline_enabled {
@@ -11097,6 +14644,171 @@ mod tests {
     }
 
     #[test]
+    fn watchdog_policy_platform_defaults_and_boundaries_are_explicit() {
+        let overrides = WatchdogPolicyOverrides::default();
+        let android = WatchdogSubmissionPolicy::resolve(
+            WatchdogPlatform::Android,
+            0x5143,
+            0xffff,
+            0,
+            &overrides,
+        );
+        assert_eq!(
+            android,
+            WatchdogSubmissionPolicy {
+                slicing_requested: true,
+                async_pipeline: true,
+                slice_dispatch_budget: 1024,
+                slice_budget_window: None,
+                phase_coalesce_dispatches: 0,
+            },
+            "Android keeps the 1024-dispatch watchdog limit and deferred waits, with phase coalescing off"
+        );
+        assert!(
+            android.phase_boundary_due(1),
+            "a zero coalescing bound retires every optional phase boundary"
+        );
+        let desktop = WatchdogSubmissionPolicy::resolve(
+            WatchdogPlatform::Desktop,
+            0x1002,
+            0x164E,
+            0,
+            &overrides,
+        );
+        assert_eq!(desktop.slice_dispatch_budget, 1);
+        assert!(!desktop.async_pipeline);
+        assert_eq!(desktop.phase_coalesce_dispatches, 0);
+        assert_eq!(desktop.slicing_requested, AMD_WATCHDOG_PLATFORM);
+        assert_eq!(desktop.slice_budget_window, None);
+
+        let experimental = WatchdogPolicyOverrides {
+            phase_coalesce_dispatches: Some(std::ffi::OsString::from("128")),
+            ..WatchdogPolicyOverrides::default()
+        };
+        let coalesced = WatchdogSubmissionPolicy::resolve(
+            WatchdogPlatform::Android,
+            0x5143,
+            0xffff,
+            0,
+            &experimental,
+        );
+        assert_eq!(coalesced.phase_coalesce_dispatches, 128);
+        assert!(!coalesced.phase_boundary_due(1));
+        assert!(!coalesced.phase_boundary_due(127));
+        assert!(coalesced.phase_boundary_due(128));
+        assert_eq!(coalesced.slice_dispatch_budget, 1024);
+
+        let invalid = WatchdogPolicyOverrides {
+            phase_coalesce_dispatches: Some(std::ffi::OsString::from("nope")),
+            ..WatchdogPolicyOverrides::default()
+        };
+        assert_eq!(
+            WatchdogSubmissionPolicy::resolve(
+                WatchdogPlatform::Android,
+                0x5143,
+                0xffff,
+                0,
+                &invalid,
+            )
+            .phase_coalesce_dispatches,
+            0,
+            "an unusable coalesce override falls back to the platform default"
+        );
+
+        let diagnostic = WatchdogPolicyOverrides {
+            submissions: Some(std::ffi::OsString::from("0")),
+            slice_dispatch_budget: Some(std::ffi::OsString::from("64")),
+            async_pipeline: Some(std::ffi::OsString::from("0")),
+            phase_coalesce_dispatches: Some(std::ffi::OsString::from("5")),
+        };
+        let overridden = WatchdogSubmissionPolicy::resolve(
+            WatchdogPlatform::Android,
+            0x5143,
+            0xffff,
+            0,
+            &diagnostic,
+        );
+        assert!(!overridden.slicing_requested);
+        assert_eq!(overridden.slice_dispatch_budget, 64);
+        assert_eq!(overridden.slice_budget_window, None);
+        assert!(!overridden.async_pipeline);
+        assert_eq!(overridden.phase_coalesce_dispatches, 5);
+
+    }
+
+    #[test]
+    fn watchdog_coalescing_defers_only_optional_phase_boundaries() -> Result<()> {
+        let device = VulkanDevice::new()?;
+        let input = GpuBuffer::zeros_f32(&device, 4)?;
+        let weight = GpuBuffer::zeros_f32(&device, 4)?;
+        let output = GpuBuffer::zeros_f32(&device, 4)?;
+        let kernel = ComputeKernel::new(
+            &device,
+            include_bytes!("../shaders/linear_forward.spv"),
+            3,
+            16,
+        )?;
+        let push_words = [1u32, 4, 1, 0];
+        let record = |commands: &mut ComputeBatch| {
+            kernel.record_dispatch(
+                commands,
+                &[&input, &weight, &output],
+                bytemuck::cast_slice(&push_words),
+                [1, 1, 1],
+            )
+        };
+        let mut commands = ComputeBatch::new(&device)?;
+        commands.upload_f32(&input, &[1.0, 2.0, 3.0, 4.0])?;
+        commands.upload_f32(&weight, &[2.0, 3.0, 4.0, 5.0])?;
+        commands.watchdog_submission_slicing = true;
+        commands.watchdog_policy.async_pipeline = false;
+        commands.watchdog_policy.slice_budget_window = None;
+        commands.watchdog_policy.slice_dispatch_budget = 16;
+        commands.watchdog_policy.phase_coalesce_dispatches = 3;
+
+        record(&mut commands)?;
+        commands.optional_phase_checkpoint()?;
+        assert_eq!(
+            commands.dispatches_since_submission, 1,
+            "coalescing defers an optional phase flush below the bound"
+        );
+        assert_eq!(commands.dispatch_count, 1);
+
+        commands.watchdog_policy.slice_dispatch_budget = 1;
+        commands.watchdog_checkpoint()?;
+        assert_eq!(
+            commands.dispatches_since_submission, 0,
+            "the ordinary watchdog budget retires even below the coalescing bound"
+        );
+        assert_eq!(commands.dispatch_count, 1, "counts survive the retirement");
+        commands.watchdog_policy.slice_dispatch_budget = 16;
+
+        for _ in 0..3 {
+            record(&mut commands)?;
+        }
+        assert_eq!(commands.dispatches_since_submission, 3);
+        commands.optional_phase_checkpoint()?;
+        assert_eq!(
+            commands.dispatches_since_submission, 0,
+            "the optional phase flush retires at the coalescing bound"
+        );
+        assert_eq!(commands.dispatch_count, 4);
+
+        commands.watchdog_policy.slice_dispatch_budget = 2;
+        record(&mut commands)?;
+        assert_eq!(commands.dispatches_since_submission, 1);
+        record(&mut commands)?;
+        assert_eq!(
+            commands.dispatches_since_submission, 0,
+            "the watchdog budget retires regardless of the coalescing bound"
+        );
+        assert_eq!(commands.dispatch_count, 6);
+        commands.submit()?;
+        assert_eq!(output.read_f32(1)?, vec![40.0]);
+        Ok(())
+    }
+
+    #[test]
     fn watchdog_slice_budget_retires_on_accumulated_length() -> Result<()> {
         // The budget is a real gate, not a comment: below it a stream stays in one
         // submission, at it the submission is retired, and the replacement batch
@@ -11118,8 +14830,8 @@ mod tests {
         // HIERARCHOS_VULKAN_WATCHDOG_SLICE_DISPATCHES produces -- is not a seed
         // for the measured bound, so this test pins it the way the constructor
         // does when that override is set.
-        commands.watchdog_slice_budget_window = None;
-        commands.watchdog_slice_dispatch_budget = 4;
+        commands.watchdog_policy.slice_budget_window = None;
+        commands.watchdog_policy.slice_dispatch_budget = 4;
         commands.upload_f32(&input, &[1.0, 2.0, 3.0, 4.0])?;
         commands.upload_f32(&weight, &[2.0, 3.0, 4.0, 5.0])?;
         let push_words = [1u32, 4, 1, 0];
@@ -11151,9 +14863,9 @@ mod tests {
             commands.watchdog_submission_slicing,
             "the replacement batch keeps the policy"
         );
-        assert_eq!(commands.watchdog_slice_dispatch_budget, 4);
+        assert_eq!(commands.watchdog_policy.slice_dispatch_budget, 4);
         record(&mut commands)?;
-        commands.force_watchdog_checkpoint()?;
+        commands.optional_phase_checkpoint()?;
         assert_eq!(
             commands.dispatches_since_submission, 0,
             "a phase boundary retires without waiting for the budget"
@@ -11162,6 +14874,94 @@ mod tests {
         commands.submit()?;
         let values = output.read_f32(4)?;
         assert!(values.iter().all(|value| value.is_finite()));
+        Ok(())
+    }
+
+    #[test]
+    fn profile_attribution_counts_each_watchdog_slice_once() -> anyhow::Result<()> {
+        let _serial = crate::profile::TEST_SERIAL
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        let device = VulkanDevice::new()?;
+        let input = GpuBuffer::zeros_f32(&device, 4)?;
+        let weight = GpuBuffer::zeros_f32(&device, 4)?;
+        let output = GpuBuffer::zeros_f32(&device, 4)?;
+        let kernel = ComputeKernel::new(
+            &device,
+            include_bytes!("../shaders/linear_forward.spv"),
+            3,
+            16,
+        )?;
+        let push_words = [1u32, 4, 1, 0];
+        let session = crate::profile::ProfileSession::start();
+        let recorded;
+        {
+            let _phase = crate::profile::PhaseGuard::enter("profile_test.sliced");
+            let _op = crate::profile::OpGuard::enter("compute");
+            let mut commands = ComputeBatch::new(&device)?;
+            commands.watchdog_submission_slicing = true;
+            commands.watchdog_policy.slice_budget_window = None;
+            commands.watchdog_policy.slice_dispatch_budget = 4;
+            for _ in 0..9 {
+                kernel.record_dispatch(
+                    &mut commands,
+                    &[&input, &weight, &output],
+                    bytemuck::cast_slice(&push_words),
+                    [1, 1, 1],
+                )?;
+            }
+            recorded = commands.dispatch_count;
+            commands.submit()?;
+        }
+        let snapshot = session.finish();
+        assert_eq!(recorded, 9);
+        assert_eq!(snapshot["schema"], "hierarchos-training-attribution-v2");
+        // Three slices (4 + 4 + 1 dispatches): each submission reports only the
+        // dispatches since the previous retirement. The cumulative
+        // double-counting bug reported 4 + 8 + 9 = 21. The first two slices
+        // retire inside the watchdog, the last one through the explicit submit.
+        let phase = &snapshot["phases"]["profile_test.sliced"];
+        assert_eq!(phase["submissionCount"], 3);
+        assert_eq!(phase["submissionDispatches"], 9);
+        assert_eq!(phase["recordedDispatches"], 9);
+        assert_eq!(phase["ops"]["compute"]["recordedDispatches"], 9);
+        assert_eq!(phase["ops"]["compute"]["submissionDispatches"], 9);
+        assert_eq!(phase["ops"]["compute"]["submissionsContaining"], 3);
+        let submissions = &snapshot["submissions"];
+        assert_eq!(submissions["unique"], 3);
+        assert_eq!(submissions["lastId"], 3);
+        assert_eq!(submissions["mixed"], 0);
+        assert_eq!(submissions["singleOp"], 3);
+        assert_eq!(submissions["dispatches"], 9);
+        let op = &snapshot["ops"]["compute"];
+        assert_eq!(op["recordedDispatches"], 9);
+        assert_eq!(op["submissionDispatches"], 9);
+        assert_eq!(op["submissionsContaining"], 3);
+        assert_eq!(op["firstSubmissionId"], 1);
+        assert_eq!(op["lastSubmissionId"], 3);
+        assert_eq!(op["mixedSubmissionsContaining"], 0);
+        assert!(op["singleOpSubmissionWaitMs"].as_f64().unwrap() >= 0.0);
+        // Timestamp collection is off by default: per-op GPU totals are null
+        // with an explicit reason, never zero execution time.
+        assert_eq!(snapshot["gpuTiming"]["operationTimings"], "unavailable");
+        assert_eq!(snapshot["gpuTiming"]["reason"], "not_collected");
+        assert!(op["gpuMs"].is_null());
+        assert!(!crate::profile::is_enabled());
+
+        // A later non-profiled job leaves collection disabled, and a new
+        // profiled job starts from clean counters.
+        let mut after = ComputeBatch::new(&device)?;
+        kernel.record_dispatch(
+            &mut after,
+            &[&input, &weight, &output],
+            bytemuck::cast_slice(&push_words),
+            [1, 1, 1],
+        )?;
+        after.submit()?;
+        assert!(crate::profile::snapshot_json().is_null());
+        let session = crate::profile::ProfileSession::start();
+        let fresh = session.finish();
+        assert!(fresh["phases"].get("profile_test.sliced").is_none());
         Ok(())
     }
 
@@ -11267,8 +15067,8 @@ mod tests {
 
         let mut pinned = ComputeBatch::new(&device)?;
         pinned.watchdog_submission_slicing = true;
-        pinned.watchdog_slice_budget_window = None;
-        pinned.watchdog_slice_dispatch_budget = 8;
+        pinned.watchdog_policy.slice_budget_window = None;
+        pinned.watchdog_policy.slice_dispatch_budget = 8;
         for _ in 0..8 {
             record(&mut pinned)?;
         }
@@ -11277,7 +15077,7 @@ mod tests {
             "a pinned budget still retires the submission"
         );
         assert_eq!(
-            pinned.watchdog_slice_dispatch_budget, 8,
+            pinned.watchdog_policy.slice_dispatch_budget, 8,
             "a pinned budget is not a seed for a measurement"
         );
         pinned.submit()?;
@@ -11289,7 +15089,7 @@ mod tests {
         };
         let mut measured = ComputeBatch::new(&device)?;
         measured.watchdog_submission_slicing = true;
-        measured.watchdog_slice_dispatch_budget = floor;
+        measured.watchdog_policy.slice_dispatch_budget = floor;
         // The floor is 1024 of these dispatches -- far cheaper than the 250 ms
         // target -- so the retirement has to widen the bound, and the window's
         // ceiling is what caps it.
@@ -11301,13 +15101,13 @@ mod tests {
             "the measured budget retires the submission at the floor"
         );
         assert!(
-            measured.watchdog_slice_dispatch_budget > floor,
+            measured.watchdog_policy.slice_dispatch_budget > floor,
             "a retirement this cheap for its length must widen the {floor}-dispatch floor, not pin it"
         );
         assert!(
-            measured.watchdog_slice_dispatch_budget <= ceiling,
+            measured.watchdog_policy.slice_dispatch_budget <= ceiling,
             "the window is the ceiling, and {} exceeds it",
-            measured.watchdog_slice_dispatch_budget
+            measured.watchdog_policy.slice_dispatch_budget
         );
         // The bound is published for the batches that follow, which is what keeps
         // every step of a run from re-learning it at the floor.
@@ -11316,16 +15116,16 @@ mod tests {
             .watchdog_slice_dispatch_budget_hint
             .load(std::sync::atomic::Ordering::Relaxed);
         assert_eq!(
-            hint, measured.watchdog_slice_dispatch_budget,
+            hint, measured.watchdog_policy.slice_dispatch_budget,
             "the calibrated bound is what this device has measured"
         );
         let next_batch = ComputeBatch::new(&device)?;
         assert_eq!(
-            next_batch.watchdog_slice_dispatch_budget, hint,
+            next_batch.watchdog_policy.slice_dispatch_budget, hint,
             "a later batch starts from the device's measurement, not from the floor"
         );
         assert_eq!(
-            next_batch.watchdog_slice_budget_window, window,
+            next_batch.watchdog_policy.slice_budget_window, window,
             "and its window is the same class's"
         );
         measured.submit()?;
@@ -11352,9 +15152,9 @@ mod tests {
             GEN9_WATCHDOG_SLICING_DEFAULT,
         );
         let plain = ComputeBatch::new(&device).expect("compute batch");
-        assert_eq!(plain.watchdog_submission_slicing_recommended, expected);
+        assert_eq!(plain.watchdog_policy.slicing_requested, expected);
         assert_eq!(
-            plain.watchdog_slice_dispatch_budget,
+            plain.watchdog_policy.slice_dispatch_budget,
             watchdog_slice_dispatch_budget_for(
                 device.vendor_id(),
                 device.device_id(),
@@ -11468,4 +15268,634 @@ mod tests {
             }]
         );
     }
+
+    #[test]
+    fn memory_accounting_separates_logical_pool_reuse_and_trim() -> anyhow::Result<()> {
+        let device = super::VulkanDevice::new()?;
+        let baseline = device.memory_stats()?;
+        assert_eq!(baseline.in_flight_bytes, 0);
+        assert_eq!(baseline.pending_retirement_bytes, 0);
+        assert_eq!(baseline.reusable_pool_bytes, 0);
+        assert_eq!(
+            baseline.committed_allocation_bytes,
+            baseline.reserved_bytes + baseline.dedicated_allocation_bytes
+        );
+        assert_eq!(baseline.reserved_capacity_bytes, baseline.reserved_bytes);
+
+        // Fresh allocation moves both logical and committed accounting.
+        let fresh = super::GpuBuffer::new(&device, 256)?;
+        let with_fresh = device.memory_accounting()?;
+        assert_eq!(
+            with_fresh.logical_live_buffer_bytes,
+            baseline.logical_live_buffer_bytes + 256
+        );
+        assert!(
+            with_fresh.peak_logical_live_buffer_bytes >= with_fresh.logical_live_buffer_bytes
+        );
+        assert!(with_fresh.committed_allocation_bytes >= baseline.committed_allocation_bytes);
+        assert!(
+            with_fresh.peak_committed_allocation_bytes >= with_fresh.committed_allocation_bytes
+        );
+        drop(fresh);
+        let after_fresh = device.memory_stats()?;
+        assert_eq!(
+            after_fresh.logical_live_buffer_bytes,
+            baseline.logical_live_buffer_bytes
+        );
+
+        // Reusable-pool retention is not a logical leak, and reuse does not
+        // grow physical allocation.
+        let first = super::GpuBuffer::new_recyclable_host_visible(&device, 64)?;
+        assert_eq!(
+            device.memory_accounting()?.logical_live_buffer_bytes,
+            baseline.logical_live_buffer_bytes + 64
+        );
+        drop(first);
+        let pooled = device.memory_accounting()?;
+        assert_eq!(
+            pooled.logical_live_buffer_bytes,
+            baseline.logical_live_buffer_bytes
+        );
+        assert_eq!(pooled.reusable_pool_bytes, 64);
+        assert!(pooled.live_buffer_bytes >= baseline.live_buffer_bytes + 64);
+        let before_reuse = device.submission_arena_stats()?;
+        let second = super::GpuBuffer::new_recyclable_host_visible(&device, 32)?;
+        let reused = device.memory_accounting()?;
+        let after_reuse = device.submission_arena_stats()?;
+        assert_eq!(
+            after_reuse.buffer_allocation_reused,
+            before_reuse.buffer_allocation_reused + 1
+        );
+        assert_eq!(reused.reusable_pool_bytes, 0);
+        assert_eq!(
+            reused.logical_live_buffer_bytes,
+            baseline.logical_live_buffer_bytes + 64
+        );
+        assert_eq!(
+            reused.committed_allocation_bytes,
+            pooled.committed_allocation_bytes
+        );
+        drop(second);
+        assert_eq!(device.memory_accounting()?.reusable_pool_bytes, 64);
+        let trimmed = device.trim_reusable_buffer_pool();
+        assert_eq!(trimmed, 1);
+        let after_trim = device.memory_stats()?;
+        assert_eq!(after_trim.reusable_pool_bytes, 0);
+        assert_eq!(
+            after_trim.logical_live_buffer_bytes,
+            baseline.logical_live_buffer_bytes
+        );
+        assert_eq!(after_trim.live_buffer_bytes, baseline.live_buffer_bytes);
+        Ok(())
+    }
+
+    #[test]
+    fn memory_accounting_tracks_pending_retirement_and_reap() -> anyhow::Result<()> {
+        let device = super::VulkanDevice::new()?;
+        if !device.inner.submission_timeline_enabled {
+            eprintln!(
+                "skipping memory accounting pending-retirement test: timeline semaphore unavailable"
+            );
+            return Ok(());
+        }
+        let input = GpuBuffer::from_f32(&device, &[1.0, 2.0, 3.0, 4.0])?;
+        let weight = GpuBuffer::from_f32(&device, &[2.0, 3.0, 4.0, 5.0])?;
+        let _ = device.trim_reusable_buffer_pool();
+        let with_inputs = device.memory_stats()?;
+        assert_eq!(with_inputs.reusable_pool_bytes, 0);
+        let logical_with_inputs = with_inputs.logical_live_buffer_bytes;
+        let kernel = ComputeKernel::new(
+            &device,
+            include_bytes!("../shaders/linear_forward.spv"),
+            3,
+            16,
+        )?;
+        let output = GpuBuffer::new_recyclable_host_visible(&device, 4)?;
+        let mut commands = ComputeBatch::new(&device)?;
+        let push = [1u32, 4, 1, 0];
+        kernel.record_dispatch(
+            &mut commands,
+            &[&input, &weight, &output],
+            bytemuck::cast_slice(&push),
+            [1, 1, 1],
+        )?;
+        let submitted = commands.submit_async()?;
+        let completion = submitted
+            .timeline_wait()
+            .context("timeline submission did not expose a detached completion wait")?;
+        drop(submitted);
+        drop(output);
+        let pending = device.memory_accounting()?;
+        assert_eq!(pending.logical_live_buffer_bytes, logical_with_inputs);
+        assert_eq!(pending.pending_retirement_bytes, 4);
+        assert_eq!(pending.in_flight_bytes, pending.pending_retirement_bytes);
+        assert_eq!(pending.reusable_pool_bytes, 0);
+        assert!(pending.completed_unreaped_bytes <= pending.pending_retirement_bytes);
+        // A satisfied wait is still owned by the arena until a reap: the
+        // passive snapshot reports it as completed-but-unreaped, leaves the
+        // retirement queued and moves nothing into the reusable pool. Drop the
+        // detached completion handle without waiting through it, poll the
+        // passive snapshot until the GPU timeline advances, and keep every
+        // observed snapshot side-effect free (no wait, reap or trim calls).
+        drop(completion);
+        let mut satisfied = device.memory_accounting()?;
+        for _ in 0..3000 {
+            if satisfied.completed_unreaped_bytes == 4 {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(1));
+            satisfied = device.memory_accounting()?;
+        }
+        assert_eq!(satisfied.pending_retirement_bytes, 4);
+        assert_eq!(satisfied.in_flight_bytes, 4);
+        assert_eq!(satisfied.completed_unreaped_bytes, 4);
+        assert_eq!(satisfied.reusable_pool_bytes, 0);
+        assert_eq!(satisfied.logical_live_buffer_bytes, logical_with_inputs);
+        // The passive snapshots above never reaped the completed retirement;
+        // a second passive snapshot still sees it in flight.
+        let still_queued = device.memory_accounting()?;
+        assert_eq!(still_queued.pending_retirement_bytes, 4);
+        assert_eq!(still_queued.completed_unreaped_bytes, 4);
+        assert_eq!(still_queued.reusable_pool_bytes, 0);
+        // memory_stats() reaps completed retirements before reporting.
+        let reaped = device.memory_stats()?;
+        assert_eq!(reaped.pending_retirement_bytes, 0);
+        assert_eq!(reaped.in_flight_bytes, 0);
+        assert_eq!(reaped.completed_unreaped_bytes, 0);
+        assert_eq!(reaped.reusable_pool_bytes, 4);
+        assert_eq!(reaped.logical_live_buffer_bytes, logical_with_inputs);
+        let _ = device.trim_reusable_buffer_pool();
+        drop((input, weight));
+        let final_stats = device.memory_stats()?;
+        assert_eq!(final_stats.logical_live_buffer_bytes, 0);
+        assert_eq!(final_stats.reusable_pool_bytes, 0);
+        assert_eq!(final_stats.in_flight_bytes, 0);
+        Ok(())
+    }
+
+    #[test]
+    fn memory_accounting_tracks_failed_submission_fence_and_reconstruction(
+    ) -> anyhow::Result<()> {
+        use std::sync::atomic::Ordering;
+        let device = super::VulkanDevice::new()?;
+        let baseline = device.memory_stats()?;
+        assert_eq!(baseline.logical_live_buffer_bytes, 0);
+
+        // A failed submission registers no in-flight accounting and its
+        // buffers still release logically when dropped.
+        let source = GpuBuffer::from_f32(&device, &[1.0, 2.0, 3.0, 4.0])?;
+        let destination = GpuBuffer::new_recyclable_host_visible(&device, 16)?;
+        let _ = device.trim_reusable_buffer_pool();
+        let live = device.memory_accounting()?;
+        let logical_with_buffers = live.logical_live_buffer_bytes;
+        device
+            .inner
+            .arm_submission_fault(Some(super::submission_faults::SubmissionFault::PreSubmit));
+        let mut commands = ComputeBatch::new(&device)?;
+        commands.copy_f32_range(&source, 0, &destination, 0, 4)?;
+        assert!(commands.submit().is_err());
+        let failed = device.memory_accounting()?;
+        assert_eq!(failed.in_flight_bytes, 0);
+        assert_eq!(failed.pending_retirement_bytes, 0);
+        assert_eq!(failed.logical_live_buffer_bytes, logical_with_buffers);
+        drop((source, destination));
+        let released = device.memory_stats()?;
+        assert_eq!(released.logical_live_buffer_bytes, 0);
+        assert_eq!(released.reusable_pool_bytes, 16);
+        let _ = device.trim_reusable_buffer_pool();
+
+        // Fence-backed completion joins synchronously: no in-flight or
+        // pending retirement survives the call.
+        device
+            .inner
+            .force_fence_completion
+            .store(true, Ordering::SeqCst);
+        assert_eq!(device.submission_completion_route(), "fence");
+        let before = device.submission_arena_stats()?;
+        let input = GpuBuffer::zeros_f32(&device, 4)?;
+        let weight = GpuBuffer::from_f32(&device, &[2.0, 3.0, 4.0, 5.0])?;
+        let output = GpuBuffer::new_recyclable_host_visible(&device, 4)?;
+        let kernel = ComputeKernel::new(
+            &device,
+            include_bytes!("../shaders/linear_forward.spv"),
+            3,
+            16,
+        )?;
+        let mut commands = ComputeBatch::new(&device)?;
+        let push = [1u32, 4, 1, 0];
+        kernel.record_dispatch(
+            &mut commands,
+            &[&input, &weight, &output],
+            bytemuck::cast_slice(&push),
+            [1, 1, 1],
+        )?;
+        commands.submit()?;
+        let after = device.submission_arena_stats()?;
+        assert!(after.fence_completion_submissions > before.fence_completion_submissions);
+        assert_eq!(after.in_flight_submissions, 0);
+        assert_eq!(after.in_flight_buffer_allocations, 0);
+        let fence_accounting = device.memory_accounting()?;
+        assert_eq!(fence_accounting.in_flight_bytes, 0);
+        assert_eq!(fence_accounting.pending_retirement_bytes, 0);
+        assert!(fence_accounting.logical_live_buffer_bytes >= 4);
+        device
+            .inner
+            .force_fence_completion
+            .store(false, Ordering::SeqCst);
+        drop((input, weight, output));
+        let _ = device.trim_reusable_buffer_pool();
+        let settled = device.memory_stats()?;
+        assert_eq!(settled.logical_live_buffer_bytes, 0);
+        assert_eq!(settled.in_flight_bytes, 0);
+        assert_eq!(settled.reserved_capacity_bytes, settled.reserved_bytes);
+        assert_eq!(
+            settled.committed_allocation_bytes,
+            settled.reserved_bytes + settled.dedicated_allocation_bytes
+        );
+        assert!(settled.peak_logical_live_buffer_bytes >= logical_with_buffers);
+        assert!(
+            settled.peak_committed_allocation_bytes >= settled.committed_allocation_bytes
+        );
+        drop(device);
+        // Device reconstruction starts from clean accounting.
+        let rebuilt = super::VulkanDevice::new()?;
+        let fresh = rebuilt.memory_stats()?;
+        assert_eq!(fresh.logical_live_buffer_bytes, 0);
+        assert_eq!(fresh.reusable_pool_bytes, 0);
+        assert_eq!(fresh.in_flight_bytes, 0);
+        assert_eq!(fresh.pending_retirement_bytes, 0);
+        assert_eq!(fresh.completed_unreaped_bytes, 0);
+        assert_eq!(
+            fresh.committed_allocation_bytes,
+            fresh.reserved_bytes + fresh.dedicated_allocation_bytes
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn memory_accounting_tracks_dedicated_allocation() -> anyhow::Result<()> {
+        let device = super::VulkanDevice::new()?;
+        if !device.inner.opaque_external_transport_enabled {
+            eprintln!(
+                "skipping dedicated-allocation accounting test: opaque external transport is unavailable"
+            );
+            return Ok(());
+        }
+        let baseline = device.memory_stats()?;
+        let payload = [1.0f32, -2.0, 3.5, 4.25];
+        let dedicated = super::create_exportable_opaque_external_f32_buffer(&device, payload.len())?;
+        assert!(
+            dedicated.allocation.dedicated_memory,
+            "external-memory export uses a dedicated allocation"
+        );
+        let with_dedicated = device.memory_accounting()?;
+        assert_eq!(
+            with_dedicated.logical_live_buffer_bytes,
+            baseline.logical_live_buffer_bytes + payload.len() * 4
+        );
+        assert!(
+            with_dedicated.dedicated_allocation_bytes
+                >= baseline.dedicated_allocation_bytes + payload.len() * 4,
+            "dedicated allocation bytes must be accounted separately from suballocator blocks"
+        );
+        assert_eq!(
+            with_dedicated.committed_allocation_bytes,
+            with_dedicated.reserved_bytes + with_dedicated.dedicated_allocation_bytes,
+            "dedicated memory is committed once, not counted as reserved capacity"
+        );
+        assert_eq!(
+            with_dedicated.reserved_capacity_bytes, with_dedicated.reserved_bytes,
+            "dedicated allocations are not suballocator backing blocks"
+        );
+        assert!(with_dedicated.in_flight_bytes == 0);
+        assert!(
+            with_dedicated.peak_committed_allocation_bytes
+                >= with_dedicated.committed_allocation_bytes
+        );
+        drop(dedicated);
+        let released = device.memory_stats()?;
+        assert_eq!(
+            released.logical_live_buffer_bytes,
+            baseline.logical_live_buffer_bytes
+        );
+        assert_eq!(
+            released.dedicated_allocation_bytes, baseline.dedicated_allocation_bytes
+        );
+        assert_eq!(
+            released.committed_allocation_bytes,
+            released.reserved_bytes + released.dedicated_allocation_bytes
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn memory_accounting_tracks_scratch_slab_leases() -> anyhow::Result<()> {
+        let device = super::VulkanDevice::new()?;
+        let baseline = device.memory_stats()?;
+        assert_eq!(baseline.scratch_slab_capacity_bytes, 0);
+        let scratch = GpuBuffer::transient_f32(&device, 16)?;
+        let lease_bytes = scratch.allocation.size_bytes;
+        let slab_buffer = scratch.allocation.buffer;
+        let with_slab = device.memory_accounting()?;
+        assert!(
+            with_slab.scratch_slab_capacity_bytes >= lease_bytes,
+            "scratch lease must report its slab capacity"
+        );
+        assert_eq!(
+            with_slab.logical_live_buffer_bytes, baseline.logical_live_buffer_bytes,
+            "scratch leases live in slab capacity, not logical live storage"
+        );
+        assert_eq!(
+            with_slab.committed_allocation_bytes,
+            with_slab.reserved_bytes + with_slab.dedicated_allocation_bytes
+        );
+        assert!(with_slab.reserved_capacity_bytes >= with_slab.scratch_slab_capacity_bytes);
+        assert_eq!(with_slab.in_flight_bytes, 0);
+        let arena = device.submission_arena_stats()?;
+        assert_eq!(arena.scratch_slab_count, 1);
+        assert_eq!(arena.scratch_live_leases, 1);
+        assert_eq!(
+            arena.scratch_slab_capacity_bytes,
+            with_slab.scratch_slab_capacity_bytes
+        );
+        assert_eq!(
+            arena.scratch_slab_free_bytes + lease_bytes,
+            arena.scratch_slab_capacity_bytes
+        );
+
+        drop(scratch);
+        let after_release = device.memory_stats()?;
+        assert_eq!(
+            after_release.logical_live_buffer_bytes,
+            baseline.logical_live_buffer_bytes
+        );
+        assert_eq!(
+            after_release.scratch_slab_capacity_bytes,
+            with_slab.scratch_slab_capacity_bytes,
+            "releasing a lease keeps the persistent slab capacity"
+        );
+        let arena_after = device.submission_arena_stats()?;
+        assert_eq!(arena_after.scratch_live_leases, 0);
+        assert_eq!(arena_after.scratch_slab_free_bytes, arena_after.scratch_slab_capacity_bytes);
+
+        // A second lease reuses the existing slab instead of adding capacity.
+        let reused = GpuBuffer::transient_f32(&device, 16)?;
+        assert_eq!(reused.allocation.buffer, slab_buffer);
+        let with_reuse = device.memory_accounting()?;
+        assert_eq!(
+            with_reuse.scratch_slab_capacity_bytes,
+            with_slab.scratch_slab_capacity_bytes
+        );
+        assert_eq!(
+            with_reuse.logical_live_buffer_bytes,
+            baseline.logical_live_buffer_bytes
+        );
+        assert_eq!(device.submission_arena_stats()?.scratch_slab_count, 1);
+        drop(reused);
+        Ok(())
+    }
+
+    #[test]
+    fn memory_accounting_tracks_failed_fence_wait_ownership() -> anyhow::Result<()> {
+        use std::sync::atomic::Ordering;
+        let device = super::VulkanDevice::new()?;
+        let baseline = device.memory_stats()?;
+        device
+            .inner
+            .force_fence_completion
+            .store(true, Ordering::SeqCst);
+        assert_eq!(device.submission_completion_route(), "fence");
+        let source = GpuBuffer::from_f32(&device, &[9.0, 8.0, 7.0, 6.0])?;
+        let destination = GpuBuffer::zeros_f32(&device, 4)?;
+        let _ = device.trim_reusable_buffer_pool();
+        let live = device.memory_accounting()?;
+        let logical_with_buffers = live.logical_live_buffer_bytes;
+        device
+            .inner
+            .arm_submission_fault(Some(super::submission_faults::SubmissionFault::FenceWait));
+        let mut commands = ComputeBatch::new(&device)?;
+        commands.copy_f32_range(&source, 0, &destination, 0, 4)?;
+        let submitted = commands.submit_async()?;
+        assert!(submitted.timeline_wait().is_none());
+        let error = submitted.wait().expect_err("fence wait fault must fail");
+        assert!(format!("{error:#}").contains("simulated fence wait"));
+        let failed = device.memory_accounting()?;
+        assert_eq!(
+            failed.in_flight_bytes, 0,
+            "failed fence wait joins the queue before retiring: no arena bytes stay in flight"
+        );
+        assert_eq!(failed.pending_retirement_bytes, 0);
+        assert_eq!(failed.completed_unreaped_bytes, 0);
+        assert_eq!(failed.logical_live_buffer_bytes, logical_with_buffers);
+        assert_eq!(destination.read_f32(4)?, vec![9.0, 8.0, 7.0, 6.0]);
+        device
+            .inner
+            .force_fence_completion
+            .store(false, Ordering::SeqCst);
+        drop((source, destination));
+        let _ = device.trim_reusable_buffer_pool();
+        let settled = device.memory_stats()?;
+        assert_eq!(
+            settled.logical_live_buffer_bytes,
+            baseline.logical_live_buffer_bytes
+        );
+        assert_eq!(settled.in_flight_bytes, 0);
+        assert_eq!(settled.pending_retirement_bytes, 0);
+        assert_eq!(settled.completed_unreaped_bytes, 0);
+        Ok(())
+    }
+
+    #[test]
+    fn memory_accounting_tracks_deferred_slice_cancellation_and_failed_wait(
+    ) -> anyhow::Result<()> {
+        let device = super::VulkanDevice::new()?;
+        if !device.inner.submission_timeline_enabled {
+            eprintln!(
+                "skipping deferred accounting test: timeline semaphore unavailable"
+            );
+            return Ok(());
+        }
+        let input = GpuBuffer::zeros_f32(&device, 4)?;
+        let weight = GpuBuffer::zeros_f32(&device, 4)?;
+        let intermediate = GpuBuffer::zeros_f32(&device, 1)?;
+        let _ = device.trim_reusable_buffer_pool();
+        let with_buffers = device.memory_stats()?;
+        let logical_with_buffers = with_buffers.logical_live_buffer_bytes;
+        let kernel = ComputeKernel::new(
+            &device,
+            include_bytes!("../shaders/linear_forward.spv"),
+            3,
+            16,
+        )?;
+        let mut commands = ComputeBatch::new(&device)?;
+        commands.watchdog_submission_slicing = true;
+        commands.watchdog_policy.async_pipeline = true;
+        commands.watchdog_policy.slice_dispatch_budget = 1;
+        commands.upload_f32(&input, &[1.0, 2.0, 3.0, 4.0])?;
+        commands.upload_f32(&weight, &[2.0, 3.0, 4.0, 5.0])?;
+        let push_words = [1u32, 4, 1, 0];
+        kernel.record_dispatch(
+            &mut commands,
+            &[&input, &weight, &intermediate],
+            bytemuck::cast_slice(&push_words),
+            [1, 1, 1],
+        )?;
+
+        // Cancellation path: the recording batch is dropped after one deferred
+        // slice reached the queue. The registration stays owned by the device
+        // arena; upload staging may already be reaped once the GPU finished,
+        // and the passive snapshot must never disturb or invent that state.
+        drop(commands);
+        let cancelled = device.memory_accounting()?;
+        assert_eq!(cancelled.pending_retirement_bytes, 0);
+        assert!(cancelled.in_flight_bytes >= cancelled.pending_retirement_bytes);
+        assert!(cancelled.completed_unreaped_bytes <= cancelled.in_flight_bytes);
+        assert_eq!(cancelled.logical_live_buffer_bytes, logical_with_buffers);
+        assert_eq!(
+            device
+                .inner
+                .deferred_pipeline_submissions
+                .lock()
+                .map_err(|_| anyhow!("deferred pipeline lock poisoned"))?
+                .len(),
+            1
+        );
+
+        // Deferred completion: the host boundary drains the slice. Inject a
+        // failed deferred wait first; the registration must stay owned.
+        device
+            .inner
+            .arm_submission_fault(Some(super::submission_faults::SubmissionFault::DeferredWait));
+        let mut host = ComputeBatch::new(&device)?;
+        let destination = GpuBuffer::zeros_f32(&device, 1)?;
+        host.copy_f32(&intermediate, &destination, 1)?;
+        let error = host.submit().expect_err("deferred wait fault must fail");
+        assert!(format!("{error:#}").contains("simulated deferred timeline wait"));
+        let failed = device.memory_accounting()?;
+        // The failed host submission reaped whatever the GPU had already
+        // finished, so in-flight bytes may legitimately be zero; the ordering
+        // registration, not memory ownership, is what the failed wait retains.
+        assert_eq!(failed.pending_retirement_bytes, 0);
+        assert!(failed.completed_unreaped_bytes <= failed.in_flight_bytes);
+        assert_eq!(
+            device.submission_arena_stats()?.deferred_wait_completions,
+            0,
+            "failed deferred wait must not report a completed slice"
+        );
+        assert_eq!(
+            device
+                .inner
+                .deferred_pipeline_submissions
+                .lock()
+                .map_err(|_| anyhow!("deferred pipeline lock poisoned"))?
+                .len(),
+            1,
+            "failed deferred wait must retain the in-flight registration"
+        );
+
+        // A later successful wait completes the slice and retires it.
+        assert_eq!(intermediate.read_f32(1)?[0], 40.0);
+        let reaped = device.memory_stats()?;
+        assert_eq!(
+            reaped.in_flight_bytes, 0,
+            "completed deferred slice must leave no in-flight accounting"
+        );
+        assert_eq!(reaped.pending_retirement_bytes, 0);
+        assert_eq!(reaped.completed_unreaped_bytes, 0);
+        assert!(device
+            .inner
+            .deferred_pipeline_submissions
+            .lock()
+            .map_err(|_| anyhow!("deferred pipeline lock poisoned"))?
+            .is_empty());
+
+        let _ = device.trim_reusable_buffer_pool();
+        drop((destination, intermediate, weight, input, kernel));
+        let settled = device.memory_stats()?;
+        assert_eq!(settled.logical_live_buffer_bytes, 0);
+        assert_eq!(settled.in_flight_bytes, 0);
+        Ok(())
+    }
+
+    #[test]
+    fn memory_accounting_snapshot_is_coherent_under_concurrent_mutation() -> anyhow::Result<()> {
+        let device = super::VulkanDevice::new()?;
+        let worker_device = device.clone();
+        std::thread::scope(|scope| -> anyhow::Result<()> {
+            let worker = scope.spawn(|| -> anyhow::Result<()> {
+                for round in 0..64usize {
+                    let buffer = GpuBuffer::new_recyclable_host_visible(
+                        &worker_device,
+                        1024 + round * 8,
+                    )?;
+                    if round % 2 == 0 {
+                        let _ = worker_device.trim_reusable_buffer_pool();
+                    }
+                    drop(buffer);
+                }
+                Ok(())
+            });
+            for _ in 0..512 {
+                let snapshot = device.memory_accounting()?;
+                assert_eq!(
+                    snapshot.committed_allocation_bytes,
+                    snapshot.reserved_bytes + snapshot.dedicated_allocation_bytes,
+                    "committed bytes must equal reserved plus dedicated in one snapshot"
+                );
+                assert_eq!(snapshot.reserved_capacity_bytes, snapshot.reserved_bytes);
+                assert!(snapshot.in_flight_bytes >= snapshot.pending_retirement_bytes);
+                assert!(snapshot.completed_unreaped_bytes <= snapshot.in_flight_bytes);
+                assert!(
+                    snapshot.peak_logical_live_buffer_bytes >= snapshot.logical_live_buffer_bytes
+                );
+                assert!(
+                    snapshot.peak_committed_allocation_bytes
+                        >= snapshot.committed_allocation_bytes
+                );
+                assert!(
+                    snapshot.reserved_capacity_bytes >= snapshot.scratch_slab_capacity_bytes
+                );
+            }
+            worker.join().map_err(|_| anyhow!("accounting worker panicked"))??;
+            Ok(())
+        })?;
+        let _ = device.trim_reusable_buffer_pool();
+        let settled = device.memory_stats()?;
+        assert_eq!(settled.logical_live_buffer_bytes, 0);
+        assert_eq!(settled.reusable_pool_bytes, 0);
+        assert_eq!(settled.in_flight_bytes, 0);
+        Ok(())
+    }
 }
+
+#[cfg(any(test, target_os = "android"))]
+fn android_fp32_target(vendor: u32, name: &str, forced: bool) -> bool {
+    !forced && vendor == 0x5143 && name == "Adreno830"
+}
+
+#[test]
+fn graph_execution_mode_android_fp32_requires_actual_adreno() {
+    assert!(android_fp32_target(0x5143, "Adreno830", false));
+    for vendor in [0x1002, 0x8086, 0x10de, 0] {
+        assert!(!android_fp32_target(vendor, "Adreno830", false));
+    }
+    assert!(!android_fp32_target(0x5143, "Adreno830", true));
+    assert!(!android_fp32_target(0x5143, "Adreno740", false));
+}
+
+/// Capability probe for one embedded module: runs the Android module admission
+/// without creating a pipeline. A caller that receives an error here can choose
+/// a portable kernel instead of failing the model load.
+#[cfg(target_os = "android")]
+pub(crate) fn android_admit_module(
+    device: &VulkanDevice,
+    spirv: &[u8],
+    bindings: usize,
+    push_constant_size: u32,
+) -> Result<()> {
+    android::admit_module(device, spirv, bindings, push_constant_size, None)
+}
+
+#[cfg(target_os = "android")]
+#[path = "android.rs"]
+pub mod android;

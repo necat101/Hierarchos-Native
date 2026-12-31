@@ -1,0 +1,8 @@
+<manifest xmlns:android="http://schemas.android.com/apk/res/android">
+    <application xmlns:tools="http://schemas.android.com/tools" tools:replace="android:label" android:label="Hierarchos Studio">
+        <provider android:name="dev.hierarchos.unified.SampleProvider"
+            android:authorities="${applicationId}.samples" android:exported="false" />
+    </application>
+    <instrumentation android:name="dev.hierarchos.unified.StudioCheck"
+        android:targetPackage="${applicationId}" />
+</manifest>

@@ -1,0 +1,72 @@
+#version 450
+// Experimental Adreno FP32 counterpart of hierarchos_inference::math::dot.
+// The driver can split GLSL fma. Keep the full product in two uint limbs
+// with its leading bit at 62, align the addend, then round once.
+layout(local_size_x=64) in;
+layout(binding=0,std430) readonly buffer X { float x[]; };
+layout(binding=1,std430) readonly buffer W { float w[]; };
+layout(binding=2,std430) readonly buffer B { float b[]; };
+layout(binding=3,std430) writeonly buffer Y { float y[]; };
+layout(push_constant) uniform Params { uint rows; uint width; uint outputs; } pc;
+
+// hi, lo with a sticky low bit.
+uvec2 shifted(uvec2 x, uint n) {
+    if (n == 0u) return x;
+    if (n >= 64u) return uvec2(0,1);
+    if (n >= 32u) {
+        x.y = x.x | uint(x.y != 0u);
+        x.x = 0u;
+        n -= 32u;
+        if (n == 0u) return x;
+    }
+    return uvec2(x.x >> n, (x.x << (32u-n)) | (x.y >> n) | uint((x.y << (32u-n)) != 0u));
+}
+
+float madd(float a,float b,float c) {
+    uint u=floatBitsToUint(a), v=floatBitsToUint(b), z=floatBitsToUint(c);
+    uint eu=(u>>23)&255u, ev=(v>>23)&255u, ez=(z>>23)&255u;
+    if (eu==0u || ev==0u || ez==0u || max(max(eu,ev),ez)==255u) return fma(a,b,c);
+    uint signP=(u^v)&0x80000000u, signZ=z&0x80000000u;
+    uvec2 p;
+    umulExtended((u&0x7fffffu)|0x800000u, (v&0x7fffffu)|0x800000u, p.x, p.y);
+    int high=int(p.x>>15);
+    int ep=int(eu+ev)-127+high;
+    uint l=uint(16-high);
+    p=uvec2((p.x<<l)|(p.y>>(32u-l)),p.y<<l);
+    uvec2 t=uvec2(((z&0x7fffffu)|0x800000u)<<7,0);
+    int e=max(ep,int(ez));
+    p=shifted(p,uint(e-ep));
+    t=shifted(t,uint(e-int(ez)));
+    if (p.x<t.x || (p.x==t.x && p.y<t.y)) {
+        uvec2 tmp=p; p=t; t=tmp;
+        uint st=signP; signP=signZ; signZ=st;
+    }
+    if (signP==signZ) {
+        p=uvec2(p.x+t.x+uint(p.y+t.y<p.y),p.y+t.y);
+        if (p.x>=0x80000000u) { p=shifted(p,1u); ++e; }
+    } else {
+        p=uvec2(p.x-t.x-uint(p.y<t.y),p.y-t.y);
+        if ((p.x|p.y)==0u) return 0.0;
+        if (p.x==0u) { p=uvec2(p.y,0); e-=32; }
+        if (p.x>=0x80000000u) { p=shifted(p,1u); ++e; }
+        uint shift=uint(30-findMSB(p.x));
+        if (shift>0u) { p.x=(p.x<<shift)|(p.y>>(32u-shift)); p.y<<=shift; e-=int(shift); }
+    }
+    if (e<=0 || e>=255) return fma(a,b,c);
+    uint sig=p.x>>7, rem=p.x&127u;
+    sig+=uint(rem>64u || (rem==64u && ((sig&1u)|p.y)!=0u));
+    return uintBitsToFloat(signP | ((uint(e-1)<<23)+sig));
+}
+
+void main() {
+    uint row=gl_GlobalInvocationID.y, col=gl_GlobalInvocationID.x;
+    if (row>=pc.rows || col>=pc.outputs) return;
+    uint a=row*pc.width, b0=col*pc.width, i=0u;
+    precise vec4 lanes=vec4(0.0);
+    for (;i+4u<=pc.width;i+=4u) {
+        for (uint j=0u;j<4u;++j) lanes[j]=madd(w[b0+i+j],x[a+i+j],lanes[j]);
+    }
+    precise float s=(lanes.x+lanes.y)+(lanes.z+lanes.w);
+    for (;i<pc.width;++i) s=madd(w[b0+i],x[a+i],s);
+    y[row*pc.outputs+col]=s+b[col];
+}

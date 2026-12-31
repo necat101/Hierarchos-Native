@@ -155,10 +155,19 @@ pub(crate) struct VulkanOrderedF32SumReducer {
 
 impl VulkanOrderedF32SumReducer {
     pub(crate) fn new(device: &VulkanDevice) -> Result<Self> {
+        Self::with_kernel(device, ORDERED_F32_SUM_SPV)
+    }
+
+    #[cfg(target_os = "android")]
+    pub(crate) fn android_small_nll(device: &VulkanDevice) -> Result<Self> {
+        Self::with_kernel(device, include_bytes!("../shaders/android_small_nll.spv"))
+    }
+
+    fn with_kernel(device: &VulkanDevice, module: &'static [u8]) -> Result<Self> {
         Ok(Self {
             kernel: vulkan::ComputeKernel::new_with_access(
                 device,
-                ORDERED_F32_SUM_SPV,
+                module,
                 &[
                     vulkan::BindingAccess::ReadOnly,
                     vulkan::BindingAccess::WriteOnly,

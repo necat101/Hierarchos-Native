@@ -1,0 +1,43 @@
+#version 450
+#extension GL_GOOGLE_include_directive : require
+#include "android_fp32.glsl"
+
+layout(local_size_x=64) in;
+layout(binding=0, std430) readonly buffer X { float x[]; };
+layout(binding=1, std430) readonly buffer Weight { float weight[]; };
+layout(binding=2, std430) readonly buffer Bias { float bias[]; };
+layout(binding=3, std430) writeonly buffer Y { float y[]; };
+layout(binding=4, std430) writeonly buffer Mean { float means[]; };
+layout(binding=5, std430) writeonly buffer Inv { float inv[]; };
+layout(push_constant) uniform Shape { uint rows; uint width; float eps; } pc;
+
+// One eight-vector Welford chunk, then eight ordered scalar merges.
+// Adreno's GLSL fma did not retain the fused CPU update on these operands.
+void main() {
+    uint row = gl_GlobalInvocationID.x;
+    if (row >= pc.rows) return;
+    uint base = row * 64u;
+    precise float mean = 0.0, variance = 0.0;
+    for (uint lane = 0u; lane < 8u; ++lane) {
+        float m = 0.0, v = 0.0;
+        for (uint i = 0u; i < 8u; ++i) {
+            float z = x[base + lane + i * 8u];
+            precise float delta = z - m;
+            m = madd(delta, roundedInverse(float(i + 1u)), m);
+            v = madd(delta, z - m, v);
+        }
+        precise float diff = m - mean;
+        precise float frac = roundedInverse(float(lane + 1u));
+        mean += frac * diff;
+        variance += v + diff * diff * frac * float(lane * 8u);
+    }
+    precise float arg = variance * (1.0 / 64.0) + pc.eps;
+    float rstd = roundedInverse(roundedRoot(arg));
+    means[row] = mean;
+    inv[row] = rstd;
+    for (uint i = 0u; i < 64u; ++i) {
+        precise float z = (x[base + i] - mean) * rstd;
+        precise float scaled = z * weight[i] + bias[i];
+        y[base + i] = scaled;
+    }
+}

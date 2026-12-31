@@ -1,0 +1,39 @@
+#version 450
+#extension GL_GOOGLE_include_directive : require
+#include "android_fp32.glsl"
+
+layout(local_size_x=64) in;
+layout(binding=0, std430) readonly buffer X { float x[]; };
+layout(binding=1, std430) readonly buffer Weight { float weight[]; };
+layout(binding=2, std430) writeonly buffer Y { float y[]; };
+layout(binding=3, std430) writeonly buffer Inv { float inv[]; };
+layout(binding=4, std430) writeonly buffer Arg { float arg[]; };
+layout(push_constant) uniform Shape {
+    uint rows; uint width; uint groups; float eps; float offset;
+    uint pow_rstd; uint unfused; uint refinement;
+} pc;
+
+void main() {
+    uint row = gl_GlobalInvocationID.x;
+    if (row >= pc.rows) return;
+    uint base = row * 64u, w = (row % pc.groups) * 64u;
+    // Two groups of four vectors. Reduce the four partial vectors in order,
+    // then fold lanes. A single running eight-lane sum changes this mean.
+    precise float sum = 0.0;
+    for (uint lane = 0u; lane < 8u; ++lane) {
+        precise float partial = 0.0;
+        for (uint k = 0u; k < 32u; k += 8u) {
+            float a = x[base + lane + k], b = x[base + lane + k + 32u];
+            partial += a * a + b * b;
+        }
+        sum += partial;
+    }
+    precise float variance = sum * (1.0 / 64.0) + pc.eps;
+    float rstd = roundedInverse(roundedRoot(variance));
+    arg[row] = variance;
+    inv[row] = rstd;
+    for (uint i = 0u; i < 64u; ++i) {
+        precise float z = x[base + i] * rstd * (pc.offset + weight[w + i]);
+        y[base + i] = z;
+    }
+}

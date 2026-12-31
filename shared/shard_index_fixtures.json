@@ -1,0 +1,156 @@
+{
+  "schema": "hierarchos-shard-index-fixtures-v1",
+  "description": "Golden shard-index fixture inventory shared by the structural reader (shared/shard_index.rs), Desktop weight_layout, HF plan_request and the physical Android lxxx=shards golden control. 'structural' is the result of parse_weight_map on the index text; consumer columns are the final admission result including each consumer's path/inventory policy. Exactly 15 fixture IDs are pinned in shared/shard_index.rs::GOLDEN_CASE_IDS.",
+  "cases": [
+    {
+      "name": "sharded",
+      "fixture": "sharded",
+      "index_text": "{\r\n \"metadata\": {\r\n  \"total_size\": 4129088\r\n },\r\n \"weight_map\": {\r\n  \"lm_head.weight\": \"model-00001-of-00002.safetensors\",\r\n  \"model.embed_tokens.weight\": \"model-00001-of-00002.safetensors\",\r\n  \"model.layers.0.input_layernorm.weight\": \"model-00001-of-00002.safetensors\",\r\n  \"model.layers.0.mlp.down_proj.weight\": \"model-00001-of-00002.safetensors\",\r\n  \"model.layers.0.mlp.gate_proj.weight\": \"model-00001-of-00002.safetensors\",\r\n  \"model.layers.0.mlp.up_proj.weight\": \"model-00001-of-00002.safetensors\",\r\n  \"model.layers.0.post_attention_layernorm.weight\": \"model-00001-of-00002.safetensors\",\r\n  \"model.layers.0.self_attn.k_proj.weight\": \"model-00001-of-00002.safetensors\",\r\n  \"model.layers.0.self_attn.o_proj.weight\": \"model-00001-of-00002.safetensors\",\r\n  \"model.layers.0.self_attn.q_proj.weight\": \"model-00001-of-00002.safetensors\",\r\n  \"model.layers.0.self_attn.v_proj.weight\": \"model-00002-of-00002.safetensors\",\r\n  \"model.layers.1.input_layernorm.weight\": \"model-00002-of-00002.safetensors\",\r\n  \"model.layers.1.mlp.down_proj.weight\": \"model-00002-of-00002.safetensors\",\r\n  \"model.layers.1.mlp.gate_proj.weight\": \"model-00002-of-00002.safetensors\",\r\n  \"model.layers.1.mlp.up_proj.weight\": \"model-00002-of-00002.safetensors\",\r\n  \"model.layers.1.post_attention_layernorm.weight\": \"model-00002-of-00002.safetensors\",\r\n  \"model.layers.1.self_attn.k_proj.weight\": \"model-00002-of-00002.safetensors\",\r\n  \"model.layers.1.self_attn.o_proj.weight\": \"model-00002-of-00002.safetensors\",\r\n  \"model.layers.1.self_attn.q_proj.weight\": \"model-00002-of-00002.safetensors\",\r\n  \"model.layers.1.self_attn.v_proj.weight\": \"model-00002-of-00002.safetensors\",\r\n  \"model.norm.weight\": \"model-00002-of-00002.safetensors\"\r\n }\r\n}\r\n",
+      "structural": "accept",
+      "desktop_weight_layout": "accept",
+      "hf_planning": "accept",
+      "android_admission": "accept",
+      "note": "ordinary valid weight_map with metadata and two shards"
+    },
+    {
+      "name": "validmeta",
+      "fixture": "validmeta",
+      "index_text": "{\r\n \"metadata\": {\r\n  \"total_size\": 4129088,\r\n  \"format\": \"pt\"\r\n },\r\n \"extra_top\": {\r\n  \"note\": \"unrelated\",\r\n  \"weight_map\": \"x\"\r\n },\r\n \"weight_map\": {\r\n  \"lm_head.weight\": \"model-00001-of-00002.safetensors\",\r\n  \"model.embed_tokens.weight\": \"model-00001-of-00002.safetensors\",\r\n  \"model.layers.0.input_layernorm.weight\": \"model-00001-of-00002.safetensors\",\r\n  \"model.layers.0.mlp.down_proj.weight\": \"model-00001-of-00002.safetensors\",\r\n  \"model.layers.0.mlp.gate_proj.weight\": \"model-00001-of-00002.safetensors\",\r\n  \"model.layers.0.mlp.up_proj.weight\": \"model-00001-of-00002.safetensors\",\r\n  \"model.layers.0.post_attention_layernorm.weight\": \"model-00001-of-00002.safetensors\",\r\n  \"model.layers.0.self_attn.k_proj.weight\": \"model-00001-of-00002.safetensors\",\r\n  \"model.layers.0.self_attn.o_proj.weight\": \"model-00001-of-00002.safetensors\",\r\n  \"model.layers.0.self_attn.q_proj.weight\": \"model-00001-of-00002.safetensors\",\r\n  \"model.layers.0.self_attn.v_proj.weight\": \"model-00002-of-00002.safetensors\",\r\n  \"model.layers.1.input_layernorm.weight\": \"model-00002-of-00002.safetensors\",\r\n  \"model.layers.1.mlp.down_proj.weight\": \"model-00002-of-00002.safetensors\",\r\n  \"model.layers.1.mlp.gate_proj.weight\": \"model-00002-of-00002.safetensors\",\r\n  \"model.layers.1.mlp.up_proj.weight\": \"model-00002-of-00002.safetensors\",\r\n  \"model.layers.1.post_attention_layernorm.weight\": \"model-00002-of-00002.safetensors\",\r\n  \"model.layers.1.self_attn.k_proj.weight\": \"model-00002-of-00002.safetensors\",\r\n  \"model.layers.1.self_attn.o_proj.weight\": \"model-00002-of-00002.safetensors\",\r\n  \"model.layers.1.self_attn.q_proj.weight\": \"model-00002-of-00002.safetensors\",\r\n  \"model.layers.1.self_attn.v_proj.weight\": \"model-00002-of-00002.safetensors\",\r\n  \"model.norm.weight\": \"model-00002-of-00002.safetensors\"\r\n }\r\n}\r\n",
+      "structural": "accept",
+      "desktop_weight_layout": "accept",
+      "hf_planning": "accept",
+      "android_admission": "accept",
+      "note": "unrelated top-level metadata (including a nested weight_map string) is preserved"
+    },
+    {
+      "name": "duplicate",
+      "fixture": "duplicate",
+      "index_text": "{\r\n \"metadata\": {\r\n  \"total_size\": 4129088\r\n },\r\n \"weight_map\": {\r\n  \"lm_head.weight\": \"model-00001-of-00002.safetensors\", \"lm_head.weight\": \"model-00002-of-00002.safetensors\",\r\n  \"model.embed_tokens.weight\": \"model-00001-of-00002.safetensors\",\r\n  \"model.layers.0.input_layernorm.weight\": \"model-00001-of-00002.safetensors\",\r\n  \"model.layers.0.mlp.down_proj.weight\": \"model-00001-of-00002.safetensors\",\r\n  \"model.layers.0.mlp.gate_proj.weight\": \"model-00001-of-00002.safetensors\",\r\n  \"model.layers.0.mlp.up_proj.weight\": \"model-00001-of-00002.safetensors\",\r\n  \"model.layers.0.post_attention_layernorm.weight\": \"model-00001-of-00002.safetensors\",\r\n  \"model.layers.0.self_attn.k_proj.weight\": \"model-00001-of-00002.safetensors\",\r\n  \"model.layers.0.self_attn.o_proj.weight\": \"model-00001-of-00002.safetensors\",\r\n  \"model.layers.0.self_attn.q_proj.weight\": \"model-00001-of-00002.safetensors\",\r\n  \"model.layers.0.self_attn.v_proj.weight\": \"model-00002-of-00002.safetensors\",\r\n  \"model.layers.1.input_layernorm.weight\": \"model-00002-of-00002.safetensors\",\r\n  \"model.layers.1.mlp.down_proj.weight\": \"model-00002-of-00002.safetensors\",\r\n  \"model.layers.1.mlp.gate_proj.weight\": \"model-00002-of-00002.safetensors\",\r\n  \"model.layers.1.mlp.up_proj.weight\": \"model-00002-of-00002.safetensors\",\r\n  \"model.layers.1.post_attention_layernorm.weight\": \"model-00002-of-00002.safetensors\",\r\n  \"model.layers.1.self_attn.k_proj.weight\": \"model-00002-of-00002.safetensors\",\r\n  \"model.layers.1.self_attn.o_proj.weight\": \"model-00002-of-00002.safetensors\",\r\n  \"model.layers.1.self_attn.q_proj.weight\": \"model-00002-of-00002.safetensors\",\r\n  \"model.layers.1.self_attn.v_proj.weight\": \"model-00002-of-00002.safetensors\",\r\n  \"model.norm.weight\": \"model-00002-of-00002.safetensors\"\r\n }\r\n}\r\n",
+      "structural": "reject",
+      "desktop_weight_layout": "reject",
+      "hf_planning": "reject",
+      "android_admission": "reject",
+      "note": "duplicate tensor key within one weight_map"
+    },
+    {
+      "name": "dupobj",
+      "fixture": "dupobj",
+      "index_text": "{\"metadata\": {\"total_size\": 4129088}, \"weight_map\": {\"lm_head.weight\": \"model-00001-of-00002.safetensors\", \"model.embed_tokens.weight\": \"model-00001-of-00002.safetensors\", \"model.layers.0.input_layernorm.weight\": \"model-00001-of-00002.safetensors\", \"model.layers.0.mlp.down_proj.weight\": \"model-00001-of-00002.safetensors\", \"model.layers.0.mlp.gate_proj.weight\": \"model-00001-of-00002.safetensors\", \"model.layers.0.mlp.up_proj.weight\": \"model-00001-of-00002.safetensors\", \"model.layers.0.post_attention_layernorm.weight\": \"model-00001-of-00002.safetensors\", \"model.layers.0.self_attn.k_proj.weight\": \"model-00001-of-00002.safetensors\", \"model.layers.0.self_attn.o_proj.weight\": \"model-00001-of-00002.safetensors\", \"model.layers.0.self_attn.q_proj.weight\": \"model-00001-of-00002.safetensors\", \"model.layers.0.self_attn.v_proj.weight\": \"model-00002-of-00002.safetensors\", \"model.layers.1.input_layernorm.weight\": \"model-00002-of-00002.safetensors\", \"model.layers.1.mlp.down_proj.weight\": \"model-00002-of-00002.safetensors\", \"model.layers.1.mlp.gate_proj.weight\": \"model-00002-of-00002.safetensors\", \"model.layers.1.mlp.up_proj.weight\": \"model-00002-of-00002.safetensors\", \"model.layers.1.post_attention_layernorm.weight\": \"model-00002-of-00002.safetensors\", \"model.layers.1.self_attn.k_proj.weight\": \"model-00002-of-00002.safetensors\", \"model.layers.1.self_attn.o_proj.weight\": \"model-00002-of-00002.safetensors\", \"model.layers.1.self_attn.q_proj.weight\": \"model-00002-of-00002.safetensors\", \"model.layers.1.self_attn.v_proj.weight\": \"model-00002-of-00002.safetensors\", \"model.norm.weight\": \"model-00002-of-00002.safetensors\"}, \"weight_map\": {\"lm_head.weight\": \"model-00001-of-00002.safetensors\", \"model.embed_tokens.weight\": \"model-00001-of-00002.safetensors\", \"model.layers.0.input_layernorm.weight\": \"model-00001-of-00002.safetensors\", \"model.layers.0.mlp.down_proj.weight\": \"model-00001-of-00002.safetensors\", \"model.layers.0.mlp.gate_proj.weight\": \"model-00001-of-00002.safetensors\", \"model.layers.0.mlp.up_proj.weight\": \"model-00001-of-00002.safetensors\", \"model.layers.0.post_attention_layernorm.weight\": \"model-00001-of-00002.safetensors\", \"model.layers.0.self_attn.k_proj.weight\": \"model-00001-of-00002.safetensors\", \"model.layers.0.self_attn.o_proj.weight\": \"model-00001-of-00002.safetensors\", \"model.layers.0.self_attn.q_proj.weight\": \"model-00001-of-00002.safetensors\", \"model.layers.0.self_attn.v_proj.weight\": \"model-00002-of-00002.safetensors\", \"model.layers.1.input_layernorm.weight\": \"model-00002-of-00002.safetensors\", \"model.layers.1.mlp.down_proj.weight\": \"model-00002-of-00002.safetensors\", \"model.layers.1.mlp.gate_proj.weight\": \"model-00002-of-00002.safetensors\", \"model.layers.1.mlp.up_proj.weight\": \"model-00002-of-00002.safetensors\", \"model.layers.1.post_attention_layernorm.weight\": \"model-00002-of-00002.safetensors\", \"model.layers.1.self_attn.k_proj.weight\": \"model-00002-of-00002.safetensors\", \"model.layers.1.self_attn.o_proj.weight\": \"model-00002-of-00002.safetensors\", \"model.layers.1.self_attn.q_proj.weight\": \"model-00002-of-00002.safetensors\", \"model.layers.1.self_attn.v_proj.weight\": \"model-00002-of-00002.safetensors\", \"model.norm.weight\": \"model-00002-of-00002.safetensors\"}}",
+      "structural": "reject",
+      "desktop_weight_layout": "reject",
+      "hf_planning": "reject",
+      "android_admission": "reject",
+      "note": "duplicate top-level weight_map objects carrying the complete mapping"
+    },
+    {
+      "name": "distdup",
+      "fixture": "distdup",
+      "index_text": "{\"weight_map\": {\"lm_head.weight\": \"model-00001-of-00002.safetensors\"}, \"weight_map\": {\"lm_head.weight\": \"model-00002-of-00002.safetensors\"}}",
+      "structural": "reject",
+      "desktop_weight_layout": "reject",
+      "hf_planning": "reject",
+      "android_admission": "reject",
+      "note": "tensor distributed across duplicate top-level weight_map objects"
+    },
+    {
+      "name": "conflictdup",
+      "fixture": "conflictdup",
+      "index_text": "{\"weight_map\": {\"lm_head.weight\": \"model-00001-of-00002.safetensors\", \"model.embed_tokens.weight\": \"model-00001-of-00002.safetensors\"}, \"weight_map\": {\"model.embed_tokens.weight\": \"model-00002-of-00002.safetensors\"}}",
+      "structural": "reject",
+      "desktop_weight_layout": "reject",
+      "hf_planning": "reject",
+      "android_admission": "reject",
+      "note": "conflicting mappings across duplicate top-level weight_map objects"
+    },
+    {
+      "name": "escdup",
+      "fixture": "escdup",
+      "index_text": "{\"metadata\": {\"total_size\": 4129088}, \"weight_map\": {\"lm_head.weight\": \"model-00001-of-00002.safetensors\", \"lm_head\\u002eweight\": \"model-00002-of-00002.safetensors\", \"model.norm.weight\": \"model-00002-of-00002.safetensors\"}}",
+      "structural": "reject",
+      "desktop_weight_layout": "reject",
+      "hf_planning": "reject",
+      "android_admission": "reject",
+      "note": "duplicate tensor key through JSON escapes (decoded key collision)"
+    },
+    {
+      "name": "badjson",
+      "fixture": "badjson",
+      "index_text": "{not valid json\r\n",
+      "structural": "reject",
+      "desktop_weight_layout": "reject",
+      "hf_planning": "reject",
+      "android_admission": "reject",
+      "note": "malformed JSON"
+    },
+    {
+      "name": "nonobjmap",
+      "fixture": "nonobjmap",
+      "index_text": "{\"metadata\": {\"total_size\": 4129088}, \"weight_map\": [\"model-00001-of-00002.safetensors\"]}",
+      "structural": "reject",
+      "desktop_weight_layout": "reject",
+      "hf_planning": "reject",
+      "android_admission": "reject",
+      "note": "non-object weight_map (array)"
+    },
+    {
+      "name": "badvalue",
+      "fixture": "badvalue",
+      "index_text": "{\"metadata\": {\"total_size\": 4129088}, \"weight_map\": {\"lm_head.weight\": 7}}",
+      "structural": "reject",
+      "desktop_weight_layout": "reject",
+      "hf_planning": "reject",
+      "android_admission": "reject",
+      "note": "non-string shard target (number)"
+    },
+    {
+      "name": "nomap",
+      "fixture": "nomap",
+      "index_text": "{\"metadata\": {\"total_size\": 4129088}}",
+      "structural": "reject",
+      "desktop_weight_layout": "reject",
+      "hf_planning": "reject",
+      "android_admission": "reject",
+      "note": "missing weight_map"
+    },
+    {
+      "name": "nested",
+      "fixture": "nested",
+      "index_text": "{\"metadata\": {\"total_size\": 4129088}, \"weight_map\": {\"lm_head.weight\": \"sub/model-00001-of-00002.safetensors\", \"model.embed_tokens.weight\": \"model-00001-of-00002.safetensors\", \"model.layers.0.input_layernorm.weight\": \"model-00001-of-00002.safetensors\", \"model.layers.0.mlp.down_proj.weight\": \"model-00001-of-00002.safetensors\", \"model.layers.0.mlp.gate_proj.weight\": \"model-00001-of-00002.safetensors\", \"model.layers.0.mlp.up_proj.weight\": \"model-00001-of-00002.safetensors\", \"model.layers.0.post_attention_layernorm.weight\": \"model-00001-of-00002.safetensors\", \"model.layers.0.self_attn.k_proj.weight\": \"model-00001-of-00002.safetensors\", \"model.layers.0.self_attn.o_proj.weight\": \"model-00001-of-00002.safetensors\", \"model.layers.0.self_attn.q_proj.weight\": \"model-00001-of-00002.safetensors\", \"model.layers.0.self_attn.v_proj.weight\": \"model-00002-of-00002.safetensors\", \"model.layers.1.input_layernorm.weight\": \"model-00002-of-00002.safetensors\", \"model.layers.1.mlp.down_proj.weight\": \"model-00002-of-00002.safetensors\", \"model.layers.1.mlp.gate_proj.weight\": \"model-00002-of-00002.safetensors\", \"model.layers.1.mlp.up_proj.weight\": \"model-00002-of-00002.safetensors\", \"model.layers.1.post_attention_layernorm.weight\": \"model-00002-of-00002.safetensors\", \"model.layers.1.self_attn.k_proj.weight\": \"model-00002-of-00002.safetensors\", \"model.layers.1.self_attn.o_proj.weight\": \"model-00002-of-00002.safetensors\", \"model.layers.1.self_attn.q_proj.weight\": \"model-00002-of-00002.safetensors\", \"model.layers.1.self_attn.v_proj.weight\": \"model-00002-of-00002.safetensors\", \"model.norm.weight\": \"model-00002-of-00002.safetensors\"}}\r\n",
+      "structural": "accept",
+      "desktop_weight_layout": "accept",
+      "hf_planning": "reject",
+      "android_admission": "reject",
+      "note": "structurally valid relative shard path in a subfolder; Desktop validates path shape and checks existence later, HF rejects because the revision tree lists only the flat shard, Android rejects because private packages store shards flat"
+    },
+    {
+      "name": "unsafe",
+      "fixture": "unsafe",
+      "index_text": "{\"metadata\": {\"total_size\": 4129088}, \"weight_map\": {\"lm_head.weight\": \"../escape.safetensors\", \"model.embed_tokens.weight\": \"model-00001-of-00002.safetensors\", \"model.layers.0.input_layernorm.weight\": \"model-00001-of-00002.safetensors\", \"model.layers.0.mlp.down_proj.weight\": \"model-00001-of-00002.safetensors\", \"model.layers.0.mlp.gate_proj.weight\": \"model-00001-of-00002.safetensors\", \"model.layers.0.mlp.up_proj.weight\": \"model-00001-of-00002.safetensors\", \"model.layers.0.post_attention_layernorm.weight\": \"model-00001-of-00002.safetensors\", \"model.layers.0.self_attn.k_proj.weight\": \"model-00001-of-00002.safetensors\", \"model.layers.0.self_attn.o_proj.weight\": \"model-00001-of-00002.safetensors\", \"model.layers.0.self_attn.q_proj.weight\": \"model-00001-of-00002.safetensors\", \"model.layers.0.self_attn.v_proj.weight\": \"model-00002-of-00002.safetensors\", \"model.layers.1.input_layernorm.weight\": \"model-00002-of-00002.safetensors\", \"model.layers.1.mlp.down_proj.weight\": \"model-00002-of-00002.safetensors\", \"model.layers.1.mlp.gate_proj.weight\": \"model-00002-of-00002.safetensors\", \"model.layers.1.mlp.up_proj.weight\": \"model-00002-of-00002.safetensors\", \"model.layers.1.post_attention_layernorm.weight\": \"model-00002-of-00002.safetensors\", \"model.layers.1.self_attn.k_proj.weight\": \"model-00002-of-00002.safetensors\", \"model.layers.1.self_attn.o_proj.weight\": \"model-00002-of-00002.safetensors\", \"model.layers.1.self_attn.q_proj.weight\": \"model-00002-of-00002.safetensors\", \"model.layers.1.self_attn.v_proj.weight\": \"model-00002-of-00002.safetensors\", \"model.norm.weight\": \"model-00002-of-00002.safetensors\"}}\r\n",
+      "structural": "accept",
+      "desktop_weight_layout": "reject",
+      "hf_planning": "reject",
+      "android_admission": "reject",
+      "note": "structurally valid string target that escapes the package folder; every consumer's safe-path policy rejects it"
+    },
+    {
+      "name": "empty_map",
+      "fixture": null,
+      "index_text": "{\"weight_map\": {}}",
+      "structural": "accept",
+      "desktop_weight_layout": "reject",
+      "hf_planning": "reject",
+      "android_admission": "reject",
+      "note": "empty weight_map is a valid JSON shape; every consumer rejects the empty inventory (Android via the shared non-empty admission function, not a staged package)"
+    },
+    {
+      "name": "escaped_valid",
+      "fixture": null,
+      "index_text": "{\"weight_map\": {\"lm_head\\u002eweight\": \"model-00001-of-00002.safetensors\"}}",
+      "structural": "accept",
+      "desktop_weight_layout": "accept",
+      "hf_planning": "accept",
+      "android_admission": "accept",
+      "note": "valid tensor key spelled through JSON escapes decodes to a normal name (Android admission exercised through the diagnostic golden control, not a staged package)"
+    }
+  ]
+}

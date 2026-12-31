@@ -1,0 +1,559 @@
+{
+  "schema": "hierarchos.studio.outcome_contract",
+  "version": 1,
+  "keys": [
+    "terminal_outcome",
+    "stop_reason",
+    "last_completed_step",
+    "steps_completed",
+    "checkpoint_committed",
+    "checkpoint_path",
+    "checkpoint_identity",
+    "continuation_permitted",
+    "paused",
+    "automatic_resume_permitted",
+    "genuine_failure"
+  ],
+  "valid": [
+    {
+      "name": "completed",
+      "producer": { "constructor": "completed" },
+      "outcome": {
+        "terminal_outcome": "completed",
+        "stop_reason": null,
+        "last_completed_step": null,
+        "steps_completed": null,
+        "checkpoint_committed": false,
+        "checkpoint_path": null,
+        "checkpoint_identity": null,
+        "continuation_permitted": false,
+        "paused": false,
+        "automatic_resume_permitted": false,
+        "genuine_failure": false
+      }
+    },
+    {
+      "name": "genuine_failure",
+      "producer": { "constructor": "failed" },
+      "outcome": {
+        "terminal_outcome": "failed",
+        "stop_reason": null,
+        "last_completed_step": null,
+        "steps_completed": null,
+        "checkpoint_committed": false,
+        "checkpoint_path": null,
+        "checkpoint_identity": null,
+        "continuation_permitted": false,
+        "paused": false,
+        "automatic_resume_permitted": false,
+        "genuine_failure": true
+      }
+    },
+    {
+      "name": "user_cancellation",
+      "producer": { "constructor": "user_cancellation" },
+      "outcome": {
+        "terminal_outcome": "cancelled",
+        "stop_reason": "user_cancellation",
+        "last_completed_step": null,
+        "steps_completed": null,
+        "checkpoint_committed": false,
+        "checkpoint_path": null,
+        "checkpoint_identity": null,
+        "continuation_permitted": false,
+        "paused": false,
+        "automatic_resume_permitted": false,
+        "genuine_failure": false
+      }
+    },
+    {
+      "name": "publication_cancellation_before_publish",
+      "producer": { "constructor": "publication_cancellation", "variant": "before_publish" },
+      "outcome": {
+        "terminal_outcome": "cancelled",
+        "stop_reason": "publication_cancellation",
+        "last_completed_step": null,
+        "steps_completed": null,
+        "checkpoint_committed": false,
+        "checkpoint_path": null,
+        "checkpoint_identity": null,
+        "continuation_permitted": false,
+        "paused": false,
+        "automatic_resume_permitted": false,
+        "genuine_failure": false
+      }
+    },
+    {
+      "name": "publication_cancellation_after_rename",
+      "producer": { "constructor": "publication_cancellation", "variant": "after_rename" },
+      "outcome": {
+        "terminal_outcome": "cancelled",
+        "stop_reason": "publication_cancellation",
+        "last_completed_step": null,
+        "steps_completed": null,
+        "checkpoint_committed": false,
+        "checkpoint_path": null,
+        "checkpoint_identity": null,
+        "continuation_permitted": false,
+        "paused": false,
+        "automatic_resume_permitted": false,
+        "genuine_failure": false
+      }
+    },
+    {
+      "name": "safe_boundary_committed",
+      "producer": {
+        "constructor": "committed_safe_boundary_stop",
+        "last_saved_step": 5,
+        "steps_completed": 3,
+        "path": "/data/user/0/dev.hierarchos.unified.studio/files/checkpoints/step-5",
+        "identity": "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+        "optimizer_committed": true,
+        "complete_content": true
+      },
+      "outcome": {
+        "terminal_outcome": "cancelled",
+        "stop_reason": "safe_boundary_stop",
+        "last_completed_step": 5,
+        "steps_completed": 3,
+        "checkpoint_committed": true,
+        "checkpoint_path": "/data/user/0/dev.hierarchos.unified.studio/files/checkpoints/step-5",
+        "checkpoint_identity": "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+        "continuation_permitted": true,
+        "paused": false,
+        "automatic_resume_permitted": false,
+        "genuine_failure": false
+      }
+    },
+    {
+      "name": "safe_boundary_committed_continuation_withheld",
+      "producer": {
+        "constructor": "committed_safe_boundary_stop",
+        "last_saved_step": 5,
+        "steps_completed": 3,
+        "path": "/data/user/0/dev.hierarchos.unified.studio/files/checkpoints/step-5",
+        "identity": "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+        "optimizer_committed": false,
+        "complete_content": true
+      },
+      "outcome": {
+        "terminal_outcome": "cancelled",
+        "stop_reason": "safe_boundary_stop",
+        "last_completed_step": 5,
+        "steps_completed": 3,
+        "checkpoint_committed": true,
+        "checkpoint_path": "/data/user/0/dev.hierarchos.unified.studio/files/checkpoints/step-5",
+        "checkpoint_identity": "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+        "continuation_permitted": false,
+        "paused": false,
+        "automatic_resume_permitted": false,
+        "genuine_failure": false
+      }
+    },
+    {
+      "name": "safe_boundary_uncommitted",
+      "producer": {
+        "constructor": "safe_boundary_stop_uncommitted",
+        "last_saved_step": 4,
+        "steps_completed": 2
+      },
+      "outcome": {
+        "terminal_outcome": "cancelled",
+        "stop_reason": "safe_boundary_stop",
+        "last_completed_step": 4,
+        "steps_completed": 2,
+        "checkpoint_committed": false,
+        "checkpoint_path": null,
+        "checkpoint_identity": null,
+        "continuation_permitted": false,
+        "paused": false,
+        "automatic_resume_permitted": false,
+        "genuine_failure": false
+      }
+    },
+    {
+      "name": "thermal_pause",
+      "producer": { "constructor": "thermal_pause_stop" },
+      "outcome": {
+        "terminal_outcome": "paused",
+        "stop_reason": "thermal_pause",
+        "last_completed_step": null,
+        "steps_completed": null,
+        "checkpoint_committed": false,
+        "checkpoint_path": null,
+        "checkpoint_identity": null,
+        "continuation_permitted": false,
+        "paused": true,
+        "automatic_resume_permitted": true,
+        "genuine_failure": false
+      }
+    },
+    {
+      "name": "thermal_hard_stop",
+      "producer": { "constructor": "thermal_hard_stop" },
+      "outcome": {
+        "terminal_outcome": "stopped",
+        "stop_reason": "hard_stop",
+        "last_completed_step": null,
+        "steps_completed": null,
+        "checkpoint_committed": false,
+        "checkpoint_path": null,
+        "checkpoint_identity": null,
+        "continuation_permitted": false,
+        "paused": false,
+        "automatic_resume_permitted": false,
+        "genuine_failure": false
+      }
+    }
+  ],
+  "invalid": [
+    {
+      "name": "fractional_last_completed_step",
+      "outcome": {
+        "terminal_outcome": "cancelled", "stop_reason": "safe_boundary_stop",
+        "last_completed_step": 5.5, "steps_completed": 3,
+        "checkpoint_committed": true,
+        "checkpoint_path": "/data/user/0/dev.hierarchos.unified.studio/files/checkpoints/step-5",
+        "checkpoint_identity": "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+        "continuation_permitted": true, "paused": false,
+        "automatic_resume_permitted": false, "genuine_failure": false
+      }
+    },
+    {
+      "name": "fractional_steps_completed",
+      "outcome": {
+        "terminal_outcome": "cancelled", "stop_reason": "safe_boundary_stop",
+        "last_completed_step": 5, "steps_completed": 3.5,
+        "checkpoint_committed": true,
+        "checkpoint_path": "/data/user/0/dev.hierarchos.unified.studio/files/checkpoints/step-5",
+        "checkpoint_identity": "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+        "continuation_permitted": true, "paused": false,
+        "automatic_resume_permitted": false, "genuine_failure": false
+      }
+    },
+    {
+      "name": "negative_last_completed_step",
+      "outcome": {
+        "terminal_outcome": "cancelled", "stop_reason": "safe_boundary_stop",
+        "last_completed_step": -1, "steps_completed": 3,
+        "checkpoint_committed": false, "checkpoint_path": null,
+        "checkpoint_identity": null, "continuation_permitted": false, "paused": false,
+        "automatic_resume_permitted": false, "genuine_failure": false
+      }
+    },
+    {
+      "name": "negative_steps_completed",
+      "outcome": {
+        "terminal_outcome": "cancelled", "stop_reason": "safe_boundary_stop",
+        "last_completed_step": 5, "steps_completed": -2,
+        "checkpoint_committed": false, "checkpoint_path": null,
+        "checkpoint_identity": null, "continuation_permitted": false, "paused": false,
+        "automatic_resume_permitted": false, "genuine_failure": false
+      }
+    },
+    {
+      "name": "steps_exceed_last_completed_step",
+      "outcome": {
+        "terminal_outcome": "cancelled", "stop_reason": "safe_boundary_stop",
+        "last_completed_step": 5, "steps_completed": 6,
+        "checkpoint_committed": true,
+        "checkpoint_path": "/data/user/0/dev.hierarchos.unified.studio/files/checkpoints/step-5",
+        "checkpoint_identity": "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+        "continuation_permitted": true, "paused": false,
+        "automatic_resume_permitted": false, "genuine_failure": false
+      }
+    },
+    {
+      "name": "out_of_range_step_count",
+      "outcome": {
+        "terminal_outcome": "cancelled", "stop_reason": "safe_boundary_stop",
+        "last_completed_step": 9223372036854775808, "steps_completed": 3,
+        "checkpoint_committed": true,
+        "checkpoint_path": "/data/user/0/dev.hierarchos.unified.studio/files/checkpoints/step-5",
+        "checkpoint_identity": "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+        "continuation_permitted": true, "paused": false,
+        "automatic_resume_permitted": false, "genuine_failure": false
+      }
+    },
+    {
+      "name": "string_step_count",
+      "outcome": {
+        "terminal_outcome": "cancelled", "stop_reason": "safe_boundary_stop",
+        "last_completed_step": "5", "steps_completed": 3,
+        "checkpoint_committed": false, "checkpoint_path": null,
+        "checkpoint_identity": null, "continuation_permitted": false, "paused": false,
+        "automatic_resume_permitted": false, "genuine_failure": false
+      }
+    },
+    {
+      "name": "boolean_step_count",
+      "outcome": {
+        "terminal_outcome": "cancelled", "stop_reason": "safe_boundary_stop",
+        "last_completed_step": 5, "steps_completed": true,
+        "checkpoint_committed": false, "checkpoint_path": null,
+        "checkpoint_identity": null, "continuation_permitted": false, "paused": false,
+        "automatic_resume_permitted": false, "genuine_failure": false
+      }
+    },
+    {
+      "name": "array_step_count",
+      "outcome": {
+        "terminal_outcome": "cancelled", "stop_reason": "safe_boundary_stop",
+        "last_completed_step": 5, "steps_completed": [3],
+        "checkpoint_committed": false, "checkpoint_path": null,
+        "checkpoint_identity": null, "continuation_permitted": false, "paused": false,
+        "automatic_resume_permitted": false, "genuine_failure": false
+      }
+    },
+    {
+      "name": "missing_required_boolean",
+      "outcome": {
+        "terminal_outcome": "cancelled", "stop_reason": "user_cancellation",
+        "last_completed_step": null, "steps_completed": null,
+        "checkpoint_committed": false, "checkpoint_path": null,
+        "checkpoint_identity": null, "paused": false,
+        "automatic_resume_permitted": false, "genuine_failure": false
+      }
+    },
+    {
+      "name": "error_text_reason",
+      "outcome": {
+        "terminal_outcome": "cancelled", "stop_reason": "Job stopped at a safe boundary",
+        "last_completed_step": null, "steps_completed": null,
+        "checkpoint_committed": false, "checkpoint_path": null,
+        "checkpoint_identity": null, "continuation_permitted": false, "paused": false,
+        "automatic_resume_permitted": false, "genuine_failure": false
+      }
+    },
+    {
+      "name": "completed_terminal_on_error_reply",
+      "outcome": {
+        "terminal_outcome": "completed", "stop_reason": null,
+        "last_completed_step": null, "steps_completed": null,
+        "checkpoint_committed": false, "checkpoint_path": null,
+        "checkpoint_identity": null, "continuation_permitted": false, "paused": false,
+        "automatic_resume_permitted": false, "genuine_failure": false
+      }
+    },
+    {
+      "name": "unknown_terminal_outcome",
+      "outcome": {
+        "terminal_outcome": "done", "stop_reason": "user_cancellation",
+        "last_completed_step": null, "steps_completed": null,
+        "checkpoint_committed": false, "checkpoint_path": null,
+        "checkpoint_identity": null, "continuation_permitted": false, "paused": false,
+        "automatic_resume_permitted": false, "genuine_failure": false
+      }
+    },
+    {
+      "name": "unknown_stop_reason",
+      "outcome": {
+        "terminal_outcome": "cancelled", "stop_reason": "looks_cancelled",
+        "last_completed_step": null, "steps_completed": null,
+        "checkpoint_committed": false, "checkpoint_path": null,
+        "checkpoint_identity": null, "continuation_permitted": false, "paused": false,
+        "automatic_resume_permitted": false, "genuine_failure": false
+      }
+    },
+    {
+      "name": "genuine_failure_on_controlled_stop",
+      "outcome": {
+        "terminal_outcome": "cancelled", "stop_reason": "user_cancellation",
+        "last_completed_step": null, "steps_completed": null,
+        "checkpoint_committed": false, "checkpoint_path": null,
+        "checkpoint_identity": null, "continuation_permitted": false, "paused": false,
+        "automatic_resume_permitted": false, "genuine_failure": true
+      }
+    },
+    {
+      "name": "paused_on_cancelled",
+      "outcome": {
+        "terminal_outcome": "cancelled", "stop_reason": "safe_boundary_stop",
+        "last_completed_step": 5, "steps_completed": 3,
+        "checkpoint_committed": false, "checkpoint_path": null,
+        "checkpoint_identity": null, "continuation_permitted": false, "paused": true,
+        "automatic_resume_permitted": false, "genuine_failure": false
+      }
+    },
+    {
+      "name": "uncommitted_with_path",
+      "outcome": {
+        "terminal_outcome": "cancelled", "stop_reason": "safe_boundary_stop",
+        "last_completed_step": 4, "steps_completed": 2,
+        "checkpoint_committed": false,
+        "checkpoint_path": "/data/user/0/dev.hierarchos.unified.studio/files/checkpoints/fake",
+        "checkpoint_identity": null, "continuation_permitted": false, "paused": false,
+        "automatic_resume_permitted": false, "genuine_failure": false
+      }
+    },
+    {
+      "name": "uncommitted_with_identity",
+      "outcome": {
+        "terminal_outcome": "cancelled", "stop_reason": "safe_boundary_stop",
+        "last_completed_step": 4, "steps_completed": 2,
+        "checkpoint_committed": false, "checkpoint_path": null,
+        "checkpoint_identity": "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+        "continuation_permitted": false, "paused": false,
+        "automatic_resume_permitted": false, "genuine_failure": false
+      }
+    },
+    {
+      "name": "uncommitted_with_continuation",
+      "outcome": {
+        "terminal_outcome": "cancelled", "stop_reason": "safe_boundary_stop",
+        "last_completed_step": 4, "steps_completed": 2,
+        "checkpoint_committed": false, "checkpoint_path": null,
+        "checkpoint_identity": null, "continuation_permitted": true, "paused": false,
+        "automatic_resume_permitted": false, "genuine_failure": false
+      }
+    },
+    {
+      "name": "committed_missing_path",
+      "outcome": {
+        "terminal_outcome": "cancelled", "stop_reason": "safe_boundary_stop",
+        "last_completed_step": 5, "steps_completed": 3,
+        "checkpoint_committed": true, "checkpoint_path": null,
+        "checkpoint_identity": "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+        "continuation_permitted": true, "paused": false,
+        "automatic_resume_permitted": false, "genuine_failure": false
+      }
+    },
+    {
+      "name": "committed_relative_path",
+      "outcome": {
+        "terminal_outcome": "cancelled", "stop_reason": "safe_boundary_stop",
+        "last_completed_step": 5, "steps_completed": 3,
+        "checkpoint_committed": true, "checkpoint_path": "checkpoints/step-5",
+        "checkpoint_identity": "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+        "continuation_permitted": true, "paused": false,
+        "automatic_resume_permitted": false, "genuine_failure": false
+      }
+    },
+    {
+      "name": "committed_short_identity",
+      "outcome": {
+        "terminal_outcome": "cancelled", "stop_reason": "safe_boundary_stop",
+        "last_completed_step": 5, "steps_completed": 3,
+        "checkpoint_committed": true,
+        "checkpoint_path": "/data/user/0/dev.hierarchos.unified.studio/files/checkpoints/step-5",
+        "checkpoint_identity": "abc123verified",
+        "continuation_permitted": true, "paused": false,
+        "automatic_resume_permitted": false, "genuine_failure": false
+      }
+    },
+    {
+      "name": "committed_uppercase_identity",
+      "outcome": {
+        "terminal_outcome": "cancelled", "stop_reason": "safe_boundary_stop",
+        "last_completed_step": 5, "steps_completed": 3,
+        "checkpoint_committed": true,
+        "checkpoint_path": "/data/user/0/dev.hierarchos.unified.studio/files/checkpoints/step-5",
+        "checkpoint_identity": "0123456789ABCDEF0123456789ABCDEF0123456789ABCDEF0123456789ABCDEF",
+        "continuation_permitted": true, "paused": false,
+        "automatic_resume_permitted": false, "genuine_failure": false
+      }
+    },
+    {
+      "name": "committed_missing_steps_completed",
+      "outcome": {
+        "terminal_outcome": "cancelled", "stop_reason": "safe_boundary_stop",
+        "last_completed_step": 5, "steps_completed": null,
+        "checkpoint_committed": true,
+        "checkpoint_path": "/data/user/0/dev.hierarchos.unified.studio/files/checkpoints/step-5",
+        "checkpoint_identity": "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+        "continuation_permitted": true, "paused": false,
+        "automatic_resume_permitted": false, "genuine_failure": false
+      }
+    },
+    {
+      "name": "paused_without_automatic_resume",
+      "outcome": {
+        "terminal_outcome": "paused", "stop_reason": "thermal_pause",
+        "last_completed_step": null, "steps_completed": null,
+        "checkpoint_committed": false, "checkpoint_path": null,
+        "checkpoint_identity": null, "continuation_permitted": false, "paused": true,
+        "automatic_resume_permitted": false, "genuine_failure": false
+      }
+    },
+    {
+      "name": "paused_with_checkpoint",
+      "outcome": {
+        "terminal_outcome": "paused", "stop_reason": "thermal_pause",
+        "last_completed_step": 5, "steps_completed": 3,
+        "checkpoint_committed": true,
+        "checkpoint_path": "/data/user/0/dev.hierarchos.unified.studio/files/checkpoints/step-5",
+        "checkpoint_identity": "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+        "continuation_permitted": true, "paused": true,
+        "automatic_resume_permitted": true, "genuine_failure": false
+      }
+    },
+    {
+      "name": "stopped_with_paused",
+      "outcome": {
+        "terminal_outcome": "stopped", "stop_reason": "hard_stop",
+        "last_completed_step": null, "steps_completed": null,
+        "checkpoint_committed": false, "checkpoint_path": null,
+        "checkpoint_identity": null, "continuation_permitted": false, "paused": true,
+        "automatic_resume_permitted": false, "genuine_failure": false
+      }
+    },
+    {
+      "name": "failed_with_path",
+      "outcome": {
+        "terminal_outcome": "failed", "stop_reason": null,
+        "last_completed_step": null, "steps_completed": null,
+        "checkpoint_committed": false,
+        "checkpoint_path": "/data/user/0/dev.hierarchos.unified.studio/files/checkpoints/fake",
+        "checkpoint_identity": null, "continuation_permitted": false, "paused": false,
+        "automatic_resume_permitted": false, "genuine_failure": true
+      }
+    },
+    {
+      "name": "failed_with_stop_reason",
+      "outcome": {
+        "terminal_outcome": "failed", "stop_reason": "user_cancellation",
+        "last_completed_step": null, "steps_completed": null,
+        "checkpoint_committed": false, "checkpoint_path": null,
+        "checkpoint_identity": null, "continuation_permitted": false, "paused": false,
+        "automatic_resume_permitted": false, "genuine_failure": true
+      }
+    },
+    {
+      "name": "user_cancellation_with_steps",
+      "outcome": {
+        "terminal_outcome": "cancelled", "stop_reason": "user_cancellation",
+        "last_completed_step": 3, "steps_completed": 3,
+        "checkpoint_committed": false, "checkpoint_path": null,
+        "checkpoint_identity": null, "continuation_permitted": false, "paused": false,
+        "automatic_resume_permitted": false, "genuine_failure": false
+      }
+    },
+    {
+      "name": "publication_cancellation_with_checkpoint",
+      "outcome": {
+        "terminal_outcome": "cancelled", "stop_reason": "publication_cancellation",
+        "last_completed_step": null, "steps_completed": null,
+        "checkpoint_committed": true,
+        "checkpoint_path": "/data/user/0/dev.hierarchos.unified.studio/files/checkpoints/step-5",
+        "checkpoint_identity": "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+        "continuation_permitted": false, "paused": false,
+        "automatic_resume_permitted": false, "genuine_failure": false
+      }
+    },
+    {
+      "name": "extra_unknown_key",
+      "outcome": {
+        "terminal_outcome": "cancelled", "stop_reason": "user_cancellation",
+        "last_completed_step": null, "steps_completed": null,
+        "checkpoint_committed": false, "checkpoint_path": null,
+        "checkpoint_identity": null, "continuation_permitted": false, "paused": false,
+        "automatic_resume_permitted": false, "genuine_failure": false,
+        "note": "claim"
+      }
+    },
+    {
+      "name": "empty_object",
+      "outcome": {}
+    }
+  ]
+}

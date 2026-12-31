@@ -1,7 +1,82 @@
 use super::*;
+use anyhow::ensure;
 use sha2::{Digest, Sha256};
 
 const OPTIMIZER_FILE: &str = "hierarchos_adapter_optimizer.safetensors";
+
+/// Qualification-only digest of one resident frozen base tensor.
+#[derive(Clone, Debug, serde::Serialize)]
+pub struct FrozenBaseTensorDigest {
+    pub name: String,
+    pub shape: Vec<usize>,
+    pub words: usize,
+    pub sha256: String,
+}
+
+/// Memoized frozen-base fingerprint bound to a verified package identity.
+///
+/// The key combines the caller's verified package signature with the live
+/// graph configuration, precision policy and base-mutation epoch.
+/// `compute_lora_base_fingerprint` is deterministic for a frozen resident
+/// base, so a matching key proves the cached digest was computed from the
+/// same admitted package and graph shape. Mutable sparse PLE state,
+/// saved-module swaps, base-mutating initializers and streamed/tiered weights
+/// never use this cache.
+///
+/// The entry is opaque: only [`VulkanTransformer::lora_base_fingerprint_cached`]
+/// can create one, so a caller cannot inject an arbitrary digest.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct BaseFingerprintCache {
+    key: String,
+    digest: String,
+}
+
+impl BaseFingerprintCache {
+    /// True only when this opaque entry was created for `slot` (the full
+    /// eligibility/config/epoch key) and stores a well-formed SHA-256 digest.
+    /// Process-wide caches key and validate entries through this method, so
+    /// an ineligible or stale entry can never be served.
+    pub fn is_valid_for(&self, slot: &str) -> bool {
+        self.key == slot && is_sha256_hex(&self.digest)
+    }
+}
+
+/// True for a lowercase SHA-256 hex digest. A cached entry that does not match
+/// this shape is ignored and the fingerprint is recomputed instead.
+fn is_sha256_hex(value: &str) -> bool {
+    value.len() == 64
+        && value
+            .bytes()
+            .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
+}
+
+/// Return the cached digest only when the key matches and the stored digest has
+/// the SHA-256 hex shape. Entries are created only by
+/// [`VulkanTransformer::lora_base_fingerprint_cached`], so this rejects a
+/// malformed entry rather than trusting it.
+fn cached_fingerprint<'a>(cache: &'a Option<BaseFingerprintCache>, key: &str) -> Option<&'a str> {
+    cache
+        .as_ref()
+        .filter(|entry| entry.key == key && is_sha256_hex(&entry.digest))
+        .map(|entry| entry.digest.as_str())
+}
+
+/// Feed the little-endian IEEE-754 byte representation of `values` into a
+/// running SHA-256 digest without allocating an intermediate byte vector.
+/// The digest input is byte-identical to `f32_le_bytes(values)`.
+#[inline]
+fn update_f32_le_digest(digest: &mut Sha256, values: &[f32]) {
+    #[cfg(target_endian = "little")]
+    {
+        digest.update(bytemuck::cast_slice::<f32, u8>(values));
+    }
+    #[cfg(not(target_endian = "little"))]
+    {
+        for value in values {
+            digest.update(value.to_le_bytes());
+        }
+    }
+}
 
 /// Adapter-local replacement state for PEFT `modules_to_save` linears.
 ///
@@ -647,7 +722,168 @@ impl VulkanTransformer {
         Ok(result)
     }
 
+    /// Qualification-only digest inventory of every resident base tensor for a
+    /// pure additive LoRA adapter. The opt-in caller must pass diagnostic
+    /// admission; ordinary inference and training never call this method.
+    /// Only resident bases with bias-free, non-token, non-replicated,
+    /// non-saved-module adapters are admitted; streamed or PLE-backed bases
+    /// are rejected instead of silently sampled.
+    pub fn frozen_base_digests(&self) -> Result<Vec<FrozenBaseTensorDigest>> {
+        let config = self.lora_config.as_ref().context("missing adapter config")?;
+        ensure!(
+            self.lora_adapters_enabled && !config.inference_mode,
+            "Frozen-base capture requires an enabled, trainable LoRA adapter"
+        );
+        ensure!(
+            config.bias.eq_ignore_ascii_case("none") && !config.lora_bias,
+            "Frozen-base capture requires a bias-free LoRA adapter"
+        );
+        ensure!(
+            config.trainable_token_indices.is_none(),
+            "Frozen-base capture requires a token-index-free LoRA adapter"
+        );
+        ensure!(
+            config.layer_replication.is_none(),
+            "Frozen-base capture requires an unreplicated LoRA adapter"
+        );
+        ensure!(
+            config.modules_to_save.as_ref().is_none_or(|v| v.is_empty()),
+            "Frozen-base capture requires a saved-module-free LoRA adapter"
+        );
+        ensure!(
+            config.target_parameters.as_ref().is_none_or(|v| v.is_empty()),
+            "Frozen-base capture requires a parameter-target-free LoRA adapter"
+        );
+        ensure!(
+            !config.use_dora,
+            "Frozen-base capture requires a pure additive LoRA adapter"
+        );
+        ensure!(
+            !self.source_first_parameters && self.streamed_linears == 0,
+            "Frozen-base capture requires resident base parameters"
+        );
+        ensure!(
+            self.tiered_tied_head.is_none()
+                && self
+                    .lm_head
+                    .as_ref()
+                    .is_none_or(|head| head.weight.tiered_source().is_none()),
+            "Frozen-base capture requires resident vocabulary parameters"
+        );
+        ensure!(
+            !self.layers.iter().any(|layer| layer.qwen4_ple.is_some()),
+            "Frozen-base capture does not support file-backed PLE tables"
+        );
+        let mut digests = Vec::new();
+        for (name, (shape, values)) in self.hf_parameter_tensors()? {
+            let words: usize = shape.iter().product();
+            ensure!(
+                values.len() == words,
+                "Frozen base tensor {name} shape {shape:?} does not match {} words",
+                values.len()
+            );
+            let mut digest = Sha256::new();
+            for value in &values {
+                digest.update(value.to_le_bytes());
+            }
+            digests.push(FrozenBaseTensorDigest {
+                name,
+                shape,
+                words,
+                sha256: format!("{:x}", digest.finalize()),
+            });
+        }
+        ensure!(!digests.is_empty(), "Frozen-base capture found no base tensors");
+        Ok(digests)
+    }
+
+    fn lora_base_fingerprint_cache_key(&self, caller_key: &str) -> Option<String> {
+        // Only a frozen resident base under a plain LoRA may reuse a memoized
+        // digest. Bias training, DoRA, saved modules, trainable tokens, packed
+        // target parameters, layer replication, base-mutating initializers
+        // (PiSSA/OLoRA), sparse PLE state and streamed/tiered weights either
+        // mutate the base or keep the full recomputation path.
+        let adapter = self.lora_config.as_ref()?;
+        let plain_init = match &adapter.init_lora_weights {
+            VulkanTransformerLoraInit::Bool(_) => true,
+            VulkanTransformerLoraInit::Name(name) => name.eq_ignore_ascii_case("gaussian"),
+        };
+        if !adapter.bias.eq_ignore_ascii_case("none")
+            || adapter.lora_bias
+            || adapter.use_dora
+            || adapter
+                .modules_to_save
+                .as_ref()
+                .is_some_and(|modules| !modules.is_empty())
+            || adapter.trainable_token_indices.is_some()
+            || adapter
+                .target_parameters
+                .as_ref()
+                .is_some_and(|parameters| !parameters.is_empty())
+            || adapter.layer_replication.is_some()
+            || !plain_init
+            || self.layers.iter().any(|layer| layer.qwen4_ple.is_some())
+            || !self.lora_saved_module_base.is_empty()
+            || self.lora_saved_embedding_module.is_some()
+            || self.streamed_linears != 0
+            || self.tiered_tied_head.is_some()
+            || self
+                .lm_head
+                .as_ref()
+                .is_some_and(|head| head.weight.tiered_source().is_some())
+        {
+            return None;
+        }
+        let config = serde_json::to_vec(&self.config).ok()?;
+        let mut digest = Sha256::new();
+        digest.update(b"hierarchos-lora-base-fingerprint-cache-v1\0");
+        digest.update(caller_key.as_bytes());
+        digest.update(b"\0");
+        digest.update((config.len() as u64).to_le_bytes());
+        digest.update(&config);
+        digest.update(b"\0");
+        digest.update(self.kernels.wmma_mode.label().as_bytes());
+        digest.update(b"\0");
+        digest.update(self.base_mutation_epoch.to_le_bytes());
+        Some(format!("{:x}", digest.finalize()))
+    }
+
+    pub(super) fn lora_base_fingerprint_cached(
+        &mut self,
+        caller_key: Option<&str>,
+        cache: Option<&mut Option<BaseFingerprintCache>>,
+    ) -> Result<String> {
+        let key = caller_key.and_then(|key| self.lora_base_fingerprint_cache_key(key));
+        if let (Some(key), Some(cache)) = (key.as_deref(), cache.as_deref()) {
+            if let Some(digest) = cached_fingerprint(cache, key) {
+                return Ok(digest.to_owned());
+            }
+        }
+        let digest = self.compute_lora_base_fingerprint()?;
+        if is_sha256_hex(&digest) {
+            if let (Some(key), Some(cache)) = (key, cache) {
+                *cache = Some(BaseFingerprintCache {
+                    key,
+                    digest: digest.clone(),
+                });
+            }
+        }
+        Ok(digest)
+    }
+
+    /// Authoritative process-cache slot for this graph's frozen-base
+    /// fingerprint under `caller_key`. `None` for every configuration that is
+    /// not eligible for memoization, so a process cache keyed by this slot
+    /// can never store or serve an ineligible entry.
+    pub fn lora_base_fingerprint_cache_slot(&self, caller_key: &str) -> Option<String> {
+        self.lora_base_fingerprint_cache_key(caller_key)
+    }
+
     pub(super) fn lora_base_fingerprint(&mut self) -> Result<String> {
+        self.lora_base_fingerprint_cached(None, None)
+    }
+
+    fn compute_lora_base_fingerprint(&mut self) -> Result<String> {
         let selected = self.lora_active_adapter_name.clone();
         let restore = self.lora_adapters_enabled && !self.lora_saved_module_base.is_empty();
         if restore {
@@ -677,19 +913,24 @@ impl VulkanTransformer {
             } else {
                 None
             };
-            let resident = if let Some(tensors) = bounded_tensors {
-                tensors
-                    .into_iter()
-                    .map(|(name, (_, values))| (name, values))
-                    .collect()
-            } else if self.config.architecture == VulkanTransformerArchitecture::Qwen4Exp {
-                self.qwen4_parameter_tensors()?
-                    .into_iter()
-                    .map(|(name, (_, values))| (name, values))
-                    .collect()
-            } else {
-                self.parameter_values()?
+            let resident = {
+                let _phase =
+                    crate::profile::PhaseGuard::enter("fingerprint.materialize");
+                if let Some(tensors) = bounded_tensors {
+                    tensors
+                        .into_iter()
+                        .map(|(name, (_, values))| (name, values))
+                        .collect()
+                } else if self.config.architecture == VulkanTransformerArchitecture::Qwen4Exp {
+                    self.qwen4_parameter_tensors()?
+                        .into_iter()
+                        .map(|(name, (_, values))| (name, values))
+                        .collect()
+                } else {
+                    self.parameter_values()?
+                }
             };
+            let _hash_phase = crate::profile::PhaseGuard::enter("fingerprint.hash");
             for (name, values) in resident {
                 digest.update((name.len() as u64).to_le_bytes());
                 digest.update(name.as_bytes());
@@ -720,11 +961,11 @@ impl VulkanTransformer {
                                 );
                             }
                         };
-                        digest.update(f32_le_bytes(&tile));
+                        update_f32_le_digest(&mut digest, &tile);
                     }
                 } else {
                     digest.update((values.len() as u64).to_le_bytes());
-                    digest.update(f32_le_bytes(&values));
+                    update_f32_le_digest(&mut digest, &values);
                 }
             }
             for layer in &self.layers {
@@ -756,7 +997,7 @@ impl VulkanTransformer {
                         digest.update(decay.to_le_bytes());
                         for (index, values) in rows {
                             digest.update((index as u64).to_le_bytes());
-                            digest.update(f32_le_bytes(&values));
+                            update_f32_le_digest(&mut digest, &values);
                         }
                     }
                 }
@@ -779,6 +1020,22 @@ impl VulkanTransformer {
         output: impl AsRef<Path>,
         hyper: AdamWHyperParams,
     ) -> Result<()> {
+        let mut cache = None;
+        self.save_lora_training_checkpoint_cached(output, hyper, None, &mut cache)
+    }
+
+    /// Cached variant of [`Self::save_lora_training_checkpoint`].
+    ///
+    /// `caller_key` must be the verified base-package identity when the caller
+    /// wants frozen-base fingerprint memoization; `None` always recomputes.
+    pub fn save_lora_training_checkpoint_cached(
+        &mut self,
+        output: impl AsRef<Path>,
+        hyper: AdamWHyperParams,
+        caller_key: Option<&str>,
+        base_fingerprint_cache: &mut Option<BaseFingerprintCache>,
+    ) -> Result<()> {
+        let _phase = crate::profile::PhaseGuard::enter("checkpoint_save");
         let output = output.as_ref();
         if self.loss_scaler_state()?.is_some_and(|s|s.pending_microbatches!=0) {
             bail!("finish the gradient accumulation window before saving an exact checkpoint");
@@ -797,16 +1054,29 @@ impl VulkanTransformer {
             );
         }
         let parameters = self.lora_optimizer_buffers()?;
+        let mut read_items = Vec::with_capacity(parameters.len() * 2);
+        let mut read_keys = Vec::with_capacity(parameters.len() * 2);
+        for (name, (len, avg, sq)) in &parameters {
+            read_items.push((avg, *len));
+            read_keys.push(format!("{name}.exp_avg"));
+            read_items.push((sq, *len));
+            read_keys.push(format!("{name}.exp_avg_sq"));
+        }
+        let moments = {
+            let _phase =
+                crate::profile::PhaseGuard::enter("checkpoint_save.moments_read");
+            GpuBuffer::read_many_f32(&read_items)?
+        };
         let mut owned = BTreeMap::<String, Vec<u8>>::new();
-        for (name, (len, avg, sq)) in parameters {
-            owned.insert(format!("{name}.exp_avg"), f32_le_bytes(&avg.read_f32(len)?));
-            owned.insert(
-                format!("{name}.exp_avg_sq"),
-                f32_le_bytes(&sq.read_f32(len)?),
-            );
+        for (key, values) in read_keys.into_iter().zip(moments) {
+            owned.insert(key, f32_le_bytes(&values));
         }
         // Prepare and validate all device reads before creating the destination.
-        let base_sha256 = self.lora_base_fingerprint()?;
+        let base_sha256 = {
+            let _phase =
+                crate::profile::PhaseGuard::enter("checkpoint_save.base_fingerprint");
+            self.lora_base_fingerprint_cached(caller_key, Some(base_fingerprint_cache))?
+        };
         let adapter_config = serde_json::to_value(
             self.lora_config
                 .as_ref()
@@ -826,8 +1096,13 @@ impl VulkanTransformer {
             )
         })?;
         let result = (|| -> Result<()> {
-            self.export_lora_adapter(&staging)
-                .with_context(|| format!("exporting PEFT adapter into {}", staging.display()))?;
+            {
+                let _phase =
+                    crate::profile::PhaseGuard::enter("checkpoint_save.adapter_export");
+                self.export_lora_adapter(&staging).with_context(|| {
+                    format!("exporting PEFT adapter into {}", staging.display())
+                })?;
+            }
             let adapter_weights = staging.join(VULKAN_TRANSFORMER_ADAPTER_WEIGHTS_FILENAME);
             let adapter_sha256 = format!(
                 "{:x}",
@@ -869,20 +1144,24 @@ impl VulkanTransformer {
                 })
                 .collect::<Result<Vec<_>>>()?;
             let optimizer_path = staging.join(OPTIMIZER_FILE);
-            serialize_to_file(
-                views,
-                Some(std::collections::HashMap::from([(
-                    "hierarchos_lora_optimizer".to_owned(),
-                    serde_json::to_string(&state)?,
-                )])),
-                &optimizer_path,
-            )
-            .with_context(|| {
-                format!(
-                    "serializing PEFT optimizer state {}",
-                    optimizer_path.display()
+            {
+                let _phase =
+                    crate::profile::PhaseGuard::enter("checkpoint_save.serialize");
+                serialize_to_file(
+                    views,
+                    Some(std::collections::HashMap::from([(
+                        "hierarchos_lora_optimizer".to_owned(),
+                        serde_json::to_string(&state)?,
+                    )])),
+                    &optimizer_path,
                 )
-            })?;
+                .with_context(|| {
+                    format!(
+                        "serializing PEFT optimizer state {}",
+                        optimizer_path.display()
+                    )
+                })?;
+            }
             // Windows can transiently deny the directory rename immediately
             // after safetensors closes its newly-created files (for example
             // while Defender/indexing has a short-lived handle).  The
@@ -934,27 +1213,54 @@ impl VulkanTransformer {
         &mut self,
         checkpoint: impl AsRef<Path>,
     ) -> Result<AdamWHyperParams> {
+        let mut cache = None;
+        self.load_lora_optimizer_state_cached(checkpoint, None, &mut cache)
+    }
+
+    /// Cached variant of [`Self::load_lora_optimizer_state`].
+    ///
+    /// `caller_key` must be the verified base-package identity when the caller
+    /// wants frozen-base fingerprint memoization; `None` always recomputes.
+    pub fn load_lora_optimizer_state_cached(
+        &mut self,
+        checkpoint: impl AsRef<Path>,
+        caller_key: Option<&str>,
+        base_fingerprint_cache: &mut Option<BaseFingerprintCache>,
+    ) -> Result<AdamWHyperParams> {
+        let _phase = crate::profile::PhaseGuard::enter("checkpoint_restore");
         let checkpoint = checkpoint.as_ref();
-        let bytes = fs::read(checkpoint.join(OPTIMIZER_FILE))?;
-        let tensors = SafeTensors::deserialize(&bytes)?;
-        let (_, header) = SafeTensors::read_metadata(&bytes)?;
-        let metadata = header
-            .metadata()
-            .as_ref()
-            .and_then(|m| m.get("hierarchos_lora_optimizer"))
-            .context("missing LoRA optimizer metadata")?;
-        let state: LoraOptimizerMetadata = serde_json::from_str(metadata)?;
-        validate_optimizer_hyper(state.hyper)?;
-        if state.wmma_mode.as_deref().is_some_and(|mode|mode!=self.kernels.wmma_mode.label()) {
-            bail!("LoRA optimizer checkpoint precision mode mismatch");
-        }
-        if state.version != 1
-            || state.batch_size != self.batch_size
-            || state.seq_len != self.seq_len
-        {
-            bail!("LoRA optimizer checkpoint version or training geometry mismatch");
-        }
-        let current_base_sha256 = self.lora_base_fingerprint()?;
+        let bytes = {
+            let _phase =
+                crate::profile::PhaseGuard::enter("checkpoint_restore.archive_read");
+            fs::read(checkpoint.join(OPTIMIZER_FILE))?
+        };
+        let (tensors, state) = {
+            let _phase = crate::profile::PhaseGuard::enter("checkpoint_restore.manifest");
+            let tensors = SafeTensors::deserialize(&bytes)?;
+            let (_, header) = SafeTensors::read_metadata(&bytes)?;
+            let metadata = header
+                .metadata()
+                .as_ref()
+                .and_then(|m| m.get("hierarchos_lora_optimizer"))
+                .context("missing LoRA optimizer metadata")?;
+            let state: LoraOptimizerMetadata = serde_json::from_str(metadata)?;
+            validate_optimizer_hyper(state.hyper)?;
+            if state.wmma_mode.as_deref().is_some_and(|mode|mode!=self.kernels.wmma_mode.label()) {
+                bail!("LoRA optimizer checkpoint precision mode mismatch");
+            }
+            if state.version != 1
+                || state.batch_size != self.batch_size
+                || state.seq_len != self.seq_len
+            {
+                bail!("LoRA optimizer checkpoint version or training geometry mismatch");
+            }
+            (tensors, state)
+        };
+        let current_base_sha256 = {
+            let _phase =
+                crate::profile::PhaseGuard::enter("checkpoint_restore.base_fingerprint");
+            self.lora_base_fingerprint_cached(caller_key, Some(base_fingerprint_cache))?
+        };
         if state.base_sha256 != current_base_sha256 {
             bail!(
                 "LoRA optimizer checkpoint base model identity mismatch: saved={} current={}",
@@ -962,84 +1268,103 @@ impl VulkanTransformer {
                 current_base_sha256
             );
         }
-        if state.adapter_config
-            != serde_json::to_value(
-                self.lora_config
-                    .as_ref()
-                    .context("missing adapter config")?,
-            )?
         {
-            bail!("LoRA optimizer checkpoint adapter configuration mismatch");
-        }
-        let weights = fs::read(checkpoint.join(VULKAN_TRANSFORMER_ADAPTER_WEIGHTS_FILENAME))?;
-        if state.adapter_sha256 != format!("{:x}", Sha256::digest(&weights)) {
-            bail!("LoRA optimizer checkpoint adapter weights mismatch");
-        }
-        let parameters = self.lora_optimizer_buffers()?;
-        let mut pending = Vec::new();
-        let mut expected = BTreeSet::new();
-        if state.embedding_step.is_some() != self.lora_saved_embedding_module.is_some() {
-            bail!("LoRA optimizer checkpoint embedding state mismatch");
-        }
-        for (name, (len, avg, sq)) in parameters {
-            for (suffix, buffer) in [("exp_avg", avg), ("exp_avg_sq", sq)] {
-                let key = format!("{name}.{suffix}");
-                let tensor = tensors.tensor(&key)?;
-                if tensor.dtype() != Dtype::F32 || tensor.shape() != [len] {
-                    bail!("LoRA optimizer state geometry mismatch for {key}");
-                }
-                let values = tensor
-                    .data()
-                    .chunks_exact(4)
-                    .map(|v| f32::from_le_bytes(v.try_into().unwrap()))
-                    .collect::<Vec<_>>();
-                if values
-                    .iter()
-                    .any(|v| !v.is_finite() || (suffix == "exp_avg_sq" && *v < 0.0))
-                {
-                    bail!("invalid LoRA optimizer moments for {key}");
-                }
-                pending.push((buffer, values));
-                expected.insert(key);
+            let _phase =
+                crate::profile::PhaseGuard::enter("checkpoint_restore.adapter_identity");
+            if state.adapter_config
+                != serde_json::to_value(
+                    self.lora_config
+                        .as_ref()
+                        .context("missing adapter config")?,
+                )?
+            {
+                bail!("LoRA optimizer checkpoint adapter configuration mismatch");
+            }
+            let weights = fs::read(checkpoint.join(VULKAN_TRANSFORMER_ADAPTER_WEIGHTS_FILENAME))?;
+            if state.adapter_sha256 != format!("{:x}", Sha256::digest(&weights)) {
+                bail!("LoRA optimizer checkpoint adapter weights mismatch");
             }
         }
-        if tensors
-            .names()
-            .into_iter()
-            .map(str::to_owned)
-            .collect::<BTreeSet<_>>()
-            != expected
-        {
-            bail!("LoRA optimizer checkpoint tensor set mismatch");
-        }
+        let pending = {
+            let _phase =
+                crate::profile::PhaseGuard::enter("checkpoint_restore.moments_decode");
+            let parameters = self.lora_optimizer_buffers()?;
+            let mut pending = Vec::new();
+            let mut expected = BTreeSet::new();
+            if state.embedding_step.is_some() != self.lora_saved_embedding_module.is_some() {
+                bail!("LoRA optimizer checkpoint embedding state mismatch");
+            }
+            for (name, (len, avg, sq)) in parameters {
+                for (suffix, buffer) in [("exp_avg", avg), ("exp_avg_sq", sq)] {
+                    let key = format!("{name}.{suffix}");
+                    let tensor = tensors.tensor(&key)?;
+                    if tensor.dtype() != Dtype::F32 || tensor.shape() != [len] {
+                        bail!("LoRA optimizer state geometry mismatch for {key}");
+                    }
+                    let values = tensor
+                        .data()
+                        .chunks_exact(4)
+                        .map(|v| f32::from_le_bytes(v.try_into().unwrap()))
+                        .collect::<Vec<_>>();
+                    if values
+                        .iter()
+                        .any(|v| !v.is_finite() || (suffix == "exp_avg_sq" && *v < 0.0))
+                    {
+                        bail!("invalid LoRA optimizer moments for {key}");
+                    }
+                    pending.push((buffer, values));
+                    expected.insert(key);
+                }
+            }
+            if tensors
+                .names()
+                .into_iter()
+                .map(str::to_owned)
+                .collect::<BTreeSet<_>>()
+                != expected
+            {
+                bail!("LoRA optimizer checkpoint tensor set mismatch");
+            }
+            pending
+        };
         // Validate the loaded adapter itself using export's canonical layout,
         // including architecture-specific fused projection permutations.
-        let nonce = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)?
-            .as_nanos();
-        let scratch = std::env::temp_dir().join(format!(
-            "hierarchos-peft-verify-{}-{nonce}",
-            std::process::id()
-        ));
-        fs::create_dir(&scratch)?;
-        let identity = (|| -> Result<bool> {
-            self.export_lora_adapter(&scratch)?;
-            Ok(state.adapter_sha256
-                == format!(
-                    "{:x}",
-                    Sha256::digest(fs::read(
-                        scratch.join(VULKAN_TRANSFORMER_ADAPTER_WEIGHTS_FILENAME)
-                    )?)
-                ))
-        })();
-        fs::remove_dir_all(&scratch)?;
-        if !identity? {
-            bail!("loaded LoRA parameters do not match the optimizer checkpoint");
+        {
+            let _phase =
+                crate::profile::PhaseGuard::enter("checkpoint_restore.adapter_verify");
+            let nonce = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)?
+                .as_nanos();
+            let scratch = std::env::temp_dir().join(format!(
+                "hierarchos-peft-verify-{}-{nonce}",
+                std::process::id()
+            ));
+            fs::create_dir(&scratch)?;
+            let identity = (|| -> Result<bool> {
+                self.export_lora_adapter(&scratch)?;
+                Ok(state.adapter_sha256
+                    == format!(
+                        "{:x}",
+                        Sha256::digest(fs::read(
+                            scratch.join(VULKAN_TRANSFORMER_ADAPTER_WEIGHTS_FILENAME)
+                        )?)
+                    ))
+            })();
+            fs::remove_dir_all(&scratch)?;
+            if !identity? {
+                bail!("loaded LoRA parameters do not match the optimizer checkpoint");
+            }
         }
         // Validate/restore precision state before mutating any optimizer buffer.
         self.set_loss_scaler(state.loss_scaler)?;
-        for (buffer, values) in pending {
-            buffer.write_f32(&values)?;
+        {
+            let _phase =
+                crate::profile::PhaseGuard::enter("checkpoint_restore.moments_upload");
+            let items = pending
+                .iter()
+                .map(|(buffer, values)| (buffer, values.as_slice()))
+                .collect::<Vec<_>>();
+            GpuBuffer::write_many_f32(&items)?;
         }
         if let Some(step) = state.embedding_step {
             self.shared_embedding.restore_peft_optimizer_step(step);
@@ -3752,5 +4077,51 @@ impl VulkanTransformer {
             }
         };
         Ok(modules)
+    }
+}
+
+#[cfg(test)]
+impl BaseFingerprintCache {
+    /// Replace the stored digest; used to prove a seeded entry cannot bypass
+    /// eligibility or supply an invalid digest.
+    pub(super) fn test_with_digest(mut self, digest: impl Into<String>) -> Self {
+        self.digest = digest.into();
+        self
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn cached_fingerprint_requires_key_match_and_sha256_shape() {
+        let valid = "a".repeat(64);
+        let cache = Some(BaseFingerprintCache {
+            key: "k".into(),
+            digest: valid.clone(),
+        });
+        assert_eq!(cached_fingerprint(&cache, "k"), Some(valid.as_str()));
+        assert_eq!(cached_fingerprint(&cache, "other"), None);
+
+        let malformed = Some(cache.clone().unwrap().test_with_digest("not-a-sha256"));
+        assert_eq!(cached_fingerprint(&malformed, "k"), None);
+        let uppercase = Some(
+            cache
+                .clone()
+                .unwrap()
+                .test_with_digest(valid.to_uppercase()),
+        );
+        assert_eq!(cached_fingerprint(&uppercase, "k"), None);
+        // The process-cache slot validation requires the exact slot and a
+        // lowercase SHA-256 digest.
+        let entry = cache.unwrap();
+        assert!(entry.is_valid_for("k"));
+        assert!(!entry.is_valid_for("other"));
+        assert!(!entry.clone().test_with_digest("short").is_valid_for("k"));
+        assert!(!entry
+            .clone()
+            .test_with_digest(valid.to_uppercase())
+            .is_valid_for("k"));
     }
 }

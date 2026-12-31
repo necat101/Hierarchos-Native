@@ -6,6 +6,7 @@
 //! primitives, checkpoint conventions, and FP32-master training foundation.
 
 mod adapter;
+mod platform_shaders;
 /// Opt-in, observation-only activation tracing for the resident Transformer
 /// graph. Disabled unless `HIERARCHOS_ACTIVATION_TRACE=1`.
 pub mod activation_trace;
@@ -16,6 +17,7 @@ mod checkpoint;
 mod control;
 pub mod cpu_adamw;
 pub use cpu_adamw::CpuAdamWHyperParams;
+pub use transformer::phi_execution_policy::{phi_cpu_adamw_hyperparams, phi_cpu_adamw_selection};
 pub mod coverage_record;
 pub mod decision_records;
 mod device_policy;
@@ -24,8 +26,11 @@ mod device_policy;
 pub mod deepseek_v41;
 pub mod distributed;
 mod full_training_graph;
+mod inference_head;
 #[cfg(test)]
 mod hierarchos_ce_mask_tests;
+#[cfg(test)]
+mod cross_entropy_parallel_tests;
 mod kernel_golden_coverage;
 mod lm_execution;
 mod lora;
@@ -53,19 +58,42 @@ mod test_support;
 mod tied_embedding;
 mod token_frontend;
 mod training_numerics;
+pub mod training_capability;
 mod transformer;
 pub mod precision_policy;
+/// Opt-in, observation-only training phase, submission and allocation attribution.
+pub mod profile;
+/// Authoritative training-session identity, compatibility decisions and the
+/// durable checkpoint publication boundary.
+pub mod training_session;
+pub use transformer::continuity;
 pub use transformer::{
     attention_backward_dispatch_counts, attention_backward_two_pass_enabled,
     attention_backward_two_pass_explicitly_requested, attention_forward_dispatch_counts,
-    AttentionBackwardDispatchCounts, AttentionForwardDispatchCounts,
+    projection_forward_dispatch_counts, resolved_attention_forward_policy,
+    resolved_projection_forward_policy, AttentionBackwardDispatchCounts,
+    AttentionForwardDispatchCounts, AttentionForwardPolicy, ProjectionForwardDispatchCounts,
+    ProjectionForwardPolicy,
 };
+#[cfg(feature = "diagnostics")]
+pub use transformer::projection_forward_probe_matrix;
+#[cfg(feature = "diagnostics")]
+pub use transformer::set_attention_backward_two_pass_diagnostic_override;
+#[cfg(feature = "diagnostics")]
+pub use transformer::set_attention_forward_policy_diagnostic_override;
+#[cfg(feature = "diagnostics")]
+pub use transformer::set_projection_forward_policy_diagnostic_override;
+#[cfg(feature = "diagnostics")]
+pub use transformer::attention_forward_probe_matrix;
+#[cfg(feature = "diagnostics")]
+pub use transformer::set_linear_input_grad_tile_diagnostic_override;
 pub use transformer::deepseek_v41_vision::{
     DeepseekV41VisionConfig, DeepseekV41VisionTensor, VulkanDeepseekV41Image,
     VulkanDeepseekV41Vision,
 };
 pub use transformer::gemma3_vision::{Gemma3Forward, Gemma3TrainResult, VulkanGemma3Vision};
 pub use transformer::gemma4_vision::{Gemma4Forward, Gemma4TrainResult, VulkanGemma4Vision};
+pub use transformer::BaseFingerprintCache;
 pub use transformer::image_text::VulkanImageText;
 pub use transformer::vision::{LlavaForward, LlavaTrainResult, VulkanLlava};
 mod vendor;
@@ -112,9 +140,11 @@ pub use coverage_record::{
 };
 pub use full_training_graph::{
     hierarchos_portable_fisher_yates_permutation, HierarchosBudgetedTokenTapeTrainResult,
+    HierarchosGraphExecutionMode,
     HierarchosDataStreamCursorState, HierarchosDeviceResidentDynamicWavefrontResult,
     HierarchosDynamicGradientClipStepResult, HierarchosDynamicLossScaleStepResult,
     HierarchosExecutionMirrorContract, HierarchosExecutionPolicyState,
+    HierarchosForwardOutput,
     HierarchosFullModelReplicaState, HierarchosFullModelReplicaTransportSource,
     HierarchosFullModelUpdateMode, HierarchosFusedRecurrentLossStepResult,
     HierarchosGradientClipStepResult, HierarchosGradientStreamStats,
@@ -223,10 +253,18 @@ pub use token_frontend::{
 };
 pub use training_numerics::VulkanGradientNonfiniteDetector;
 pub use transformer::{
+    full_training_checkpoint_archive_members, read_full_training_manifest, validate_full_training_checkpoint_archive_directory, validate_live_full_training_checkpoint_archive, CheckpointArchiveMember, FullCheckpointExpectation, FullCheckpointOptions,
+    FullCheckpointProgress, FullCheckpointSummary, FullTrainingCheckpointManifest,
+    LoadedFullCheckpoint, ManifestShard, ManifestTensor, ProductionTextBatch,
+    ProductionTrainingObjective, Qwen4SparsePleLayer, Qwen4SparsePleManifest,
+    Qwen4SparsePleStep, TrainingDatasetState, TrainingRngState, TrainingSchedulerState,
+    FULL_TRAINING_CHECKPOINT_MANIFEST_FILE, QWEN4_SPARSE_PLE_EXTENSION,
+    QWEN4_SPARSE_PLE_EXTENSION_VERSION,
     aten_vector_width,
     TransformerLossScaleState,
     PeftCapability, PeftModuleClass, VulkanSeq2SeqTransformer, VulkanTransformer,
-    VulkanTransformerArchitecture, VulkanTransformerConfig, VulkanTransformerGenerationAttention,
+    VulkanTransformerArchitecture,     VulkanTransformerConfig, VulkanTransformerDecoderStartTokenId,
+    VulkanTransformerGenerationAttention,
     VulkanTransformerGenerationConfig, VulkanTransformerGenerationHiddenState,
     VulkanTransformerGenerationMode, VulkanTransformerGenerationOutput,
     VulkanTransformerGenerationSequenceOutput, VulkanTransformerLoraConfig,
@@ -239,12 +277,25 @@ pub use vendor::{
     VendorKernelFamily, VendorKernelSelection, HIERARCHOS_VULKAN_DISABLE_VENDOR_KERNELS_ENV,
     HIERARCHOS_VULKAN_FORCE_NATIVE_FP16_LM_COMPUTE_ENV, HIERARCHOS_VULKAN_FORCE_VENDOR_ENV,
 };
+#[cfg(feature = "diagnostics")]
 pub use vulkan::{
-    GpuBuffer, VulkanDevice, VulkanDeviceGroupInfo, VulkanExternalBufferCapabilities,
-    VulkanGradientTransportBackend, VulkanGradientTransportPlan, VulkanMemoryBudget,
-    VulkanMemoryHeapBudget, VulkanMemoryStats, VulkanMixedPrecisionCapabilities,
-    VulkanPendingClearStats, VulkanPhysicalDeviceInfo, VulkanSubmissionArenaStats,
+    diagnostic_deferred_wait_ownership_control, diagnostic_device_loss_control,
+    diagnostic_submission_fault_armed, set_diagnostic_submission_fault,
 };
+#[cfg(feature = "diagnostics")]
+pub use vulkan::{
+    diagnostic_device_teardown_count, diagnostic_device_teardowns, VulkanDevicePreDropSnapshot,
+    VulkanDeviceTeardownRecord, VulkanDeviceWeakObservation,
+};
+pub use vulkan::{
+    completion_lifecycle_observer_enabled, set_completion_lifecycle_observer,
+    set_completion_lifecycle_observer_enabled, CompletionLifecycleEvent, CompletionRetireEvent,
+    CompletionWaitEvent, GpuBuffer, VulkanDevice, VulkanDeviceGroupInfo,
+    VulkanExternalBufferCapabilities, VulkanGradientTransportBackend,
+    VulkanGradientTransportPlan, VulkanMemoryBudget, VulkanMemoryHeapBudget, VulkanMemoryStats,
+    VulkanMixedPrecisionCapabilities, VulkanPendingClearStats, VulkanPhysicalDeviceInfo,
+    VulkanSubmissionArenaStats,
+}; 
 
 pub const HIERARCHOS_VULKAN_DISABLE_NATIVE_FP16_LM_INPUT_GRAD_ENV: &str =
     "HIERARCHOS_VULKAN_DISABLE_NATIVE_FP16_LM_INPUT_GRAD";
@@ -255,7 +306,6 @@ pub const HIERARCHOS_VULKAN_DISABLE_NATIVE_FP16_LM_INPUT_GRAD_ENV: &str =
 pub const HIERARCHOS_VULKAN_LM_FORCE_DENSE_GRAD_STAGING_ENV: &str =
     "HIERARCHOS_VULKAN_LM_FORCE_DENSE_GRAD_STAGING";
 
-#[cfg(test)]
 const LAYER_NORM_LINEAR_FORWARD_FUSED_SPV: &[u8] =
     include_bytes!("../shaders/layer_norm_linear_forward_fused.spv");
 const CROSS_ENTROPY_ROW_STATS_SPV: &[u8] = include_bytes!("../shaders/cross_entropy_row_stats.spv");
@@ -1048,6 +1098,14 @@ pub struct HierarchosOutNormHeadTrainer {
     norm_bias_exp_avg: GpuBuffer,
     norm_bias_exp_avg_sq: GpuBuffer,
     layer_norm_stats: vulkan::ComputeKernel,
+    /// One-dispatch out-norm + tied-LM-head projection into `logits`.
+    /// Some inference routes use it so the final hidden state needs no host
+    /// round trip for normalization or vocabulary projection. It is optional:
+    /// a device with fewer than eight storage bindings must still be able to
+    /// build the trainer for pure training.
+    fused_norm_head: Option<vulkan::ComputeKernel>,
+    normed_hidden: GpuBuffer,
+    logits: GpuBuffer,
     layer_norm_affine_clamp_backward_inplace: vulkan::ComputeKernel,
     cross_entropy_linear_row_stats_streaming: vulkan::ComputeKernel,
     cross_entropy_linear_row_stats_streaming_fp16_packed: vulkan::ComputeKernel,
@@ -1780,6 +1838,32 @@ impl HierarchosOutNormHeadTrainer {
                 std::mem::size_of::<EmbeddingGradPush>() as u32,
             )?,
             adamw: vendor::adamw_kernel(&device)?,
+            fused_norm_head: if device.supports_storage_buffer_bindings(8) {
+                Some(vulkan::ComputeKernel::new_with_access(
+                    &device,
+                    LAYER_NORM_LINEAR_FORWARD_FUSED_SPV,
+                    &[
+                        vulkan::BindingAccess::ReadOnly,
+                        vulkan::BindingAccess::ReadOnly,
+                        vulkan::BindingAccess::ReadOnly,
+                        vulkan::BindingAccess::ReadOnly,
+                        vulkan::BindingAccess::MayWrite,
+                        vulkan::BindingAccess::MayWrite,
+                        vulkan::BindingAccess::MayWrite,
+                        vulkan::BindingAccess::MayWrite,
+                    ],
+                    std::mem::size_of::<LayerNormLinearForwardPush>() as u32,
+                )?)
+            } else {
+                None
+            },
+            normed_hidden: GpuBuffer::zeros_f32(&device, hidden_len)?,
+            logits: GpuBuffer::zeros_f32(
+                &device,
+                max_rows
+                    .checked_mul(vocab_size)
+                    .context("device head logit capacity overflow")?,
+            )?,
             lm_head,
             norm_weight: GpuBuffer::from_f32(&device, norm_weight)?,
             norm_bias: GpuBuffer::from_f32(&device, norm_bias)?,
@@ -1883,6 +1967,93 @@ impl HierarchosOutNormHeadTrainer {
 
     pub fn activation_clamp(&self) -> f32 {
         self.activation_clamp
+    }
+
+    /// Project one or more pre-norm hidden rows through the shared out-norm
+    /// affine and the tied LM head entirely on the device.
+    ///
+    /// This is the same `layer_norm_linear_forward_fused` kernel that the
+    /// qualified training path uses for norm+projection, so the inference
+    /// route does not introduce a second implementation of the output head.
+    /// It materializes full vocabulary logits, which diagnostic parity needs;
+    /// a device-side argmax is a separate concern.
+    pub fn logits_from_pre_norm_hidden(
+        &self,
+        pre_norm_hidden: &GpuBuffer,
+        rows: usize,
+    ) -> Result<Vec<f32>> {
+        self.normed_hidden_and_logits_from_pre_norm_hidden(pre_norm_hidden, rows)
+            .map(|(_, logits)| logits)
+    }
+
+    /// Same fused dispatch as [`Self::logits_from_pre_norm_hidden`], but also
+    /// returns the device-normalized hidden row. The kernel already writes that
+    /// tensor for the backward tape; reading it back gives an operand-matched
+    /// split between normalization and the tied projection without a second
+    /// mathematical implementation.
+    pub fn normed_hidden_and_logits_from_pre_norm_hidden(
+        &self,
+        pre_norm_hidden: &GpuBuffer,
+        rows: usize,
+    ) -> Result<(Vec<f32>, Vec<f32>)> {
+        if rows == 0 || rows > self.max_rows {
+            bail!(
+                "out-norm head rows must be in 1..={}; got {rows}",
+                self.max_rows
+            );
+        }
+        let hidden_len = rows
+            .checked_mul(self.context_dim)
+            .context("out-norm head hidden length overflow")?;
+        if pre_norm_hidden.f32_capacity() < hidden_len {
+            bail!(
+                "out-norm head device input capacity {} is smaller than required {hidden_len}",
+                pre_norm_hidden.f32_capacity()
+            );
+        }
+        let logits_len = rows
+            .checked_mul(self.vocab_size)
+            .context("out-norm head logit length overflow")?;
+        let push = LayerNormLinearForwardPush {
+            rows: rows as u32,
+            input_dim: self.context_dim as u32,
+            output_dim: self.vocab_size as u32,
+            eps: Self::LAYER_NORM_EPS,
+        };
+        let weight = self.lm_head.weight_buffer()?;
+        let fused = self.fused_norm_head.as_ref().context(
+            "fused out-norm head needs eight storage-buffer bindings on this device",
+        )?;
+        let mut batch = vulkan::ComputeBatch::new(&self.device)?;
+        fused.record_dispatch(
+            &mut batch,
+            &[
+                pre_norm_hidden,
+                &self.norm_weight,
+                &self.norm_bias,
+                &weight,
+                &self.normed_hidden,
+                &self.norm_mean,
+                &self.norm_rstd,
+                &self.logits,
+            ],
+            bytemuck::bytes_of(&push),
+            [div_ceil_u32(self.vocab_size, 64), rows as u32, 1],
+        )?;
+        let readback = GpuBuffer::zeros_host_f32(&self.device, logits_len)?;
+        let normed_readback = GpuBuffer::zeros_host_f32(&self.device, hidden_len)?;
+        batch.readback_f32(&self.logits, &readback, logits_len)?;
+        batch.readback_f32(&self.normed_hidden, &normed_readback, hidden_len)?;
+        batch.submit()?;
+        let logits = readback.read_f32(logits_len)?;
+        let normed = normed_readback.read_f32(hidden_len)?;
+        if logits.iter().any(|value| !value.is_finite()) {
+            bail!("device out-norm head produced non-finite logits");
+        }
+        if normed.iter().any(|value| !value.is_finite()) {
+            bail!("device out-norm head produced a non-finite normalized hidden state");
+        }
+        Ok((normed, logits))
     }
 
     pub fn train_step(
@@ -7737,3 +7908,6 @@ mod tests {
         Ok(())
     }
 }
+
+#[cfg(target_os = "android")]
+pub use vulkan::android;

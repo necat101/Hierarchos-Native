@@ -1,0 +1,5 @@
+#version 450
+#extension GL_GOOGLE_include_directive : require
+#define WEIGHT_GRAD
+#define ANDROID_AVX2_WEIGHT_GRAD_TAIL
+#include "android_linear_adjoint.glsl"

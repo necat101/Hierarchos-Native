@@ -1,0 +1,17 @@
+<?xml version="1.0" encoding="utf-8"?>
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="108dp"
+    android:height="108dp"
+    android:viewportWidth="108"
+    android:viewportHeight="108">
+    <!-- Hierarchos mark: stacked ranks converging on a shared stem. -->
+    <path
+        android:fillColor="#74D9C3"
+        android:pathData="M34,30h9v19h22V30h9v48h-9V58H43v20h-9z" />
+    <path
+        android:fillColor="#A8F0E0"
+        android:pathData="M54,20l11,9H43z" />
+    <path
+        android:fillColor="#4CB8A2"
+        android:pathData="M43,84h22l-11,9z" />
+</vector>

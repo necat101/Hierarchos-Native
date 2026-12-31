@@ -1,0 +1,100 @@
+#version 450
+
+// LXXXIV Phase 4 experimental forward projection: 32x32 output tile, 2x2
+// register-blocked outputs per invocation. Diagnostic/experimental route only;
+// never the production default. Each output keeps the exact increasing-K FP32
+// FMA chain of linear_forward.comp (sum = fma(x[row,k], w[col,k], sum) for
+// k = 0..input_dim-1), padded with zero-weight terms only when a k-slice is
+// partially filled, so the arithmetic order is unchanged.
+
+layout(local_size_x = 16, local_size_y = 16, local_size_z = 1) in;
+
+layout(set = 0, binding = 0, std430) readonly buffer InputBuffer { float x[]; };
+layout(set = 0, binding = 1, std430) readonly buffer WeightBuffer { float weight[]; };
+layout(set = 0, binding = 2, std430) writeonly buffer OutputBuffer { float output_values[]; };
+
+layout(push_constant) uniform Push {
+    uint rows;
+    uint input_dim;
+    uint output_dim;
+} pc;
+
+const uint TILE_K = 32u;
+// 32 rows x 33 padded k for the input tile; 32 k x 33 padded output column
+// slots for the weight tile (k-major so consumers read adjacent columns).
+shared float input_tile[32u * 33u];
+shared float weight_tile[32u * 33u];
+
+void main() {
+    uint lx = gl_LocalInvocationID.x;
+    uint ly = gl_LocalInvocationID.y;
+    uint tid = ly * 16u + lx;
+    uint row_base = gl_WorkGroupID.y * 32u;
+    uint col_base = gl_WorkGroupID.x * 32u;
+    uint row0 = row_base + ly;
+    uint row1 = row_base + ly + 16u;
+    uint col0 = col_base + lx;
+    uint col1 = col_base + lx + 16u;
+    bool row0_valid = row0 < pc.rows;
+    bool row1_valid = row1 < pc.rows;
+    bool col0_valid = col0 < pc.output_dim;
+    bool col1_valid = col1 < pc.output_dim;
+
+    float s00 = 0.0;
+    float s01 = 0.0;
+    float s10 = 0.0;
+    float s11 = 0.0;
+
+    for (uint k_base = 0u; k_base < pc.input_dim; k_base += TILE_K) {
+        uint count = min(TILE_K, pc.input_dim - k_base);
+
+        // Load a 32x32 input tile: consecutive threads read consecutive k for
+        // one row (coalesced) and store stride-33 into shared memory.
+        for (uint m = 0u; m < 4u; ++m) {
+            uint idx = m * 256u + tid;
+            uint k_local = idx % 32u;
+            uint row_local = idx / 32u;
+            uint g_row = row_base + row_local;
+            input_tile[row_local * 33u + k_local] =
+                (g_row < pc.rows && k_local < count)
+                    ? x[g_row * pc.input_dim + k_base + k_local] : 0.0;
+        }
+        // Load a 32-column x 32-k weight tile k-major. Consecutive threads read
+        // consecutive k of one weight row (coalesced) and write transposed into
+        // shared memory; the padded stride keeps consumer reads conflict-free.
+        for (uint m = 0u; m < 4u; ++m) {
+            uint idx = m * 256u + tid;
+            uint k_local = idx % 32u;
+            uint col_local = idx / 32u;
+            uint g_col = col_base + col_local;
+            weight_tile[k_local * 33u + col_local] =
+                (g_col < pc.output_dim && k_local < count)
+                    ? weight[g_col * pc.input_dim + k_base + k_local] : 0.0;
+        }
+        barrier();
+        for (uint k = 0u; k < count; ++k) {
+            float x0 = input_tile[ly * 33u + k];
+            float x1 = input_tile[(ly + 16u) * 33u + k];
+            float w0 = weight_tile[k * 33u + lx];
+            float w1 = weight_tile[k * 33u + lx + 16u];
+            s00 = fma(x0, w0, s00);
+            s01 = fma(x0, w1, s01);
+            s10 = fma(x1, w0, s10);
+            s11 = fma(x1, w1, s11);
+        }
+        barrier();
+    }
+
+    if (row0_valid && col0_valid) {
+        output_values[row0 * pc.output_dim + col0] = s00;
+    }
+    if (row0_valid && col1_valid) {
+        output_values[row0 * pc.output_dim + col1] = s01;
+    }
+    if (row1_valid && col0_valid) {
+        output_values[row1 * pc.output_dim + col0] = s10;
+    }
+    if (row1_valid && col1_valid) {
+        output_values[row1 * pc.output_dim + col1] = s11;
+    }
+}

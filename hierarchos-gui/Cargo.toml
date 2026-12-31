@@ -1,15 +1,30 @@
 [package]
 name = "hierarchos-gui"
+default-run = "hierarchos-native"
 version = "0.1.0"
 edition = "2021"
 description = "Native desktop launcher for Hierarchos and Vulkan Transformer training"
 license = "MIT"
 
 [dependencies]
-eframe = { version = "0.33", default-features = false, features = ["default_fonts", "glow", "wayland", "x11"] }
+eframe = { version = "0.33", default-features = false, features = ["accesskit", "default_fonts", "glow", "wayland", "x11"] }
 rfd = "0.15"
 image = { version = "0.25", default-features = false, features = ["png", "jpeg", "pnm"] }
 serde_json = "1"
+anyhow = "1"
+serde = { version = "1", features = ["derive"] }
+hierarchos-vulkan = { path = "../hierarchos-vulkan" }
+tokenizers = { version = "=0.22.2", default-features = false, features = ["fancy-regex"] }
+sha2 = "0.10"
+sysinfo = { version = "0.38", default-features = false, features = ["system", "disk"] }
+dirs = "6"
+zip = { version = "=8.6.0", default-features = false }
+flate2 = "1"
+crc32fast = "1"
+# Integrated Hugging Face acquisition reuses the reqwest/tokio versions already
+# in the lock file through hierarchos-vulkan's hf-hub dependency.
+reqwest = { version = "=0.13.4", default-features = false, features = ["stream"] }
+tokio = { version = "1", features = ["rt"] }
 
 [target.'cfg(windows)'.dependencies]
 windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_System_JobObjects", "Win32_System_Threading", "Win32_Security"] }
@@ -22,6 +37,18 @@ opt-level = 3
 lto = "thin"
 codegen-units = 1
 
+[features]
+# Publication-fault injection is compiled only when this explicit diagnostics
+# capability is enabled. Desktop production builds leave it off.
+diagnostics = []
+
 [[bin]]
 name = "hierarchos-native"
 path = "src/main.rs"
+
+[[bin]]
+name = "hierarchos-studio"
+path = "src/studio/main.rs"
+
+[target.'cfg(windows)'.dev-dependencies]
+winit = { version = "0.30", default-features = false }

@@ -1,0 +1,64 @@
+#version 450
+
+// Range-addressed Falcon H1 AdamW.
+//
+// The Falcon H1 Mamba branch keeps one packed parameter buffer: the 3-D
+// `conv1d.weight` slice and five 1-D slices share one allocation so that the
+// fused recurrent kernel can bind it once. The reference optimizer applies
+// weight decay only to parameters with `ndim > 1`, so the packed buffer needs
+// one decay class per slice. This kernel is `adamw.comp` with an element
+// offset, which lets the host dispatch one contiguous slice per decay class
+// over the same values, gradient, and moment buffers.
+//
+// The arithmetic is the unfused PyTorch AdamW sequence the Falcon H1 oracle
+// uses: `parameter.mul_(1 - lr * weight_decay)` then `addcdiv_`. `precise`
+// keeps the multiplication and the subtraction from contracting into one FMA,
+// so a slice dispatch reproduces the whole-buffer kernel bit for bit when the
+// offset is zero. Bias corrections depend only on the step, and every
+// workgroup evaluates the same expression, so splitting the dispatch does not
+// move that rounding boundary either.
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+layout(set = 0, binding = 0, std430) buffer ParameterBuffer { float parameter[]; };
+layout(set = 0, binding = 1, std430) readonly buffer GradientBuffer { float gradient[]; };
+layout(set = 0, binding = 2, std430) buffer ExpAvgBuffer { float exp_avg[]; };
+layout(set = 0, binding = 3, std430) buffer ExpAvgSqBuffer { float exp_avg_sq[]; };
+
+layout(push_constant) uniform Push {
+    uint offset;
+    uint len;
+    uint step;
+    float lr;
+    float beta1;
+    float beta2;
+    float eps;
+    float weight_decay;
+} pc;
+
+shared vec2 workgroup_bias_correction;
+
+void main() {
+    if (gl_LocalInvocationID.x == 0u) {
+        workgroup_bias_correction = vec2(
+            1.0 - pow(pc.beta1, float(pc.step)),
+            1.0 - pow(pc.beta2, float(pc.step)));
+    }
+    barrier();
+    uint local_i = gl_GlobalInvocationID.x;
+    if (local_i >= pc.len) {
+        return;
+    }
+    uint i = pc.offset + local_i;
+    float g = gradient[i];
+    float m = pc.beta1 * exp_avg[i] + (1.0 - pc.beta1) * g;
+    float v = pc.beta2 * exp_avg_sq[i] + (1.0 - pc.beta2) * g * g;
+    exp_avg[i] = m;
+    exp_avg_sq[i] = v;
+
+    float bias_correction1 = workgroup_bias_correction.x;
+    float bias_correction2 = workgroup_bias_correction.y;
+    float denom = sqrt(v / bias_correction2) + pc.eps;
+    precise float decayed = parameter[i] * (1.0 - pc.lr * pc.weight_decay);
+    precise float updated = decayed - pc.lr * (m / bias_correction1) / denom;
+    parameter[i] = updated;
+}

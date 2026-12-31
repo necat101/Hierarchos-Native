@@ -1,0 +1,71 @@
+#version 450
+#extension GL_GOOGLE_include_directive : require
+#include "fp32_fma_exact.glsl"
+#include "fp32_sqrt_recip.glsl"
+#include "fp32_sleef_exp.glsl"
+
+layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
+
+layout(set = 0, binding = 0, std430) readonly buffer RoutingWeightsBuffer { float routing_weights[]; };
+layout(set = 0, binding = 1, std430) readonly buffer GradWeightsBuffer { float grad_weights[]; };
+layout(set = 0, binding = 2, std430) readonly buffer RouterLogitsBuffer { float router_logits[]; };
+layout(set = 0, binding = 3, std430) writeonly buffer GradLogitsBuffer { float grad_logits[]; };
+
+layout(push_constant) uniform Push {
+    uint rows;
+    uint experts;
+    uint normalize_top_k;
+    uint score_function;
+    float routed_scaling_factor;
+    float router_logit_softcapping;
+} pc;
+
+// MiniMax-M2 normalizes the two selected sigmoid scores:
+//   s = sigmoid(logits), w = s / (s_a + s_b)
+// PyTorch's eager autograd differentiates the broadcast division as
+//   grad_s_k = grad_w_k / S - sum_j grad_w_j * ((s_j / S) / S),
+// using the same SLEEF sigmoid as the forward router, then applies the
+// sigmoid derivative in the order (grad * (1 - s)) * s. The generic router
+// backward recomputes sigmoid with the driver exponential and folds the
+// subtraction before the division, which differs by several ULPs.
+float sigmoid_score(float value) {
+    return fp32_div(1.0, 1.0 + sleef_expf_u10(-value));
+}
+
+void main() {
+    uint row = gl_GlobalInvocationID.x;
+    if (row >= pc.rows) return;
+    uint base = row * pc.experts;
+    float selected_sum = 0.0;
+    for (uint expert = 0u; expert < pc.experts; ++expert) {
+        uint index = base + expert;
+        if (routing_weights[index] != 0.0)
+            selected_sum += sigmoid_score(router_logits[index]);
+    }
+    if (selected_sum == 0.0) {
+        for (uint expert = 0u; expert < pc.experts; ++expert)
+            grad_logits[base + expert] = 0.0;
+        return;
+    }
+    precise float denominator_term = 0.0;
+    for (uint expert = 0u; expert < pc.experts; ++expert) {
+        uint index = base + expert;
+        if (routing_weights[index] != 0.0) {
+            precise float score = sigmoid_score(router_logits[index]);
+            precise float normalized_score = fp32_div(score, selected_sum);
+            precise float term = grad_weights[index] * fp32_div(normalized_score, selected_sum);
+            denominator_term = denominator_term + term;
+        }
+    }
+    for (uint expert = 0u; expert < pc.experts; ++expert) {
+        uint index = base + expert;
+        if (routing_weights[index] == 0.0) {
+            grad_logits[index] = 0.0;
+            continue;
+        }
+        precise float score = sigmoid_score(router_logits[index]);
+        precise float grad_score = fp32_div(grad_weights[index], selected_sum) - denominator_term;
+        precise float grad_activation = grad_score * (1.0 - score);
+        grad_logits[index] = grad_activation * score;
+    }
+}

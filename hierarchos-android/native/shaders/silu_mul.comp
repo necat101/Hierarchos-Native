@@ -1,0 +1,13 @@
+#version 450
+// act[i] = silu(gate[i]) * up[i]
+layout(local_size_x = 256) in;
+layout(set = 0, binding = 0) buffer G { float g[]; };
+layout(set = 0, binding = 1) buffer U { float u[]; };
+layout(set = 0, binding = 2) buffer A { float a[]; };
+layout(push_constant) uniform Params { uint n; } p;
+
+void main() {
+    const uint i = gl_GlobalInvocationID.x;
+    if (i >= p.n) return;
+    a[i] = (g[i] / (1.0 + exp(-g[i]))) * u[i];
+}

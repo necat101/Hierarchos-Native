@@ -30,6 +30,16 @@ use safetensors::{
 use serde::{Deserialize, Serialize};
 use tokenizers::Tokenizer;
 
+use crate::platform_shaders::{
+    LINEAR_BIAS_FORWARD_LANE2_SPV,
+    LINEAR_FORWARD_LANE2_SPV,
+    MOE_EXPERT_FORWARD_SPV,
+    MOE_ROW_DOT_SPV,
+    RMS_NORM_FORWARD_SPV,
+    RMS_NORM_INPUT_GRAD_RESIDUAL_SPV,
+    RMS_NORM_INPUT_GRAD_SPV,
+    RMS_NORM_PARAM_GRAD_SPV,
+};
 use crate::multimodal::{
     DeviceMultimodalStepResult, ModalityEmbeddingInput, ModalityEmbeddingRows,
     MultimodalTransformerStepResult, PreparedModalityRows,
@@ -44,11 +54,37 @@ pub mod gemma4_vision;
 pub mod image_text;
 mod peft_registry;
 mod peft_state;
+pub use peft_state::BaseFingerprintCache;
+mod production_training;
 mod seq2seq_training;
+mod qwen4_checkpoint;
+mod training_checkpoint;
+pub use production_training::{ProductionTextBatch, ProductionTrainingObjective};
+pub use training_checkpoint::{
+    full_training_checkpoint_archive_members, read_full_training_manifest, validate_full_training_checkpoint_archive_directory, validate_live_full_training_checkpoint_archive, CheckpointArchiveMember, FullCheckpointExpectation, FullCheckpointOptions,
+    FullCheckpointProgress, FullCheckpointSummary, FullTrainingCheckpointManifest,
+    LoadedFullCheckpoint, ManifestShard, ManifestTensor, Qwen4SparsePleLayer,
+    Qwen4SparsePleManifest, Qwen4SparsePleStep, TrainingDatasetState, TrainingRngState,
+    TrainingSchedulerState, FULL_TRAINING_CHECKPOINT_MANIFEST_FILE,
+    QWEN4_SPARSE_PLE_EXTENSION, QWEN4_SPARSE_PLE_EXTENSION_VERSION,
+};
 mod streamed_load;
 pub mod vision;
 mod gpt2_trace;
+pub mod continuity;
+#[cfg(all(target_os = "android", feature = "diagnostics"))]
+mod seeded_backward;
 mod amp;
+#[cfg(any(test, feature = "diagnostics"))]
+mod attention_forward_probe;
+#[cfg(feature = "diagnostics")]
+pub use attention_forward_probe::attention_forward_probe_matrix;
+#[cfg(feature = "diagnostics")]
+mod projection_forward_probe;
+#[cfg(feature = "diagnostics")]
+pub use projection_forward_probe::projection_forward_probe_matrix;
+pub mod phi_execution_policy;
+pub(crate) mod reference_policy;
 pub use amp::TransformerLossScaleState;
 use crate::{
     hierarchos_canonical_philox_word, hierarchos_dropout_threshold, read_f32_tensor, vendor,
@@ -58,13 +94,13 @@ use crate::{
     SharedLmHeadParameter, TiedTokenEmbeddingOp, VulkanDevice,
 };
 pub use peft_registry::{PeftCapability, PeftModuleClass};
+use crate::vulkan::ReverseBuffer;
 use seq2seq_training::ComposedTrainingOptions;
 use streamed_load::{upload_host_linear, HostLinearPayload};
 
-const LINEAR_FORWARD_LANE2_SPV: &[u8] = include_bytes!("../shaders/linear_forward_lane2.spv");
 const LINEAR_FORWARD_LANE4_SPV: &[u8] = include_bytes!("../shaders/linear_forward_lane4.spv");
-const LINEAR_BIAS_FORWARD_LANE2_SPV: &[u8] =
-    include_bytes!("../shaders/linear_bias_forward_lane2.spv");
+const LINEAR_BIAS_FORWARD_LANE4_SPV: &[u8] =
+    include_bytes!("../shaders/linear_bias_forward_lane4.spv");
 const LINEAR_BIAS_FORWARD_AMD_KBLOCK128_SPV: &[u8] =
     include_bytes!("../shaders/linear_bias_forward_amd_rdna3_kblock128.spv");
 const LORA_A_FORWARD_SPV: &[u8] = include_bytes!("../shaders/lora_a_forward.spv");
@@ -130,21 +166,21 @@ const GROUPED_LAYER_NORM_INPUT_GRAD_SPV: &[u8] =
     include_bytes!("../shaders/transformer_grouped_layer_norm_input_grad.spv");
 const GROUPED_LAYER_NORM_PARAM_GRAD_SPV: &[u8] =
     include_bytes!("../shaders/transformer_grouped_layer_norm_param_grad.spv");
-const RMS_NORM_FORWARD_SPV: &[u8] = include_bytes!("../shaders/transformer_rms_norm_forward.spv");
-const RMS_NORM_INPUT_GRAD_SPV: &[u8] =
-    include_bytes!("../shaders/transformer_rms_norm_input_grad.spv");
-const RMS_NORM_INPUT_GRAD_RESIDUAL_SPV: &[u8] =
-    include_bytes!("../shaders/transformer_rms_norm_input_grad_residual.spv");
-const RMS_NORM_PARAM_GRAD_SPV: &[u8] =
-    include_bytes!("../shaders/transformer_rms_norm_param_grad.spv");
 const VECTOR_ADD_SPV: &[u8] = include_bytes!("../shaders/vector_add.spv");
+const VECTOR_ADD_IN_PLACE_SPV: &[u8] = include_bytes!("../shaders/vector_add_in_place.spv");
 const ATTENTION_FORWARD_SPV: &[u8] = include_bytes!("../shaders/transformer_attention_forward.spv");
 /// The promoted RDNA3 wave64 row-packed forward: one lane per attention query
 /// row, 64 consecutive rows per workgroup, the generic kernel's cached
 /// arithmetic operation for operation. Byte-identical to the Phase IX candidate
-/// (`8f7bf06f…` GLSL, `c053503e…` SPIR-V).
+/// (`8f7bf06fâ€¦` GLSL, `c053503eâ€¦` SPIR-V).
 const ROW_PACKED_ATTENTION_FORWARD_SPV: &[u8] =
     include_bytes!("../shaders/transformer_attention_forward_rowpacked64_cached_rdna3.spv");
+/// LXXXIV Phase 4 diagnostic-only forward projection experiment: 32x32 output
+/// tile with 2x2 register-blocked outputs per invocation. Compiled only into
+/// diagnostics builds; never embedded by the production native.
+#[cfg(feature = "diagnostics")]
+const LINEAR_FORWARD_BLOCKED32X32_SPV: &[u8] =
+    include_bytes!("../shaders/linear_forward_blocked32x32.spv");
 const ATTENTION_BACKWARD_SPV: &[u8] =
     include_bytes!("../shaders/transformer_attention_backward.spv");
 /// Pass 1 of the query/key two-pass backward: one lane per query row.
@@ -154,8 +190,8 @@ const ATTENTION_BACKWARD_QUERY_PARALLEL_SPV: &[u8] =
 /// `dq[MAX_HEAD_DIM]` accumulator indexed only by compile-time literals when both
 /// head dimensions are 128.
 ///
-/// Byte-identical to the Phase XVII candidate (`f0214b60…` SPIR-V, source
-/// `430492fd…` GLSL). It is a superset artifact, not a replacement: every other
+/// Byte-identical to the Phase XVII candidate (`f0214b60â€¦` SPIR-V, source
+/// `430492fdâ€¦` GLSL). It is a superset artifact, not a replacement: every other
 /// geometry falls through to a statement-for-statement copy of the production
 /// body, and the host never dispatches it outside the admitted head dimension.
 const ATTENTION_BACKWARD_QUERY_DQUNROLL_SPV: &[u8] =
@@ -164,8 +200,8 @@ const ATTENTION_BACKWARD_QUERY_DQUNROLL_SPV: &[u8] =
 /// raw score, the probability and `dp` retained in the two scratch planes this
 /// pass already owns, instead of being recomputed by later traversals.
 ///
-/// Byte-identical to the Phase XIX candidate (`a6b3d6c6…` SPIR-V, source
-/// `21916792…` GLSL). It is a variant of the *same* admitted geometry, not a
+/// Byte-identical to the Phase XIX candidate (`a6b3d6c6â€¦` SPIR-V, source
+/// `21916792â€¦` GLSL). It is a variant of the *same* admitted geometry, not a
 /// wider gate: `dqunroll_query_attention_rejection` still requires both head
 /// dimensions to be exactly 128 and every other eligibility rule is the Phase
 /// XVIII one. When this artifact is disabled, missing or refused, the Phase
@@ -178,8 +214,8 @@ const ATTENTION_BACKWARD_KEY_PARALLEL_SPV: &[u8] =
     include_bytes!("../shaders/transformer_attention_backward_key_rdna3.spv");
 /// Pass 2 variant promoted in Phase XII: four-channel tiling of the key pass.
 ///
-/// Byte-identical to the Phase XI `c4_u0` artifact (`f5480cce…` SPIR-V, whose
-/// source is `e1373db7…` GLSL). One lane owns one destination key row and four
+/// Byte-identical to the Phase XI `c4_u0` artifact (`f5480cceâ€¦` SPIR-V, whose
+/// source is `e1373db7â€¦` GLSL). One lane owns one destination key row and four
 /// consecutive channels of it, so the dispatch submits 32 lanes per key row
 /// instead of one. It is optional and never a prerequisite: the original
 /// key shader above stays installed for every geometry this one was not
@@ -200,9 +236,23 @@ const ROBERTA_POSITION_ADD_SPV: &[u8] =
 const ROBERTA_POSITION_GRAD_SPV: &[u8] =
     include_bytes!("../shaders/transformer_roberta_position_grad.spv");
 const CROSS_ENTROPY_SPV: &[u8] = include_bytes!("../shaders/transformer_cross_entropy.spv");
+// Workgroup-parallel cross-entropy modules (Android large-vocabulary geometry).
+// They are compiled from transformer_cross_entropy_parallel.comp with the same
+// arithmetic contract as the sequential modules above and beside them.
+#[cfg(any(target_os = "android", test))]
+const CROSS_ENTROPY_PARALLEL_SPV: &[u8] =
+    include_bytes!("../shaders/transformer_cross_entropy_parallel.spv");
+#[cfg(any(target_os = "android", test))]
+const FALCON_CROSS_ENTROPY_PARALLEL_SPV: &[u8] =
+    include_bytes!("../shaders/falcon_h1_cross_entropy_parallel.spv");
+#[cfg(any(target_os = "android", test))]
+const FALCON_CROSS_ENTROPY_PARALLEL_LANES16_SPV: &[u8] =
+    include_bytes!("../shaders/falcon_h1_cross_entropy_parallel_lanes16.spv");
 const GELU_TANH_FORWARD_SPV: &[u8] = include_bytes!("../shaders/transformer_gelu_tanh_forward.spv");
 const GELU_TANH_BACKWARD_SPV: &[u8] =
     include_bytes!("../shaders/transformer_gelu_tanh_backward.spv");
+const GELU_NEW_BACKWARD_SPV: &[u8] =
+    include_bytes!("../shaders/transformer_gelu_new_backward.spv");
 const GELU_ERF_FORWARD_SPV: &[u8] = include_bytes!("../shaders/gelu_forward.spv");
 const GELU_ERF_BACKWARD_SPV: &[u8] = include_bytes!("../shaders/gelu_backward.spv");
 const SITU_FORWARD_SPV: &[u8] = include_bytes!("../shaders/transformer_situ_forward.spv");
@@ -216,12 +266,6 @@ const KIMI_ATTN_RES_MIX_BACKWARD_PROB_SPV: &[u8] =
     include_bytes!("../shaders/transformer_kimi_attn_res_mix_backward_prob.spv");
 const KIMI_ATTN_RES_MIX_BACKWARD_CANDIDATE_SPV: &[u8] =
     include_bytes!("../shaders/transformer_kimi_attn_res_mix_backward_candidate.spv");
-const SIGMOID_FORWARD_SPV: &[u8] = include_bytes!("../shaders/sigmoid_forward.spv");
-const SIGMOID_BACKWARD_SPV: &[u8] = include_bytes!("../shaders/sigmoid_backward.spv");
-const ATTENTION_GATE_FORWARD_SPV: &[u8] =
-    include_bytes!("../shaders/transformer_attention_gate_forward.spv");
-const ATTENTION_GATE_BACKWARD_SPV: &[u8] =
-    include_bytes!("../shaders/transformer_attention_gate_backward.spv");
 const RELU_FORWARD_SPV: &[u8] = include_bytes!("../shaders/transformer_relu_forward.spv");
 const RELU_BACKWARD_SPV: &[u8] = include_bytes!("../shaders/transformer_relu_backward.spv");
 const RELU2_FORWARD_SPV: &[u8] = include_bytes!("../shaders/transformer_relu2_forward.spv");
@@ -254,6 +298,13 @@ const MINIMAX_M3_INDEX_SCORES_SPV: &[u8] =
     include_bytes!("../shaders/transformer_minimax_m3_index_scores.spv");
 const MINIMAX_M3_BLOCK_MASK_SPV: &[u8] =
     include_bytes!("../shaders/transformer_minimax_m3_block_mask.spv");
+// Portable two-pass Lightning Indexer block selection: block scores, then the
+// per-key selection. Same arithmetic as the fused module, without the nested
+// loop that the Adreno compiler refuses.
+const MINIMAX_M3_BLOCK_SCORES_SPV: &[u8] =
+    include_bytes!("../shaders/transformer_minimax_m3_block_scores.spv");
+const MINIMAX_M3_BLOCK_SELECT_SPV: &[u8] =
+    include_bytes!("../shaders/transformer_minimax_m3_block_select.spv");
 const QWEN4_QSA_MASK_SPV: &[u8] = include_bytes!("../shaders/transformer_qwen4_qsa_mask.spv");
 const QWEN4_QSA_MASK_GEN9_SPV: &[u8] =
     include_bytes!("../shaders/transformer_qwen4_qsa_mask_gen9.spv");
@@ -335,12 +386,9 @@ const GROUP_SCATTER_SPV: &[u8] = include_bytes!("../shaders/transformer_group_sc
 const UNIFORM_JITTER_SPV: &[u8] = include_bytes!("../shaders/transformer_uniform_jitter.spv");
 const MOE_ROUTER_BACKWARD_SPV: &[u8] =
     include_bytes!("../shaders/transformer_moe_router_backward.spv");
-const MOE_ROW_DOT_SPV: &[u8] = include_bytes!("../shaders/transformer_moe_row_dot.spv");
 const MOE_ROW_SCALE_SPV: &[u8] = include_bytes!("../shaders/transformer_moe_row_scale.spv");
 const MOE_WEIGHTED_ACCUMULATE_SPV: &[u8] =
     include_bytes!("../shaders/transformer_moe_weighted_accumulate.spv");
-const MOE_EXPERT_FORWARD_SPV: &[u8] =
-    include_bytes!("../shaders/transformer_moe_expert_forward.spv");
 const MOE_EXPERT_FORWARD_MULADD_SPV: &[u8] =
     include_bytes!("../shaders/transformer_moe_expert_forward_muladd.spv");
 const MOE_EXPERT_COUNT_SPV: &[u8] = include_bytes!("../shaders/transformer_moe_expert_count.spv");
@@ -5727,7 +5775,7 @@ fn generation_select_beam_candidates_for_width(
         return Ok(candidates);
     }
 
-    // HF beam sampling draws from the flattened beam×vocabulary distribution
+    // HF beam sampling draws from the flattened beamÃ—vocabulary distribution
     // without replacement. Use the backend's canonical Philox stream so the
     // Vulkan surface stays reproducible independent of host RNG libraries.
     let mut selected = Vec::with_capacity(beams_to_keep);
@@ -7734,7 +7782,7 @@ impl VulkanTransformerArchitecture {
     /// optional cross-attention are intentionally excluded: they may be used
     /// standalone, and opt into encoder-decoder prompt preparation through an
     /// explicit `decoder_start_token_id` instead.
-    fn uses_encoder_decoder_generation(self) -> bool {
+    pub(crate) fn uses_encoder_decoder_generation(self) -> bool {
         matches!(
             self,
             Self::T5
@@ -7770,7 +7818,7 @@ impl VulkanTransformerArchitecture {
     /// different encoder embedding-LayerNorm ordering, BigBirdPegasus/PegasusX
     /// require encoder attention topologies that are not represented by the
     /// dense decoder graph, and TrOCR owns a vision encoder.
-    fn supports_native_dense_text_encoder(self) -> bool {
+    pub(crate) fn supports_native_dense_text_encoder(self) -> bool {
         matches!(
             self,
             Self::T5
@@ -7822,10 +7870,12 @@ impl VulkanTransformerArchitecture {
                 | Self::Phi3
                 | Self::MiMoV2Flash
                 | Self::Gemma
+                | Self::Gemma3
                 | Self::T5Gemma
                 | Self::Granite
                 | Self::Starcoder2
-        )
+        ) || (cfg!(all(target_os = "android", debug_assertions))
+            && self == Self::DeepseekV2)
     }
 
     /// Whether the Hugging Face model constructs its token table with
@@ -9163,6 +9213,137 @@ pub struct VulkanTransformerConfig {
 }
 
 impl VulkanTransformerConfig {
+    /// ATen-compatible cross-entropy is a loss-arithmetic contract, not a device
+    /// optimization policy. Every bounded Android FP32 training graph uses the
+    /// maintained kernel so its row losses match `torch.cross_entropy`, whether
+    /// or not the rest of the Android vector-math clone is admitted. The
+    /// maintainers verified the kernel's SLEEF/fma staging against the CPU
+    /// oracle bit for bit; the generic kernel's `exp`/`log` formula is one ULP
+    /// away at these geometries.
+    #[cfg(any(target_os = "android", test))]
+    pub fn android_aten_cross_entropy(rows: usize, vocab: usize) -> bool {
+        (1..=16).contains(&rows) && (1..=320).contains(&vocab)
+    }
+
+    /// Large-vocabulary geometry where the workgroup-parallel cross-entropy
+    /// module replaces the sequential per-row module on Android.  The
+    /// threshold keeps every bounded qualification profile on the existing
+    /// module (its pipeline is never even created there) and starts the
+    /// parallel route where the per-row serial walk is the measured cost.
+    #[cfg(any(target_os = "android", test))]
+    pub fn android_parallel_cross_entropy(rows: usize, vocab: usize) -> bool {
+        rows.saturating_mul(vocab) >= 65_536
+    }
+
+    /// Bounded full-training profiles with a matched Android FP32 loss tape.
+    /// This selects arithmetic only, never architecture qualification.
+    #[cfg(any(target_os = "android", test))]
+    pub fn android_small_training(model_type: &str, rows: usize, vocab: usize) -> bool {
+        (1..=16).contains(&rows) && (1..=320).contains(&vocab)
+            && matches!(model_type, "phi" | "phi3" | "olmo2" | "kimi_linear" | "deepseek_v2" | "gpt_oss"
+                | "mixtral" | "qwen2_moe" | "qwen3_moe" | "falcon_h1" | "gemma3_text" | "qwen3_next"
+                | "olmo_hybrid" | "qwen3_5_text" | "qwen3_5_moe_text" | "qwen4_exp_text")
+    }
+
+    /// ATen bounded float32 `sum` association for a small tensor. The
+    /// reference PyTorch 2.15.0+cpu CPU oracle (both the projected AVX2 matrix
+    /// contract and the AVX-512 image contract) reduces with ATen's eight-lane
+    /// vector accumulator: strided chunks of eight, the scalar tail
+    /// accumulated first, then a sequential lane fold. This is the topology
+    /// for `(losses * weights).sum()` and `weights.sum()` in the weighted
+    /// modality loss; it is not a 16-lane horizontal tree.
+    pub(crate) fn aten_avx2_row_sum(values: &[f32]) -> f32 {
+        let n = values.len();
+        if n < 8 {
+            let ilp = n / 4;
+            let mut columns = [0.0f32; 4];
+            for (k, column) in columns.iter_mut().enumerate() {
+                let mut sum = 0.0f32;
+                for i in 0..ilp {
+                    sum += values[4 * i + k];
+                }
+                *column = sum;
+            }
+            let mut sum = columns[0];
+            for &value in &values[ilp * 4..n] {
+                sum += value;
+            }
+            for &column in &columns[1..] {
+                sum += column;
+            }
+            return sum;
+        }
+        let chunks = n / 8;
+        let mut lanes = [0.0f32; 8];
+        for chunk in 0..chunks {
+            for (lane, slot) in lanes.iter_mut().enumerate() {
+                *slot += values[chunk * 8 + lane];
+            }
+        }
+        let mut sum = 0.0f32;
+        for &value in &values[chunks * 8..n] {
+            sum += value;
+        }
+        for &lane in &lanes {
+            sum += lane;
+        }
+        sum
+    }
+
+    /// ATen CPU `nll_loss_out_frame` (LossNLL.cpp) cascade reduction, which
+    /// computes the default `F.cross_entropy` mean over already-weighted row
+    /// losses. Eight partial levels with `level_power = max(4, ceil_log2(n)/8)`
+    /// keep row zero in the top level and accumulate later rows in level zero
+    /// for every qualified geometry (`n <= 16`); ignored targets advance the
+    /// batch index but add nothing. For four PEFT rows this is
+    /// `(((r1 + r2) + r3) + r0) / total_weight`, one ULP above the scalar
+    /// left-to-right sum that previously left Llama PEFT one ULP high.
+    pub(crate) fn aten_nll_cascade_mean(
+        rows: &[f32],
+        targets: &[u32],
+        weights: &[f32],
+        vocab: usize,
+    ) -> f32 {
+        const LEVELS: usize = 8;
+        let n = rows.len();
+        let ceil_log2 = if n <= 1 {
+            0
+        } else {
+            usize::BITS - (n - 1).leading_zeros()
+        };
+        let level_power = 4usize.max((ceil_log2 / LEVELS as u32) as usize);
+        let level_mask = (1usize << level_power) - 1;
+        let mut loss_partial = [0.0f32; LEVELS];
+        let mut weight_partial = [0.0f32; LEVELS];
+        for b in 0..n {
+            if !((targets[b] as usize) < vocab && weights[b] > 0.0) {
+                continue;
+            }
+            loss_partial[0] += rows[b];
+            weight_partial[0] += weights[b];
+            for j in 0..LEVELS - 1 {
+                if b & (level_mask << (j * level_power)) != 0 {
+                    break;
+                }
+                loss_partial[j + 1] += loss_partial[j];
+                weight_partial[j + 1] += weight_partial[j];
+                loss_partial[j] = 0.0;
+                weight_partial[j] = 0.0;
+            }
+        }
+        let mut total_loss = 0.0f32;
+        let mut total_weight = 0.0f32;
+        for level in 0..LEVELS {
+            total_loss += loss_partial[level];
+            total_weight += weight_partial[level];
+        }
+        if total_weight > 0.0 {
+            total_loss / total_weight
+        } else {
+            total_loss
+        }
+    }
+
     fn layer_uses_linear_attention(&self, layer_index: usize) -> bool {
         self.linear_attention_layers
             .get(layer_index)
@@ -25477,6 +25658,21 @@ struct AdamWPush {
     weight_decay: f32,
 }
 
+/// Push block for the range-addressed AdamW that applies one decay class per
+/// slice of a packed parameter.
+#[repr(C)]
+#[derive(Clone, Copy, Pod, Zeroable)]
+struct AdamWRangePush {
+    offset: u32,
+    len: u32,
+    step: u32,
+    lr: f32,
+    beta1: f32,
+    beta2: f32,
+    eps: f32,
+    weight_decay: f32,
+}
+
 #[repr(C)]
 #[derive(Clone, Copy, Pod, Zeroable)]
 struct AttentionPush {
@@ -25541,6 +25737,113 @@ impl AttentionPush {
     }
 }
 
+/// Maximum head dimension the bounded Android AVX2 short-attention kernels
+/// store in private per-dimension arrays (`qv`, `kv`, `vv`, `dov`, `outv` in
+/// `transformer_attention_backward.comp`). The dispatch predicates below admit
+/// only geometries whose head dimension and row lengths fit the shaders'
+/// private array capacities (`L2_MAX_HEAD_DIM = 32`, `L2_MAXQ = 8`,
+/// `L2_MAXK = 8`), so no authorized geometry indexes out of range.
+const ANDROID_AVX2_SHORT_ATTENTION_MAX_HEAD_DIM: u32 = 32;
+const ANDROID_AVX2_SHORT_ATTENTION_MAX_QUERY_LEN: u32 = 8;
+const ANDROID_AVX2_SHORT_ATTENTION_MAX_KEY_LEN_EXCLUSIVE: u32 = 8;
+
+/// Shared geometry predicate for the bounded AVX2 short-attention kernels.
+fn android_avx2_short_attention_base_supported(push: &AttentionPush) -> bool {
+    push.batch_size > 0
+        && push.query_seq_len > 0
+        && push.key_value_seq_len > 0
+        && push.key_value_seq_len < ANDROID_AVX2_SHORT_ATTENTION_MAX_KEY_LEN_EXCLUSIVE
+        && push.num_heads > 0
+        && push.num_key_value_heads > 0
+        && push.num_heads % push.num_key_value_heads == 0
+        && push.query_hidden_size % push.num_heads == 0
+        && push.value_hidden_size % push.num_key_value_heads == 0
+        && push.query_hidden_size / push.num_heads
+            == push.value_hidden_size / push.num_key_value_heads
+        && push.query_hidden_size / push.num_heads > 0
+        && push.query_hidden_size / push.num_heads
+            <= ANDROID_AVX2_SHORT_ATTENTION_MAX_HEAD_DIM
+        && push.causal <= 1
+        && push.dropout_p == 0.0
+        && push.value_scale == 1.0
+        && push.has_sink == 0
+        && push.has_sparse_mask == 0
+        && push.paged_kv == 0
+        && push.alibi_mode == 0
+        && push.relative_bias_mode == 0
+        && push.compressed_key_count == 0
+        && push.softcap == 0.0
+}
+
+fn android_avx2_short_attention_forward_supported(push: &AttentionPush) -> bool {
+    android_avx2_short_attention_base_supported(push) && push.query_seq_len <= 16
+}
+
+fn android_avx2_short_attention_backward_supported(push: &AttentionPush) -> bool {
+    android_avx2_short_attention_base_supported(push)
+        && push.query_seq_len <= ANDROID_AVX2_SHORT_ATTENTION_MAX_QUERY_LEN
+}
+
+/// Exact CPU-AVX2 attention geometry shared with the `HIERARCHOS_EXACT_ATTENTION`
+/// shader specialization. Projected AVX2 oracle clones select these two kernels
+/// only for this bounded geometry; every other clone keeps the baseline kernels.
+fn android_avx2_exact_attention_supported(push: &AttentionPush) -> bool {
+    if push.batch_size == 0
+        || push.query_seq_len != 6
+        || push.key_value_seq_len != 6
+        || push.num_heads == 0
+        || push.num_key_value_heads == 0
+        || push.num_heads % push.num_key_value_heads != 0
+    {
+        return false;
+    }
+    let group = push.num_heads / push.num_key_value_heads;
+    if group != 1 && group != 2 {
+        return false;
+    }
+    if push.query_hidden_size == 0
+        || push.query_hidden_size % push.num_heads != 0
+        || push.value_hidden_size == 0
+        || push.value_hidden_size % push.num_key_value_heads != 0
+    {
+        return false;
+    }
+    let head_dim = push.query_hidden_size / push.num_heads;
+    if head_dim != push.value_hidden_size / push.num_key_value_heads {
+        return false;
+    }
+    let scale_bits = push.scale.to_bits();
+    let scale_supported =
+        reference_policy::android_exact_attention_scale_supported(head_dim, scale_bits);
+    if !scale_supported
+        || push.dropout_p != 0.0
+        || push.value_scale != 1.0
+        || push.has_sink != 0
+        || push.softcap != 0.0
+        || push.alibi_mode != 0
+        || push.relative_bias_mode != 0
+        || push.has_sparse_mask != 0
+        || push.compressed_key_count != 0
+        || push.paged_kv != 0
+        || push.query_position_offset != 0
+        || push.causal != 1
+    {
+        return false;
+    }
+    true
+}
+
+// The exact adjoint replays serial E@V for 16 channels and parity
+// E@V for 4/8. A serial-value forward must only pair with the former.
+// Its Flash backward reconstructs P from logsumexp, unlike the generic
+// two-pass softmax, which normalizes exp(score - max) directly.
+#[cfg(any(target_os = "android", test))]
+fn android_serial_value_adjoint_supported(push: &AttentionPush, key_blocks: u32) -> bool {
+    key_blocks == 1
+        && android_avx2_exact_attention_supported(push)
+        && push.query_hidden_size / push.num_heads == 16
+}
+
 /// Whether the RDNA3 wave64 short-attention module reproduces the generic
 /// plain path for this geometry. These are exactly the fields the module reads
 /// unconditionally; every excluded feature keeps the generic kernel.
@@ -25560,7 +25863,10 @@ fn rdna3_short_attention_supported(push: &AttentionPush) -> bool {
         && push.window_size == 0
         && push.softcap == 0.0
         && push.alibi_mode == 0
-        && push.relative_bias_mode == 0
+        && (push.relative_bias_mode == 0
+            || (push.relative_bias_mode == 1
+                && push.relative_bias_num_buckets > 0
+                && push.relative_bias_max_distance > 0))
         && push.dropout_p == 0.0
         && push.has_sink == 0
         && push.causal <= 1
@@ -25572,26 +25878,513 @@ fn rdna3_short_attention_supported(push: &AttentionPush) -> bool {
         && push.value_scale == 1.0
 }
 
-/// The promoted RDNA3 wave64 row-packed attention-forward module, or `None`.
-///
-/// The module is only built for a device the repository already classifies as
-/// RDNA3 (`vendor::rdna3_module_enabled`, which the vendor A/B switch and
-/// `HIERARCHOS_VULKAN_DISABLE_VENDOR_KERNELS` both gate) and that can launch the
-/// module's 64-wide workgroup. Every other outcome -- including a driver that
-/// refuses the pipeline -- returns `None` so the generic kernel stays in charge.
-/// Nothing in the graph makes the optimized module a prerequisite.
-fn rdna3_row_packed_attention_kernel(device: &VulkanDevice) -> Option<vulkan::ComputeKernel> {
-    if !vendor::rdna3_module_enabled(device) || !device.supports_compute_work_group_size([64, 1, 1])
+fn android_joint_attention_supported(push: &AttentionPush) -> bool {
+    push.batch_size == 2
+        && push.query_seq_len == 8
+        && push.key_value_seq_len == 8
+        && push.query_hidden_size == 16
+        && push.value_hidden_size == 16
+        && push.num_heads == 2
+        && push.num_key_value_heads == 2
+        && push.window_size == 0
+        && push.softcap == 0.0
+        && push.alibi_mode == 0
+        && push.dropout_p == 0.0
+        && push.has_sink == 0
+        && push.causal <= 1
+        && push.query_position_offset == 0
+        && push.has_sparse_mask == 0
+        && push.compressed_key_count == 0
+        && push.paged_kv == 0
+        && push.unfused_qk == 0
+        && push.value_scale == 1.0
+        && (push.scale.to_bits() == 0x3eb5_04f3 || push.scale.to_bits() == 0x3f80_0000)
+        && (push.relative_bias_mode == 0
+            || (push.relative_bias_mode == 1
+                && push.relative_bias_num_buckets > 0
+                && push.relative_bias_max_distance > 0))
+}
+
+#[cfg(target_os = "android")]
+fn android_joint_attention_push(kernels: &TransformerKernels, push: AttentionPush) -> AttentionPush {
+    if kernels.android_seq2seq_attention
+        && kernels.rdna3_short_attention.is_some()
+        && kernels.rdna3_short_attention_backward.is_some()
+        && android_joint_attention_supported(&push)
     {
+        return push;
+    }
+    push
+}
+
+// The shared-image graph installs this portable pair only for measured
+// Android MHA. A full causal window masks no additional keys. Mode 9 is
+// the ordinary eager arithmetic selector, superseded by the CPU flash pair
+// only when both kernels support the complete dispatch. Preserve all masks.
+#[cfg(target_os = "android")]
+fn android_image_flash_push(kernels: &TransformerKernels, push: AttentionPush) -> AttentionPush {
+    if kernels.android_image_rotary
+        && kernels.rdna3_short_attention.is_some()
+        && kernels.rdna3_short_attention_backward.is_some()
+        && push.batch_size == 2
+        && push.query_seq_len == 8
+        && push.key_value_seq_len == 8
+        && push.query_hidden_size == 16
+        && push.value_hidden_size == 16
+        && push.num_heads == 2
+        && push.num_key_value_heads == 2
+        && push.causal == 1
+        && (push.window_size == 0 || push.window_size >= push.key_value_seq_len)
+        && matches!(push.unfused_qk, 0 | 9)
+        && push.scale.to_bits() == 0x3eb5_04f3
+    {
+        let flash = AttentionPush { window_size: 0, unfused_qk: 0, ..push };
+        if rdna3_short_attention_supported(&flash) {
+            return flash;
+        }
+    }
+    push
+}
+
+/// Execution policy for the text attention-forward route, resolved once at the
+/// graph (or job) boundary and stored with the graph's kernels. Selection never
+/// reads process-global state per dispatch.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AttentionForwardPolicy {
+    /// Production selection: the narrow promoted Android geometry, and the
+    /// preserved Desktop RDNA3 route where that vendor gate applies.
+    Automatic,
+    /// The established generic reference kernel, for isolated controls.
+    GenericReference,
+    /// Force the row-packed module wherever its own eligibility proof accepts
+    /// the geometry. Diagnostic/probe use only; never the production default.
+    ExperimentalRowPacked,
+}
+
+impl AttentionForwardPolicy {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Automatic => "automatic",
+            Self::GenericReference => "generic_reference",
+            Self::ExperimentalRowPacked => "experimental_rowpacked",
+        }
+    }
+
+    pub fn parse(value: &str) -> Option<Self> {
+        match value.trim().to_ascii_lowercase().as_str() {
+            "automatic" | "default" => Some(Self::Automatic),
+            "generic" | "generic_reference" => Some(Self::GenericReference),
+            "rowpacked" | "experimental_rowpacked" => Some(Self::ExperimentalRowPacked),
+            _ => None,
+        }
+    }
+}
+
+#[cfg(feature = "diagnostics")]
+const DIAGNOSTIC_ATTENTION_FORWARD_POLICY_AUTOMATIC: u8 = 0;
+#[cfg(feature = "diagnostics")]
+const DIAGNOSTIC_ATTENTION_FORWARD_POLICY_GENERIC: u8 = 1;
+#[cfg(feature = "diagnostics")]
+const DIAGNOSTIC_ATTENTION_FORWARD_POLICY_ROW_PACKED: u8 = 2;
+#[cfg(feature = "diagnostics")]
+static DIAGNOSTIC_ATTENTION_FORWARD_POLICY: std::sync::atomic::AtomicU8 =
+    std::sync::atomic::AtomicU8::new(DIAGNOSTIC_ATTENTION_FORWARD_POLICY_AUTOMATIC);
+
+/// Set or clear the diagnostics-only attention-forward policy override.
+///
+/// Compiled only for diagnostics builds. The caller owns the scoping: install
+/// before opening the graph or running the job and reset to `Automatic` in a
+/// `finally` path after completion, cancellation or error.
+#[cfg(feature = "diagnostics")]
+pub fn set_attention_forward_policy_diagnostic_override(
+    policy: Option<AttentionForwardPolicy>,
+) -> AttentionForwardPolicy {
+    use std::sync::atomic::Ordering;
+    let (stored, applied) = match policy {
+        None | Some(AttentionForwardPolicy::Automatic) => (
+            DIAGNOSTIC_ATTENTION_FORWARD_POLICY_AUTOMATIC,
+            AttentionForwardPolicy::Automatic,
+        ),
+        Some(AttentionForwardPolicy::GenericReference) => (
+            DIAGNOSTIC_ATTENTION_FORWARD_POLICY_GENERIC,
+            AttentionForwardPolicy::GenericReference,
+        ),
+        Some(AttentionForwardPolicy::ExperimentalRowPacked) => (
+            DIAGNOSTIC_ATTENTION_FORWARD_POLICY_ROW_PACKED,
+            AttentionForwardPolicy::ExperimentalRowPacked,
+        ),
+    };
+    DIAGNOSTIC_ATTENTION_FORWARD_POLICY.store(stored, Ordering::SeqCst);
+    applied
+}
+
+/// Policy that a new graph resolves at its construction boundary.
+///
+/// Production builds always return `Automatic`; only a diagnostics build can
+/// observe an explicitly scoped diagnostic override.
+pub fn resolved_attention_forward_policy() -> AttentionForwardPolicy {
+    #[cfg(feature = "diagnostics")]
+    {
+        use std::sync::atomic::Ordering;
+        match DIAGNOSTIC_ATTENTION_FORWARD_POLICY.load(Ordering::SeqCst) {
+            DIAGNOSTIC_ATTENTION_FORWARD_POLICY_GENERIC => {
+                AttentionForwardPolicy::GenericReference
+            }
+            DIAGNOSTIC_ATTENTION_FORWARD_POLICY_ROW_PACKED => {
+                AttentionForwardPolicy::ExperimentalRowPacked
+            }
+            _ => AttentionForwardPolicy::Automatic,
+        }
+    }
+    #[cfg(not(feature = "diagnostics"))]
+    {
+        AttentionForwardPolicy::Automatic
+    }
+}
+
+/// Execution policy for forward linear projections, resolved once when a
+/// kernel set is built and stored with the graph. Production always resolves
+/// `Automatic`; only a diagnostics build can observe a scoped override.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ProjectionForwardPolicy {
+    /// Production selection: the established portable/vendor forward route.
+    Automatic,
+    /// The established reference route, for isolated controls.
+    GenericReference,
+    /// Diagnostic-only 32x32 register-blocked experimental module.
+    ExperimentalBlocked32x32,
+}
+
+impl ProjectionForwardPolicy {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Automatic => "automatic",
+            Self::GenericReference => "generic_reference",
+            Self::ExperimentalBlocked32x32 => "experimental_blocked32x32",
+        }
+    }
+
+    pub fn parse(value: &str) -> Option<Self> {
+        match value.trim().to_ascii_lowercase().as_str() {
+            "automatic" | "default" => Some(Self::Automatic),
+            "generic" | "generic_reference" => Some(Self::GenericReference),
+            "blocked32" | "blocked32x32" | "experimental_blocked32x32" => {
+                Some(Self::ExperimentalBlocked32x32)
+            }
+            _ => None,
+        }
+    }
+}
+
+#[cfg(feature = "diagnostics")]
+const DIAGNOSTIC_PROJECTION_FORWARD_POLICY_AUTOMATIC: u8 = 0;
+#[cfg(feature = "diagnostics")]
+const DIAGNOSTIC_PROJECTION_FORWARD_POLICY_GENERIC: u8 = 1;
+#[cfg(feature = "diagnostics")]
+const DIAGNOSTIC_PROJECTION_FORWARD_POLICY_BLOCKED32: u8 = 2;
+#[cfg(feature = "diagnostics")]
+static DIAGNOSTIC_PROJECTION_FORWARD_POLICY: std::sync::atomic::AtomicU8 =
+    std::sync::atomic::AtomicU8::new(DIAGNOSTIC_PROJECTION_FORWARD_POLICY_AUTOMATIC);
+
+/// Set or clear the diagnostics-only projection-forward policy override.
+///
+/// Compiled only for diagnostics builds. The caller owns the scoping: install
+/// before opening the graph and reset to `Automatic` in a `finally` path after
+/// completion, cancellation or error. Production builds compile neither this
+/// function nor its JNI operation.
+#[cfg(feature = "diagnostics")]
+pub fn set_projection_forward_policy_diagnostic_override(
+    policy: Option<ProjectionForwardPolicy>,
+) -> ProjectionForwardPolicy {
+    use std::sync::atomic::Ordering;
+    let (stored, applied) = match policy {
+        None | Some(ProjectionForwardPolicy::Automatic) => (
+            DIAGNOSTIC_PROJECTION_FORWARD_POLICY_AUTOMATIC,
+            ProjectionForwardPolicy::Automatic,
+        ),
+        Some(ProjectionForwardPolicy::GenericReference) => (
+            DIAGNOSTIC_PROJECTION_FORWARD_POLICY_GENERIC,
+            ProjectionForwardPolicy::GenericReference,
+        ),
+        Some(ProjectionForwardPolicy::ExperimentalBlocked32x32) => (
+            DIAGNOSTIC_PROJECTION_FORWARD_POLICY_BLOCKED32,
+            ProjectionForwardPolicy::ExperimentalBlocked32x32,
+        ),
+    };
+    DIAGNOSTIC_PROJECTION_FORWARD_POLICY.store(stored, Ordering::SeqCst);
+    applied
+}
+
+/// Projection-forward policy that a new kernel set resolves at construction.
+///
+/// Production builds always return `Automatic`.
+pub fn resolved_projection_forward_policy() -> ProjectionForwardPolicy {
+    #[cfg(feature = "diagnostics")]
+    {
+        use std::sync::atomic::Ordering;
+        match DIAGNOSTIC_PROJECTION_FORWARD_POLICY.load(Ordering::SeqCst) {
+            DIAGNOSTIC_PROJECTION_FORWARD_POLICY_GENERIC => {
+                ProjectionForwardPolicy::GenericReference
+            }
+            DIAGNOSTIC_PROJECTION_FORWARD_POLICY_BLOCKED32 => {
+                ProjectionForwardPolicy::ExperimentalBlocked32x32
+            }
+            _ => ProjectionForwardPolicy::Automatic,
+        }
+    }
+    #[cfg(not(feature = "diagnostics"))]
+    {
+        ProjectionForwardPolicy::Automatic
+    }
+}
+
+/// One forward-linear implementation a projection dispatch resolved to.
+#[allow(dead_code)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum LinearForwardRoute {
+    PortableLinearForward,
+    Blocked32x32,
+}
+
+/// Authoritative projection-forward selection decision. The dispatch site,
+/// the profile shape label and the diagnostics matrix all consume this.
+#[allow(dead_code)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct LinearForwardSelection {
+    pub route: LinearForwardRoute,
+    pub eligible: bool,
+    pub reason: &'static str,
+}
+
+#[allow(dead_code)]
+fn portable_linear_selection(reason: &'static str) -> LinearForwardSelection {
+    LinearForwardSelection {
+        route: LinearForwardRoute::PortableLinearForward,
+        eligible: false,
+        reason,
+    }
+}
+
+/// Single typed selector for the bias-free non-narrow forward projection.
+///
+/// `exact_oracle_owned` encodes the geometry owned by the installed Android
+/// exact-oracle kernels (`android_linear`, which is dispatched before this
+/// selector in `record_linear_projection`); an experimental request can never
+/// displace that ownership. `kernel_available` is true only when the device
+/// capability gate admitted the module and its pipeline was created.
+#[allow(dead_code)]
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn select_linear_forward_route(
+    policy: ProjectionForwardPolicy,
+    rows: usize,
+    input_dim: usize,
+    output_dim: usize,
+    bias_present: bool,
+    narrow_output: bool,
+    exact_oracle_owned: bool,
+    android_platform: bool,
+    kernel_available: bool,
+) -> LinearForwardSelection {
+    match policy {
+        ProjectionForwardPolicy::Automatic => {
+            portable_linear_selection("production_linear_forward_selected")
+        }
+        ProjectionForwardPolicy::GenericReference => {
+            portable_linear_selection("generic_reference_selected")
+        }
+        ProjectionForwardPolicy::ExperimentalBlocked32x32 => {
+            // Production builds reject the experiment off Android. Only a
+            // diagnostics build (never shipped: the `diagnostics` feature is
+            // off in production Android and Desktop artifacts) may run the
+            // same typed selector on a host GPU for screening.
+            #[cfg(not(feature = "diagnostics"))]
+            if !android_platform {
+                return portable_linear_selection("experimental_projection_non_android");
+            }
+            #[cfg(feature = "diagnostics")]
+            let _ = android_platform;
+            if bias_present {
+                return portable_linear_selection("bias_unsupported");
+            }
+            if narrow_output {
+                return portable_linear_selection("narrow_output_excluded");
+            }
+            if exact_oracle_owned {
+                return portable_linear_selection("exact_oracle_owned");
+            }
+            if !kernel_available {
+                return portable_linear_selection("kernel_unavailable");
+            }
+            if rows < 8 {
+                return portable_linear_selection("rows_below_8");
+            }
+            if input_dim < 64 {
+                return portable_linear_selection("input_dim_below_64");
+            }
+            if output_dim < 16 {
+                return portable_linear_selection("output_dim_below_16");
+            }
+            LinearForwardSelection {
+                route: LinearForwardRoute::Blocked32x32,
+                eligible: true,
+                reason: "blocked32x32_experimental_eligible",
+            }
+        }
+    }
+}
+
+static PROJECTION_FORWARD_PORTABLE_DISPATCHES: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(0);
+static PROJECTION_FORWARD_BLOCKED32X32_DISPATCHES: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(0);
+
+/// Actual forward-linear dispatch counters for this process.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct ProjectionForwardDispatchCounts {
+    pub portable: u64,
+    pub blocked32x32: u64,
+}
+
+impl ProjectionForwardDispatchCounts {
+    pub fn total(self) -> u64 {
+        self.portable + self.blocked32x32
+    }
+}
+
+pub fn projection_forward_dispatch_counts() -> ProjectionForwardDispatchCounts {
+    use std::sync::atomic::Ordering;
+    ProjectionForwardDispatchCounts {
+        portable: PROJECTION_FORWARD_PORTABLE_DISPATCHES.load(Ordering::Relaxed),
+        blocked32x32: PROJECTION_FORWARD_BLOCKED32X32_DISPATCHES.load(Ordering::Relaxed),
+    }
+}
+
+#[cfg(test)]
+mod projection_forward_selector_tests {
+    use super::*;
+
+    fn decide(
+        policy: ProjectionForwardPolicy,
+        rows: usize,
+        input_dim: usize,
+        output_dim: usize,
+        bias: bool,
+        narrow: bool,
+        oracle: bool,
+        kernel: bool,
+    ) -> LinearForwardSelection {
+        select_linear_forward_route(
+            policy, rows, input_dim, output_dim, bias, narrow, oracle, true, kernel,
+        )
+    }
+
+    #[test]
+    fn automatic_and_generic_never_select_the_experiment() {
+        for policy in [
+            ProjectionForwardPolicy::Automatic,
+            ProjectionForwardPolicy::GenericReference,
+        ] {
+            let selection = decide(policy, 36, 576, 576, false, false, false, true);
+            assert_eq!(selection.route, LinearForwardRoute::PortableLinearForward);
+            assert!(!selection.eligible);
+        }
+        assert_eq!(
+            decide(ProjectionForwardPolicy::Automatic, 36, 576, 576, false, false, false, true).reason,
+            "production_linear_forward_selected"
+        );
+        assert_eq!(
+            decide(ProjectionForwardPolicy::GenericReference, 36, 576, 576, false, false, false, true).reason,
+            "generic_reference_selected"
+        );
+    }
+
+    #[test]
+    fn experimental_eligibility_and_named_fallbacks() {
+        let eligible = decide(ProjectionForwardPolicy::ExperimentalBlocked32x32, 36, 576, 576, false, false, false, true);
+        assert_eq!(eligible.route, LinearForwardRoute::Blocked32x32);
+        assert!(eligible.eligible);
+        assert_eq!(eligible.reason, "blocked32x32_experimental_eligible");
+
+        let fallbacks = [
+            (decide(ProjectionForwardPolicy::ExperimentalBlocked32x32, 36, 576, 576, true, false, false, true), "bias_unsupported"),
+            (decide(ProjectionForwardPolicy::ExperimentalBlocked32x32, 36, 576, 8, false, true, false, true), "narrow_output_excluded"),
+            (decide(ProjectionForwardPolicy::ExperimentalBlocked32x32, 8, 64, 64, false, false, true, true), "exact_oracle_owned"),
+            (decide(ProjectionForwardPolicy::ExperimentalBlocked32x32, 36, 576, 576, false, false, false, false), "kernel_unavailable"),
+            (decide(ProjectionForwardPolicy::ExperimentalBlocked32x32, 7, 576, 576, false, false, false, true), "rows_below_8"),
+            (decide(ProjectionForwardPolicy::ExperimentalBlocked32x32, 36, 63, 576, false, false, false, true), "input_dim_below_64"),
+            (decide(ProjectionForwardPolicy::ExperimentalBlocked32x32, 36, 576, 15, false, false, false, true), "output_dim_below_16"),
+        ];
+        for (selection, reason) in fallbacks {
+            assert_eq!(selection.route, LinearForwardRoute::PortableLinearForward);
+            assert!(!selection.eligible);
+            assert_eq!(selection.reason, reason);
+        }
+        for rows in [1usize, 2, 4, 7] {
+            let selection = decide(ProjectionForwardPolicy::ExperimentalBlocked32x32, rows, 576, 576, false, false, false, true);
+            assert_eq!(selection.reason, "rows_below_8");
+        }
+        for rows in [8usize, 12, 16, 18, 32, 35, 36, 37, 64] {
+            let selection = decide(ProjectionForwardPolicy::ExperimentalBlocked32x32, rows, 576, 576, false, false, false, true);
+            assert_eq!(selection.route, LinearForwardRoute::Blocked32x32, "rows={rows}");
+        }
+        for (k, n) in [(64usize, 16usize), (64, 17), (65, 17), (96, 33), (576, 35), (576, 1536)] {
+            let selection = decide(ProjectionForwardPolicy::ExperimentalBlocked32x32, 36, k, n, false, false, false, true);
+            assert_eq!(selection.route, LinearForwardRoute::Blocked32x32, "k={k} n={n}");
+        }
+    }
+
+    #[test]
+    fn non_android_platform_rejects_the_experiment() {
+        let selection = select_linear_forward_route(
+            ProjectionForwardPolicy::ExperimentalBlocked32x32,
+            36, 576, 576, false, false, false, false, true,
+        );
+        #[cfg(not(feature = "diagnostics"))]
+        {
+            assert_eq!(selection.route, LinearForwardRoute::PortableLinearForward);
+            assert_eq!(selection.reason, "experimental_projection_non_android");
+        }
+        // Diagnostics builds screen the same geometry on a host Vulkan device;
+        // production selection is compiled without this relaxation.
+        #[cfg(feature = "diagnostics")]
+        {
+            assert_eq!(selection.route, LinearForwardRoute::Blocked32x32);
+            assert!(selection.eligible);
+            assert_eq!(selection.reason, "blocked32x32_experimental_eligible");
+        }
+    }
+
+    #[test]
+    fn policy_labels_round_trip() {
+        for policy in [
+            ProjectionForwardPolicy::Automatic,
+            ProjectionForwardPolicy::GenericReference,
+            ProjectionForwardPolicy::ExperimentalBlocked32x32,
+        ] {
+            assert_eq!(ProjectionForwardPolicy::parse(policy.label()), Some(policy));
+        }
+        assert_eq!(ProjectionForwardPolicy::parse("blocked32"), Some(ProjectionForwardPolicy::ExperimentalBlocked32x32));
+        assert_eq!(ProjectionForwardPolicy::parse("unknown"), None);
+    }
+}
+
+/// Device capability gate for the row-packed module.
+///
+/// The shader is plain GLSL with no subgroup operations and no shared memory;
+/// its only device requirement is a 64-wide compute workgroup. RDNA3 keeps its
+/// existing vendor gate on Desktop; Android installs the module whenever the
+/// workgroup launcher is supported, and the typed policy decides whether
+/// automatic production selection may use it.
+fn row_packed_attention_device_supported(device: &VulkanDevice) -> bool {
+    let platform_enabled = cfg!(target_os = "android") || vendor::rdna3_module_enabled(device);
+    platform_enabled && device.supports_compute_work_group_size([64, 1, 1])
+}
+
+fn rdna3_row_packed_attention_kernel(device: &VulkanDevice) -> Option<vulkan::ComputeKernel> {
+    if !row_packed_attention_device_supported(device) {
         return None;
     }
-    vulkan::ComputeKernel::new(
-        device,
-        ROW_PACKED_ATTENTION_FORWARD_SPV,
-        11,
-        std::mem::size_of::<AttentionPush>() as u32,
-    )
-    .ok()
+    attention_forward_kernel(device, ROW_PACKED_ATTENTION_FORWARD_SPV).ok()
 }
 
 /// Why the promoted row-packed forward does not own this push, or `None` when it
@@ -25698,6 +26491,130 @@ fn rdna3_row_packed_attention_rejection(push: &AttentionPush) -> Option<&'static
 
 fn rdna3_row_packed_attention_supported(push: &AttentionPush) -> bool {
     rdna3_row_packed_attention_rejection(push).is_none()
+}
+
+/// The exact SmolLM2 geometry verified in the corrected Phase 2 experiment
+/// (20 runs, 10 balanced pairs, exact losses and fingerprint).
+pub const ANDROID_ROW_PACKED_PROMOTED_BATCH: u32 = 1;
+pub const ANDROID_ROW_PACKED_PROMOTED_SEQUENCE: u32 = 36;
+pub const ANDROID_ROW_PACKED_PROMOTED_HIDDEN: u32 = 576;
+/// Value projection width for 3 KV heads of head_dim 64 in the measured
+/// SmolLM2 GQA geometry (`num_key_value_heads * head_dim`), not the query width.
+pub const ANDROID_ROW_PACKED_PROMOTED_VALUE_HIDDEN: u32 = 192;
+pub const ANDROID_ROW_PACKED_PROMOTED_HEADS: u32 = 9;
+pub const ANDROID_ROW_PACKED_PROMOTED_KV_HEADS: u32 = 3;
+pub const ANDROID_ROW_PACKED_PROMOTED_HEAD_DIM: u32 = 64;
+pub const ANDROID_ROW_PACKED_PROMOTED_ARITHMETIC_MODE: u32 = 9;
+pub const ANDROID_ROW_PACKED_PROMOTED_SCALE_BITS: u32 = 0x3e00_0000; // 0.125
+
+/// Named reason the narrow Android automatic promotion refuses this push, or
+/// `None` when the geometry is exactly the qualified workload.
+fn android_promoted_row_packed_attention_rejection(push: &AttentionPush) -> Option<&'static str> {
+    if push.batch_size != ANDROID_ROW_PACKED_PROMOTED_BATCH {
+        return Some("android_batch_not_promoted");
+    }
+    if push.query_seq_len != ANDROID_ROW_PACKED_PROMOTED_SEQUENCE
+        || push.key_value_seq_len != ANDROID_ROW_PACKED_PROMOTED_SEQUENCE
+    {
+        return Some("android_sequence_not_promoted");
+    }
+    if push.query_hidden_size != ANDROID_ROW_PACKED_PROMOTED_HIDDEN {
+        return Some("android_hidden_not_promoted");
+    }
+    if push.value_hidden_size != ANDROID_ROW_PACKED_PROMOTED_VALUE_HIDDEN {
+        return Some("android_value_hidden_not_promoted");
+    }
+    if push.num_heads != ANDROID_ROW_PACKED_PROMOTED_HEADS
+        || push.num_key_value_heads != ANDROID_ROW_PACKED_PROMOTED_KV_HEADS
+        || push.query_hidden_size / push.num_heads.max(1) != ANDROID_ROW_PACKED_PROMOTED_HEAD_DIM
+        || push.value_hidden_size / push.num_key_value_heads.max(1)
+            != ANDROID_ROW_PACKED_PROMOTED_HEAD_DIM
+    {
+        return Some("android_heads_not_promoted");
+    }
+    if push.causal != 1 {
+        return Some("android_non_causal_not_promoted");
+    }
+    if push.unfused_qk != ANDROID_ROW_PACKED_PROMOTED_ARITHMETIC_MODE {
+        return Some("android_arithmetic_mode_not_promoted");
+    }
+    if push.scale.to_bits() != ANDROID_ROW_PACKED_PROMOTED_SCALE_BITS {
+        return Some("android_scale_not_promoted");
+    }
+    None
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum AttentionForwardRoute {
+    Generic,
+    RowPacked,
+}
+
+/// One authoritative decision for the row-packed/generic forward selection.
+/// Dispatch, the profile label and the diagnostic trace all consume this.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct AttentionForwardDecision {
+    pub route: AttentionForwardRoute,
+    pub eligible: bool,
+    pub reason: &'static str,
+}
+
+fn generic_attention_decision(reason: &'static str) -> AttentionForwardDecision {
+    AttentionForwardDecision {
+        route: AttentionForwardRoute::Generic,
+        eligible: false,
+        reason,
+    }
+}
+
+fn select_row_packed_attention_forward(
+    policy: AttentionForwardPolicy,
+    device: &VulkanDevice,
+    kernel_available: bool,
+    push: &AttentionPush,
+) -> AttentionForwardDecision {
+    if policy == AttentionForwardPolicy::GenericReference {
+        return generic_attention_decision("generic_reference_selected");
+    }
+    if !device.supports_compute_work_group_size([64, 1, 1]) {
+        return generic_attention_decision("device_no_64_wide_workgroup");
+    }
+    if !kernel_available {
+        return generic_attention_decision("row_packed_unavailable");
+    }
+    if let Some(reason) = rdna3_row_packed_attention_rejection(push) {
+        return generic_attention_decision(reason);
+    }
+    match policy {
+        AttentionForwardPolicy::Automatic => {
+            if cfg!(target_os = "android") {
+                if let Some(reason) = android_promoted_row_packed_attention_rejection(push) {
+                    return generic_attention_decision(reason);
+                }
+                AttentionForwardDecision {
+                    route: AttentionForwardRoute::RowPacked,
+                    eligible: true,
+                    reason: "row_packed_production_eligible",
+                }
+            } else if vendor::rdna3_module_enabled(device) {
+                AttentionForwardDecision {
+                    route: AttentionForwardRoute::RowPacked,
+                    eligible: true,
+                    reason: "row_packed_eligible",
+                }
+            } else {
+                generic_attention_decision("row_packed_unavailable")
+            }
+        }
+        AttentionForwardPolicy::ExperimentalRowPacked => AttentionForwardDecision {
+            route: AttentionForwardRoute::RowPacked,
+            eligible: true,
+            reason: "row_packed_experimental_eligible",
+        },
+        AttentionForwardPolicy::GenericReference => {
+            generic_attention_decision("generic_reference_selected")
+        }
+    }
 }
 
 static ATTENTION_FORWARD_GENERIC_DISPATCHES: std::sync::atomic::AtomicU64 =
@@ -25882,7 +26799,38 @@ fn two_pass_attention_setting() -> Option<bool> {
 /// exact scratch sizing and a per-geometry decision report. Every geometry the
 /// eligibility proof rejects keeps the scalar kernel, and an explicit
 /// `HIERARCHOS_ATTENTION_BACKWARD_TWO_PASS=0` forces the scalar path.
+/// Diagnostic route override for qualification harnesses.
+///
+/// `-1` keeps the production policy (eligible default with the environment
+/// opt-out); `0` forces the scalar route and `1` forces the two-pass route.
+/// Only builds with the explicit `diagnostics` feature compile this override;
+/// regular production natives do not contain it.
+#[cfg(feature = "diagnostics")]
+static TWO_PASS_ATTENTION_DIAGNOSTIC_OVERRIDE: std::sync::atomic::AtomicI8 =
+    std::sync::atomic::AtomicI8::new(-1);
+
+/// Set the diagnostic attention-backward route override. `None` restores the
+/// production policy. Returns the value that was stored.
+#[cfg(feature = "diagnostics")]
+pub fn set_attention_backward_two_pass_diagnostic_override(enable: Option<bool>) -> Option<bool> {
+    let stored = match enable {
+        Some(false) => 0,
+        Some(true) => 1,
+        None => -1,
+    };
+    TWO_PASS_ATTENTION_DIAGNOSTIC_OVERRIDE.store(stored, std::sync::atomic::Ordering::SeqCst);
+    enable
+}
+
 fn two_pass_attention_enabled() -> bool {
+    #[cfg(feature = "diagnostics")]
+    {
+        match TWO_PASS_ATTENTION_DIAGNOSTIC_OVERRIDE.load(std::sync::atomic::Ordering::SeqCst) {
+            0 => return false,
+            1 => return true,
+            _ => {}
+        }
+    }
     two_pass_attention_setting() != Some(false)
 }
 
@@ -25974,9 +26922,41 @@ pub fn attention_backward_key_channel4_enabled() -> bool {
 pub const HIERARCHOS_LINEAR_INPUT_GRAD_OUTPUT_TILE_ENV: &str =
     "HIERARCHOS_LINEAR_INPUT_GRAD_OUTPUT_TILE";
 
+/// Diagnostic route override for qualification harnesses.
+///
+/// `-1` keeps the production policy (eligible default with the environment
+/// opt-out); `0` forces the original 16 x 16 kernel and `1` forces the
+/// 32 x 32 output-tile kernel. Only builds with the explicit `diagnostics`
+/// feature compile this override; regular production natives do not contain
+/// it.
+#[cfg(feature = "diagnostics")]
+static LINEAR_INPUT_GRAD_TILE_DIAGNOSTIC_OVERRIDE: std::sync::atomic::AtomicI8 =
+    std::sync::atomic::AtomicI8::new(-1);
+
+/// Set the diagnostic linear input-gradient tile-route override. `None`
+/// restores the production policy. Returns the value that was stored.
+#[cfg(feature = "diagnostics")]
+pub fn set_linear_input_grad_tile_diagnostic_override(enable: Option<bool>) -> Option<bool> {
+    let stored = match enable {
+        Some(false) => 0,
+        Some(true) => 1,
+        None => -1,
+    };
+    LINEAR_INPUT_GRAD_TILE_DIAGNOSTIC_OVERRIDE.store(stored, std::sync::atomic::Ordering::SeqCst);
+    enable
+}
+
 /// The output-tile switch, read once so a dispatch never consults the
 /// environment.
 fn linear_input_grad_output_tile_setting() -> Option<bool> {
+    #[cfg(feature = "diagnostics")]
+    {
+        match LINEAR_INPUT_GRAD_TILE_DIAGNOSTIC_OVERRIDE.load(std::sync::atomic::Ordering::SeqCst) {
+            0 => return Some(false),
+            1 => return Some(true),
+            _ => {}
+        }
+    }
     static SETTING: OnceLock<Option<bool>> = OnceLock::new();
     *SETTING.get_or_init(|| {
         match std::env::var(HIERARCHOS_LINEAR_INPUT_GRAD_OUTPUT_TILE_ENV) {
@@ -25997,28 +26977,173 @@ fn linear_input_grad_output_tile_setting() -> Option<bool> {
     })
 }
 
-/// The promoted kernel owns whole 32 x 32 tiles. A shape outside that
-/// partition keeps the original kernel, which is the explicit fallback arm.
-fn linear_input_grad_output_tile_eligible(
-    rows: usize,
-    input_dim: usize,
-    output_dim: usize,
-) -> bool {
-    rows > 0
-        && input_dim > 0
-        && output_dim > 0
-        && rows % 32 == 0
-        && input_dim % 32 == 0
-        && output_dim % 32 == 0
+/// Installed linear input-gradient kernel identity.
+///
+/// The identity is the single authority for the arithmetic policy and the
+/// exact-oracle requirement: the owner derives both from it, so a replacement
+/// site cannot install `android_linear_input_grad.spv` without also excluding
+/// every incompatible optimized route.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum LinearInputGradKernelIdentity {
+    /// Generic FP32 `linear_input_grad.spv` (16 x 16 output tiles, serial FMA).
+    GenericTile16,
+    /// Promoted 32 x 32 output-tile kernel `linear_input_grad_output_tile32.spv`.
+    OutputTile32,
+    /// Android bounded projected-geometry exact oracle `android_linear_input_grad.spv`.
+    AndroidExactOracle,
 }
 
-fn linear_input_grad_output_tile_selected(
-    rows: usize,
-    input_dim: usize,
-    output_dim: usize,
-) -> bool {
-    linear_input_grad_output_tile_setting() != Some(false)
-        && linear_input_grad_output_tile_eligible(rows, input_dim, output_dim)
+impl LinearInputGradKernelIdentity {
+    pub(crate) const fn requires_exact_oracle(self) -> bool {
+        matches!(self, Self::AndroidExactOracle)
+    }
+    pub(crate) const fn arithmetic_policy(self) -> LinearInputGradArithmeticPolicy {
+        match self {
+            Self::AndroidExactOracle => LinearInputGradArithmeticPolicy::AndroidAtenAvx2Oracle,
+            Self::GenericTile16 | Self::OutputTile32 => LinearInputGradArithmeticPolicy::SerialFma,
+        }
+    }
+}
+
+/// Floating-point arithmetic contract of the installed kernel.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum LinearInputGradArithmeticPolicy {
+    /// Ascending serial FMA reduction shared by the generic, tile32 and
+    /// lane2/muladd kernels.
+    SerialFma,
+    /// Pinned ATen AVX2 oracle arithmetic of the Android bounded projected
+    /// geometry; no optimized alternative implements it.
+    AndroidAtenAvx2Oracle,
+}
+
+/// Route chosen for one linear input-gradient dispatch.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum LinearInputGradRoute {
+    Tile16,
+    Tile32,
+}
+
+impl LinearInputGradRoute {
+    pub(crate) const fn label(self) -> &'static str {
+        match self {
+            Self::Tile16 => "linear_input_grad_tile16",
+            Self::Tile32 => "linear_input_grad_tile32",
+        }
+    }
+}
+
+/// Authoritative owner of the linear input-gradient kernel slot.
+///
+/// One record holds the installed kernel identity and whether the promoted
+/// optimized alternative is compiled in. Its arithmetic policy and exact-oracle
+/// requirement are derived from the installed identity, never stored
+/// independently, so a replacement cannot leave stale policy state. `select_route`
+/// is the only selector; the route label and the dispatch both come from its
+/// result, so they cannot disagree. The exact-oracle requirement is checked
+/// before the environment opt-out and the checks-only diagnostic override, so
+/// neither can run an incompatible kernel.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct LinearInputGradKernelOwner {
+    installed: LinearInputGradKernelIdentity,
+    tile32_available: bool,
+}
+
+impl LinearInputGradKernelOwner {
+    /// Generic graph construction: `linear_input_grad.spv` with the promoted
+    /// 32 x 32 output-tile alternative available on its qualified geometry.
+    pub(crate) const fn generic() -> Self {
+        Self {
+            installed: LinearInputGradKernelIdentity::GenericTile16,
+            tile32_available: true,
+        }
+    }
+    /// Android bounded projected-geometry scope: the exact oracle kernel is
+    /// installed and every incompatible route is excluded by construction.
+    pub(crate) const fn android_exact_oracle() -> Self {
+        Self {
+            installed: LinearInputGradKernelIdentity::AndroidExactOracle,
+            tile32_available: true,
+        }
+    }
+    /// Owner for a host/device with no optimized alternative compiled in.
+    #[cfg(test)]
+    pub(crate) const fn without_tile32(mut self) -> Self {
+        self.tile32_available = false;
+        self
+    }
+    #[cfg(test)]
+    pub(crate) const fn installed(self) -> LinearInputGradKernelIdentity {
+        self.installed
+    }
+    #[cfg(test)]
+    pub(crate) const fn arithmetic(self) -> LinearInputGradArithmeticPolicy {
+        self.installed.arithmetic_policy()
+    }
+    #[cfg(test)]
+    pub(crate) const fn exact_oracle_required(self) -> bool {
+        self.installed.requires_exact_oracle()
+    }
+    #[cfg(test)]
+    pub(crate) const fn tile32_available(self) -> bool {
+        self.tile32_available
+    }
+    /// Qualified geometry for the promoted route: positive rows and 32-aligned
+    /// projection dimensions. The kernel bounds-checks every row and column
+    /// lane, so the row count does not need to be a multiple of 32 (the Phase
+    /// XXII parity test covers 33/5/1-row shapes bitwise; the Adreno 830
+    /// device probe covers rows 18..64 bitwise against tile16). The projection
+    /// dimensions stay 32-aligned so every staged weight tile is full.
+    pub(crate) const fn tile32_geometry_qualified(
+        rows: usize,
+        input_dim: usize,
+        output_dim: usize,
+    ) -> bool {
+        rows > 0
+            && input_dim > 0
+            && output_dim > 0
+            && input_dim % 32 == 0
+            && output_dim % 32 == 0
+    }
+    /// Selection policy: exact oracle first, then arithmetic policy and
+    /// availability, qualified geometry, environment opt-out and the
+    /// checks-only diagnostic override. The exact-oracle requirement wins over
+    /// every override: no diagnostic can make an incompatible kernel run.
+    pub(crate) fn select_route(
+        self,
+        rows: usize,
+        input_dim: usize,
+        output_dim: usize,
+    ) -> LinearInputGradRoute {
+        let installed = self.installed;
+        if installed.requires_exact_oracle()
+            || installed.arithmetic_policy() != LinearInputGradArithmeticPolicy::SerialFma
+            || !self.tile32_available
+            || !Self::tile32_geometry_qualified(rows, input_dim, output_dim)
+            || linear_input_grad_output_tile_setting() == Some(false)
+        {
+            return LinearInputGradRoute::Tile16;
+        }
+        LinearInputGradRoute::Tile32
+    }
+}
+
+/// Install the Android bounded projected-geometry exact oracle kernel through
+/// the single authoritative mechanism: the installed kernel and the owner
+/// record that derives its route policy are set together, so a replacement
+/// site cannot leave the exact-oracle requirement stale.
+#[allow(dead_code)]
+fn install_android_exact_linear_input_grad(
+    kernels: &mut TransformerKernels,
+    device: &VulkanDevice,
+) -> Result<()> {
+    kernels.linear_input_grad = vulkan::ComputeKernel::new(
+        device,
+        include_bytes!("../shaders/android_linear_input_grad.spv"),
+        3,
+        12,
+    )?;
+    kernels.linear_input_grad_owner = LinearInputGradKernelOwner::android_exact_oracle();
+    Ok(())
 }
 
 /// Opt-out for the promoted literal-index query pass (Phase XVIII).
@@ -26078,7 +27203,7 @@ pub fn attention_backward_query_dqunroll_enabled() -> bool {
 /// The scratch-reuse variant is on by default wherever the Phase XVIII dQ-unroll
 /// path is itself eligible. `0` restores the Phase XVIII dQ-unroll module for the
 /// same geometry; it does *not* select the original query shader. The Phase XVIII
-/// switch keeps its established meaning and its precedence: `…_DQUNROLL=0`
+/// switch keeps its established meaning and its precedence: `â€¦_DQUNROLL=0`
 /// disables the whole specialization, so setting this variable cannot bring a
 /// variant back.
 pub const HIERARCHOS_ATTENTION_BACKWARD_QUERY_SCRATCH_REUSE_ENV: &str =
@@ -27406,7 +28531,7 @@ fn report_two_pass_decision(
 ) {
     use std::sync::{Mutex, OnceLock};
     static SEEN: OnceLock<Mutex<std::collections::BTreeSet<String>>> = OnceLock::new();
-    let head_dim = push.query_hidden_size / push.num_heads.max(1);
+    let head_dim = push.query_hidden_size.checked_div(push.num_heads).unwrap_or(0);
     let key = format!(
         "{route}|{eligible}|{reason}|{kernels_available}|{key_blocks}|{}|{}|{}|{}|{}|{}|{}|{}|{}",
         push.batch_size,
@@ -27447,50 +28572,170 @@ fn report_two_pass_decision(
     );
 }
 
-/// Grouped-query groupings the production key pass has been numerically
-/// qualified on: `(num_heads, num_key_value_heads)`.
+/// One grouped-query attention geometry the two-pass backward route has been
+/// numerically qualified at.
 ///
-/// This is an allowlist, not a formula. The evidence is a set of measured shapes,
-/// not a proof about the grouped loop, so a divisible geometry that has never
-/// been run keeps the scalar kernel. `8q/2kv` and `4q/2kv` were qualified in
-/// Phase V against the candidate that is now the production artifact; `8q/4kv`
-/// and `16q/4kv` were added in Phase VI so the grouped reduction is not tied to a
-/// single KV-head count. See
-/// `validation/gqa_attention_backward_experiment_20261124/` (Phase V) and
-/// `validation/gqa_production_promotion_20261124/` (Phase VI).
-const QUALIFIED_GROUPED_QUERY_GROUPINGS: [(u32, u32); 4] =
-    [(8, 2), (4, 2), (8, 4), (16, 4)];
+/// Each row is one measured shape. Every field is part of the qualification:
+/// a grouping does not inherit admission at another head dimension, value
+/// head dimension, sequence shape or causal mode. Rows are only added with
+/// measured bitwise evidence in every admitted arithmetic mode; any geometry
+/// without a matching row keeps the scalar kernel and its existing fallback.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct QualifiedGroupedGeometry {
+    pub num_heads: u32,
+    pub num_key_value_heads: u32,
+    pub head_dim: u32,
+    pub value_head_dim: u32,
+    pub query_seq_len: u32,
+    pub key_value_seq_len: u32,
+    pub causal: u32,
+}
 
-/// Head dimension every qualified grouped geometry was measured at.
-const QUALIFIED_GROUPED_QUERY_HEAD_DIM: u32 = 128;
+/// The single attention-qualification table for the grouped two-pass backward
+/// route.
+///
+/// Head-dimension 128 rows are the Phase V/VI qualification at symmetric
+/// sequence 64 (`validation/gqa_attention_backward_experiment_20261124/` and
+/// `validation/gqa_production_promotion_20261124/`). Head-dimension 64 rows are
+/// the LXXIX qualification, measured bit-exact in arithmetic modes 0 and 9:
+/// `9q/3kv` at sequence 36 (the SmolLM2 FP32 training shape), `8q/2kv` at
+/// sequence 64 and `4q/2kv` at sequence 36. The head-dimension 64 rows cover
+/// only the exact measured sequences; a different sequence keeps the scalar
+/// kernel until it has its own evidence.
+pub(crate) const QUALIFIED_GROUPED_GEOMETRIES: &[QualifiedGroupedGeometry] = &[
+    QualifiedGroupedGeometry {
+        num_heads: 8,
+        num_key_value_heads: 2,
+        head_dim: 128,
+        value_head_dim: 128,
+        query_seq_len: 64,
+        key_value_seq_len: 64,
+        causal: 1,
+    },
+    QualifiedGroupedGeometry {
+        num_heads: 4,
+        num_key_value_heads: 2,
+        head_dim: 128,
+        value_head_dim: 128,
+        query_seq_len: 64,
+        key_value_seq_len: 64,
+        causal: 1,
+    },
+    QualifiedGroupedGeometry {
+        num_heads: 8,
+        num_key_value_heads: 4,
+        head_dim: 128,
+        value_head_dim: 128,
+        query_seq_len: 64,
+        key_value_seq_len: 64,
+        causal: 1,
+    },
+    QualifiedGroupedGeometry {
+        num_heads: 16,
+        num_key_value_heads: 4,
+        head_dim: 128,
+        value_head_dim: 128,
+        query_seq_len: 64,
+        key_value_seq_len: 64,
+        causal: 1,
+    },
+    QualifiedGroupedGeometry {
+        num_heads: 9,
+        num_key_value_heads: 3,
+        head_dim: 64,
+        value_head_dim: 64,
+        query_seq_len: 36,
+        key_value_seq_len: 36,
+        causal: 1,
+    },
+    QualifiedGroupedGeometry {
+        num_heads: 8,
+        num_key_value_heads: 2,
+        head_dim: 64,
+        value_head_dim: 64,
+        query_seq_len: 64,
+        key_value_seq_len: 64,
+        causal: 1,
+    },
+    QualifiedGroupedGeometry {
+        num_heads: 4,
+        num_key_value_heads: 2,
+        head_dim: 64,
+        value_head_dim: 64,
+        query_seq_len: 36,
+        key_value_seq_len: 36,
+        causal: 1,
+    },
+];
 
-/// Query and key sequence length every qualified grouped geometry was measured
-/// at. The grouped shapes were qualified at one symmetric sequence shape; a
-/// different `kv_seq` needs its own run before it is admitted.
-const QUALIFIED_GROUPED_QUERY_SEQ_LEN: u32 = 64;
+/// Arithmetic modes the two-pass query/key pair implements: mode 0 (plain
+/// fused forward) and mode 9 (Llama materialised-SLEEF adjoint). The grouped
+/// rows were measured in both modes; any other mode keeps the scalar kernel.
+pub(crate) const QUALIFIED_TWO_PASS_ARITHMETIC_MODES: [u32; 2] = [0, 9];
+
+/// Device and kernel capability an optimized two-pass geometry requires: both
+/// members of the bounded RDNA3 query/key backward shader pair must load on the
+/// device. Geometry qualification never implies capability; when the pair is
+/// unavailable the scalar kernel stays selected and attention remains
+/// supported.
+pub(crate) const TWO_PASS_ATTENTION_KERNEL_CAPABILITY: &str =
+    "rdna3 two-pass attention backward query+key shader pair";
+
+/// True when the device has a usable two-pass query/key shader pair. Checked
+/// only after geometry admission, so an unqualified shape never builds it.
+fn two_pass_kernels_available(kernels: &TransformerKernels) -> bool {
+    kernels
+        .rdna3_two_pass_attention_backward
+        .get()
+        .is_some_and(TwoPassAttentionBackward::is_available)
+}
 
 /// The reason a grouped geometry is not admitted, or `None` when it is.
 ///
 /// The grouped path is the *same* artifact as the MHA one, so each restriction
 /// here is a statement about measurement coverage rather than about a distinct
 /// shader: a shape that has never been driven keeps the scalar kernel even
-/// though the loop could probably run it.
+/// though the loop could probably run it. The first dimension that has no row
+/// in [`QUALIFIED_GROUPED_GEOMETRIES`] names the reason. The enclosing
+/// two-pass gate still checks arithmetic mode, equal query/value head widths
+/// and the feature restrictions, and the device gate still requires both
+/// two-pass shaders to load.
 fn grouped_query_attention_rejection(
     push: &AttentionPush,
     head_dim: u32,
 ) -> Option<&'static str> {
-    if !QUALIFIED_GROUPED_QUERY_GROUPINGS.contains(&(push.num_heads, push.num_key_value_heads)) {
+    if push.num_heads == 0
+        || push.num_key_value_heads == 0
+        || push.value_hidden_size % push.num_key_value_heads != 0
+    {
+        return Some("invalid_geometry");
+    }
+    let value_head_dim = push.value_hidden_size / push.num_key_value_heads;
+    let grouping = |row: &QualifiedGroupedGeometry| {
+        row.num_heads == push.num_heads && row.num_key_value_heads == push.num_key_value_heads
+    };
+    if !QUALIFIED_GROUPED_GEOMETRIES.iter().any(grouping) {
         return Some("grouped_query_attention_unqualified_grouping");
     }
-    if head_dim != QUALIFIED_GROUPED_QUERY_HEAD_DIM {
+    let head = |row: &QualifiedGroupedGeometry| grouping(row) && row.head_dim == head_dim;
+    if !QUALIFIED_GROUPED_GEOMETRIES.iter().any(head) {
         return Some("grouped_query_attention_unqualified_head_dim");
     }
-    if push.query_seq_len != QUALIFIED_GROUPED_QUERY_SEQ_LEN
-        || push.key_value_seq_len != QUALIFIED_GROUPED_QUERY_SEQ_LEN
-    {
+    let width =
+        |row: &QualifiedGroupedGeometry| head(row) && row.value_head_dim == value_head_dim;
+    if !QUALIFIED_GROUPED_GEOMETRIES.iter().any(width) {
+        return Some("grouped_query_attention_unqualified_value_head_dim");
+    }
+    let sequence = |row: &QualifiedGroupedGeometry| {
+        width(row)
+            && row.query_seq_len == push.query_seq_len
+            && row.key_value_seq_len == push.key_value_seq_len
+    };
+    if !QUALIFIED_GROUPED_GEOMETRIES.iter().any(sequence) {
         return Some("grouped_query_attention_unqualified_sequence");
     }
-    if push.causal != 1 {
+    let causal = |row: &QualifiedGroupedGeometry| sequence(row) && row.causal == push.causal;
+    if !QUALIFIED_GROUPED_GEOMETRIES.iter().any(causal) {
         return Some("grouped_query_attention_unqualified_causal");
     }
     None
@@ -27528,7 +28773,7 @@ fn two_pass_attention_rejection(push: &AttentionPush) -> Option<&'static str> {
             return Some(reason);
         }
     }
-    if !matches!(push.unfused_qk, 0 | 9) {
+    if !QUALIFIED_TWO_PASS_ARITHMETIC_MODES.contains(&push.unfused_qk) {
         return Some("unsupported_arithmetic_mode");
     }
     if head_dim != value_head_dim {
@@ -27587,12 +28832,12 @@ fn two_pass_attention_rejection(push: &AttentionPush) -> Option<&'static str> {
 /// the MHA/qualified-grouping allowlist. Only the geometry the tiling itself
 /// depends on is new here:
 ///
-/// * `head_dim == 128` — the only head dimension the Phase XI matrix qualified.
+/// * `head_dim == 128` â€” the only head dimension the Phase XI matrix qualified.
 ///   `head_dim % 4 == 0` is deliberately *not* enough; 16/32/64 keep the
 ///   original key shader until they have their own evidence.
-/// * `value_head_dim == 128` — the candidate guards dK and dV independently, so
+/// * `value_head_dim == 128` â€” the candidate guards dK and dV independently, so
 ///   both output widths must be covered by the same chunk partition.
-/// * the compile-time partition `32 * 4 == 128` — every channel of a row is
+/// * the compile-time partition `32 * 4 == 128` â€” every channel of a row is
 ///   owned by exactly one lane, with no omitted or overlapping range.
 fn channel4_key_attention_rejection(push: &AttentionPush) -> Option<&'static str> {
     if push.num_heads == 0 || push.num_key_value_heads == 0 {
@@ -27721,6 +28966,26 @@ fn record_text_attention_dispatch(
     push: &AttentionPush,
     geometry: [u32; 3],
 ) -> Result<()> {
+    record_text_attention_dispatch_with_policy(
+        kernels,
+        kernels.attention_forward_policy,
+        commands,
+        bindings,
+        push,
+        geometry,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn record_text_attention_dispatch_with_policy(
+    kernels: &TransformerKernels,
+    attention_forward_policy: AttentionForwardPolicy,
+    commands: &mut vulkan::ComputeBatch,
+    bindings: &[&GpuBuffer],
+    push: &AttentionPush,
+    geometry: [u32; 3],
+) -> Result<()> {
+    let _forward_attention_op = crate::profile::OpGuard::enter("forward.attention");
     if let Some(family) = kernels
         .rdna3_avx512_gpt2
         .as_ref()
@@ -27776,6 +29041,18 @@ fn record_text_attention_dispatch(
             );
         }
     }
+    if let Some(kernel) = kernels.android_seq2seq_eager_attention.as_ref() {
+        if android_joint_attention_supported(push) {
+            let rows = push.batch_size as u64 * push.num_heads as u64 * push.query_seq_len as u64;
+            let groups = ((rows + 63) / 64) as u32;
+            return kernel.record_dispatch(
+                commands,
+                bindings,
+                bytemuck::bytes_of(push),
+                [groups, 1, 1],
+            );
+        }
+    }
     // Proven short-sequence specialization: qualified on its own gate, never
     // compared against the row-packed module, and therefore kept ahead of it.
     if let Some(kernel) = kernels.rdna3_short_attention.as_ref() {
@@ -27797,17 +29074,24 @@ fn record_text_attention_dispatch(
             );
         }
     }
-    // The promoted route: one lane per row, 64 rows per workgroup, reached only
-    // when its own eligibility proof succeeds.
-    if let Some(kernel) = kernels.rdna3_row_packed_attention.as_ref() {
-        if rdna3_row_packed_attention_supported(push) {
+    // The promoted route: one lane per row, 64 rows per workgroup, chosen only
+    // by the authoritative typed selector. The same decision supplies the
+    // dispatch geometry, the profile label and the diagnostic fallback reason.
+    let row_packed_decision = select_row_packed_attention_forward(
+        attention_forward_policy,
+        commands.device(),
+        kernels.rdna3_row_packed_attention.is_some(),
+        push,
+    );
+    if row_packed_decision.route == AttentionForwardRoute::RowPacked {
+        if let Some(kernel) = kernels.rdna3_row_packed_attention.as_ref() {
             let rows = push.batch_size as u64 * push.num_heads as u64 * push.query_seq_len as u64;
             let groups = ((rows + 63) / 64) as u32;
             record_attention_forward_dispatch(
                 commands.device(),
                 push,
                 AttentionForwardDispatch::RowPacked,
-                "row_packed_eligible",
+                row_packed_decision.reason,
                 [groups, 1, 1],
             );
             return kernel.record_dispatch(
@@ -27818,19 +29102,56 @@ fn record_text_attention_dispatch(
             );
         }
     }
-    let fallback_reason = if kernels.rdna3_row_packed_attention.is_none() {
-        "row_packed_unavailable"
-    } else {
-        rdna3_row_packed_attention_rejection(push).unwrap_or("row_packed_eligible")
-    };
+    if let Some(kernel) = kernels
+        .android_phi_attention_forward
+        .as_ref()
+        .filter(|_| kernels.phi_policy.phi_attention_supported(push))
+    {
+        record_attention_forward_dispatch(
+            commands.device(),
+            push,
+            AttentionForwardDispatch::Generic,
+            "phi_seq4_exact_eligible",
+            geometry,
+        );
+        return kernel.record_dispatch(
+            commands,
+            bindings,
+            bytemuck::bytes_of(push),
+            geometry,
+        );
+    }
     record_attention_forward_dispatch(
         commands.device(),
         push,
         AttentionForwardDispatch::Generic,
-        fallback_reason,
+        row_packed_decision.reason,
         geometry,
     );
-    kernels.attention_forward.record_dispatch(
+    let kernel = &kernels.attention_forward;
+    #[cfg(target_os = "android")]
+    let kernel = kernels.android_attention.as_ref().filter(|_| {
+        push.causal == 1 && push.key_value_seq_len <= 16 && push.query_seq_len <= 16
+            && push.num_key_value_heads > 0 && push.num_heads % push.num_key_value_heads == 0
+            && push.query_hidden_size == 16 * push.num_heads
+            && push.value_hidden_size == 16 * push.num_key_value_heads
+            && push.dropout_p == 0.0 && push.value_scale == 1.0
+            && push.has_sink == 0 && push.has_sparse_mask == 0 && push.paged_kv == 0
+            && push.alibi_mode == 0 && push.relative_bias_mode == 0 && push.compressed_key_count == 0
+    }).unwrap_or(kernel);
+    #[cfg(target_os = "android")]
+    let kernel = kernels.android_avx2_short_attention.as_ref().filter(|_| {
+        kernels.android_avx2_oracle && android_avx2_short_attention_forward_supported(push)
+    }).unwrap_or(kernel);
+    #[cfg(target_os = "android")]
+    let kernel = kernels.android_avx2_short_attention_serial_value.as_ref().filter(|_| {
+        kernels.android_avx2_oracle && android_avx2_short_attention_forward_supported(push)
+    }).unwrap_or(kernel);
+    #[cfg(target_os = "android")]
+    let kernel = kernels.android_avx2_exact_attention_forward.as_ref().filter(|_| {
+        kernels.android_avx2_oracle && android_avx2_exact_attention_supported(push)
+    }).unwrap_or(kernel);
+    kernel.record_dispatch(
         commands,
         bindings,
         bytemuck::bytes_of(push),
@@ -27933,6 +29254,35 @@ struct MiniMaxM3BlockMaskPush {
     local_blocks: u32,
     query_position_offset: u32,
     causal: u32,
+}
+
+/// Whether the fused single-pass MiniMax-M3 block-mask module is admitted on
+/// this device.
+///
+/// On Android the fused module is quarantined by module identity in
+/// `vulkan/src/android.rs` before any driver call, because the Adreno compiler
+/// exhausts its stack on it. The portable two-pass selector (block scores, then
+/// selection) is therefore the Android implementation, not a driver-detected
+/// alternative. The admission call stays as the single place where a proven
+/// driver-specific enablement would be added: that requires removing the name
+/// quarantine first and demonstrating pipeline creation on the fixed driver.
+/// On every other target the fused module remains the only path.
+fn minimax_m3_fused_block_mask_admitted(device: &VulkanDevice) -> bool {
+    #[cfg(target_os = "android")]
+    {
+        vulkan::android_admit_module(
+            device,
+            MINIMAX_M3_BLOCK_MASK_SPV,
+            3,
+            std::mem::size_of::<MiniMaxM3BlockMaskPush>() as u32,
+        )
+        .is_ok()
+    }
+    #[cfg(not(target_os = "android"))]
+    {
+        let _ = device;
+        true
+    }
 }
 
 #[repr(C)]
@@ -28417,6 +29767,108 @@ fn host_has_avx512() -> bool {
     false
 }
 
+/// Switch joint training uses one scoped arithmetic policy for both stacks.
+/// Construct it atomically so a missing adjoint cannot fall back independently.
+struct SwitchReferenceKernels {
+    router: vulkan::ComputeKernel,
+    expert_forward: vulkan::ComputeKernel,
+    router_backward: vulkan::ComputeKernel,
+    row_dot: vulkan::ComputeKernel,
+    expert_input_grad: vulkan::ComputeKernel,
+    router_weight_grad: vulkan::ComputeKernel,
+}
+
+impl SwitchReferenceKernels {
+    fn new(device: &VulkanDevice) -> Result<Self> {
+        Ok(Self {
+            router: vulkan::ComputeKernel::new(
+                device,
+                include_bytes!("../shaders/android_seq2seq_switch_moe_router.spv"),
+                3,
+                std::mem::size_of::<MoeRouterTopKPush>() as u32,
+            )?,
+            expert_forward: vulkan::ComputeKernel::new(
+                device,
+                include_bytes!("../shaders/android_seq2seq_switch_moe_expert_forward.spv"),
+                4,
+                std::mem::size_of::<MoeExpertForwardPush>() as u32,
+            )?,
+            router_backward: vulkan::ComputeKernel::new(
+                device,
+                include_bytes!("../shaders/android_seq2seq_switch_moe_router_backward.spv"),
+                4,
+                std::mem::size_of::<MoeRouterBackwardPush>() as u32,
+            )?,
+            row_dot: vulkan::ComputeKernel::new(
+                device,
+                include_bytes!("../shaders/android_seq2seq_switch_moe_row_dot.spv"),
+                3,
+                std::mem::size_of::<MoeExpertPush>() as u32,
+            )?,
+            expert_input_grad: vulkan::ComputeKernel::new(
+                device,
+                include_bytes!("../shaders/android_seq2seq_switch_moe_expert_input_grad.spv"),
+                4,
+                std::mem::size_of::<MoeExpertForwardPush>() as u32,
+            )?,
+            router_weight_grad: vulkan::ComputeKernel::new(
+                device,
+                include_bytes!("../shaders/android_seq2seq_switch_moe_router_weight_grad.spv"),
+                3,
+                std::mem::size_of::<LinearPush>() as u32,
+            )?,
+        })
+    }
+}
+
+/// Binding counts shared by the attention and RoPE kernels. These are fixed
+/// descriptor layouts, not per-shader values: every attention forward module
+/// binds the same eleven resources, every attention backward module binds the
+/// same fifteen (the backward push carries the owned key-range block), and
+/// every RoPE module binds five.
+const ATTENTION_FORWARD_BINDINGS: usize = 11;
+const ATTENTION_BACKWARD_BINDINGS: usize = 15;
+const ROPE_KERNEL_BINDINGS: usize = 5;
+
+/// Build an attention-forward kernel with the shared descriptor and
+/// push-constant layout.
+fn attention_forward_kernel(
+    device: &VulkanDevice,
+    spv: &'static [u8],
+) -> Result<vulkan::ComputeKernel> {
+    vulkan::ComputeKernel::new(
+        device,
+        spv,
+        ATTENTION_FORWARD_BINDINGS,
+        std::mem::size_of::<AttentionPush>() as u32,
+    )
+}
+
+/// Build an attention-backward kernel. The backward push block carries the
+/// key-range block the submission owns, so the push range is wider than the
+/// forward one.
+fn attention_backward_kernel(
+    device: &VulkanDevice,
+    spv: &'static [u8],
+) -> Result<vulkan::ComputeKernel> {
+    vulkan::ComputeKernel::new(
+        device,
+        spv,
+        ATTENTION_BACKWARD_BINDINGS,
+        std::mem::size_of::<AttentionBackwardPush>() as u32,
+    )
+}
+
+/// Build a RoPE kernel with the shared descriptor and push-constant layout.
+fn rope_kernel(device: &VulkanDevice, spv: &'static [u8]) -> Result<vulkan::ComputeKernel> {
+    vulkan::ComputeKernel::new(
+        device,
+        spv,
+        ROPE_KERNEL_BINDINGS,
+        std::mem::size_of::<RopePush>() as u32,
+    )
+}
+
 struct TransformerKernels {
     /// Attention-backward work this adapter's watchdog tolerates, derived from its
     /// vendor and shared-memory class at construction. `None` means no boundary has
@@ -28437,10 +29889,62 @@ struct TransformerKernels {
     /// Geometry-gated vendor slot: the shared transformer matmul runs at every
     /// row count (prefill and single-row cached decode), so the module is
     /// chosen per dispatch rather than at construction.
+    #[cfg(target_os = "android")]
+    android_linear: Option<vulkan::ComputeKernel>,
+    #[cfg(target_os = "android")]
+    android_bias: Option<vulkan::ComputeKernel>,
+    #[cfg(target_os = "android")]
+    android_serial_bias: Option<vulkan::ComputeKernel>,
+    #[cfg(target_os = "android")]
+    android_bias_projection_only: bool,
+    #[cfg(target_os = "android")]
+    android_rms64: Option<vulkan::ComputeKernel>,
+    /// True only for the projected-training AVX2 oracle contract; scopes the
+    /// Android narrow-output Lane4 micro-kernel reroute to projected profiles.
+    android_avx2_oracle: bool,
+    /// Authoritative owner of the linear input-gradient kernel slot: installed
+    /// kernel identity, arithmetic policy, exact-oracle requirement, available
+    /// optimized alternative, qualified geometry and selection policy. Every
+    /// installation site sets the kernel and this record together.
+    linear_input_grad_owner: LinearInputGradKernelOwner,
+    // Portable shared-image MHA and its materialized eager autograd joins.
+    android_image_rotary: bool,
+    android_seq2seq_attention: bool,
+    android_seq2seq_eager_attention: Option<vulkan::ComputeKernel>,
+    android_seq2seq_eager_attention_backward: Option<vulkan::ComputeKernel>,
+    /// Android shared seq2seq Switch reference arithmetic policy. Installed
+    /// only by the bounded Switch joint-image composition: router classifier
+    /// lane4, SLEEF router softmax forward/backward, routed-row expert
+    /// topology, and the CPU reference routing-weight dot reduction.
+    switch_reference: Option<SwitchReferenceKernels>,
+    #[cfg(target_os = "android")]
+    android_attention: Option<vulkan::ComputeKernel>,
+    #[cfg(target_os = "android")]
+    android_avx2_short_attention: Option<vulkan::ComputeKernel>,
+    #[cfg(target_os = "android")]
+    android_avx2_short_attention_serial_value: Option<vulkan::ComputeKernel>,
+    #[cfg(target_os = "android")]
+    android_avx2_short_attention_backward: Option<vulkan::ComputeKernel>,
+    #[cfg(target_os = "android")]
+    android_avx2_exact_attention_forward: Option<vulkan::ComputeKernel>,
+    #[cfg(target_os = "android")]
+    android_avx2_exact_attention_backward: Option<vulkan::ComputeKernel>,
+    android_phi3_gate_up_input_grad: Option<vulkan::ComputeKernel>,
+    /// MiniMax-M2 fused gate_up expert gradients on Android AVX2 oracle clones.
+    android_moe_gate_up_input_grad: Option<vulkan::ComputeKernel>,
+    android_moe_serial_weight_grad: Option<vulkan::ComputeKernel>,
+    /// MiniMax-M2 selected-sigmoid normalized router backward.
+    android_moe_router_backward_sigmoid: Option<vulkan::ComputeKernel>,
+    /// MiniMax-M2 ATen cascade-sum routing-weight dot (16-wide rows).
+    android_moe_row_dot: Option<vulkan::ComputeKernel>,
+    android_phi_attention_forward: Option<vulkan::ComputeKernel>,
+    android_phi_attention_backward: Option<vulkan::ComputeKernel>,
+    android_phi_narrow_bias: Option<vulkan::ComputeKernel>,
     linear_forward: vendor::VendorMatmulKernel,
     linear_forward_lane2: vulkan::ComputeKernel,
     linear_forward_lane4: vulkan::ComputeKernel,
     linear_bias_forward_lane2: vulkan::ComputeKernel,
+    linear_bias_forward_lane4: vulkan::ComputeKernel,
     lora_a_forward: vulkan::ComputeKernel,
     lora_a_forward_lane8_muladd: vulkan::ComputeKernel,
     linear_bias_forward: vendor::VendorMatmulKernel,
@@ -28491,10 +29995,24 @@ struct TransformerKernels {
     rms_norm_input_grad_residual: vulkan::ComputeKernel,
     rms_norm_param_grad: vulkan::ComputeKernel,
     vector_add: vulkan::ComputeKernel,
+    vector_add_in_place: vulkan::ComputeKernel,
+    phi_policy: phi_execution_policy::PhiExecutionPolicy,
     adamw: vulkan::ComputeKernel,
     cpu_adamw: crate::cpu_adamw::CpuAdamW,
+    optimizer_inventory: Mutex<training_checkpoint::OptimizerInventory>,
     cpu_adamw_policy: Mutex<Option<crate::cpu_adamw::CpuAdamWHyperParams>>,
     attention_forward: vulkan::ComputeKernel,
+    /// Typed attention-forward policy resolved once when this kernel set was
+    /// built; every dispatch in the graph reads it instead of global state.
+    attention_forward_policy: AttentionForwardPolicy,
+    /// Typed forward-projection policy resolved once when this kernel set was
+    /// built. Compiled only for diagnostics builds: production has no
+    /// experimental projection route and keeps its original dispatch path.
+    #[cfg(feature = "diagnostics")]
+    projection_forward_policy: ProjectionForwardPolicy,
+    /// Diagnostic-only 32x32 register-blocked forward projection module.
+    #[cfg(feature = "diagnostics")]
+    linear_forward_blocked32x32: Option<vulkan::ComputeKernel>,
     /// The promoted RDNA3 wave64 row-packed forward, or `None`.
     ///
     /// Optional by construction and never a prerequisite for anything: a
@@ -28535,8 +30053,21 @@ struct TransformerKernels {
     cross_entropy: vulkan::ComputeKernel,
     falcon_cross_entropy: vulkan::ComputeKernel,
     falcon_cross_entropy_lanes16: vulkan::ComputeKernel,
+    /// Android workgroup-parallel cross-entropy for large-vocabulary geometry.
+    /// Created only when `android_parallel_cross_entropy` admits the geometry,
+    /// so bounded qualification profiles never pay for these pipelines.
+    #[cfg(target_os = "android")]
+    cross_entropy_parallel: Option<vulkan::ComputeKernel>,
+    #[cfg(target_os = "android")]
+    falcon_cross_entropy_parallel: Option<vulkan::ComputeKernel>,
+    #[cfg(target_os = "android")]
+    falcon_cross_entropy_parallel_lanes16: Option<vulkan::ComputeKernel>,
     gelu_tanh_forward: vulkan::ComputeKernel,
     gelu_tanh_backward: vulkan::ComputeKernel,
+    /// True when the shared image-text GPT-2 composition replaced the tanh
+    /// backward slot with a dedicated branch-ordered NewGELU kernel.
+    gelu_new_backward_in_tanh_slot: bool,
+    gelu_new_backward: vulkan::ComputeKernel,
     gelu_erf_forward: vulkan::ComputeKernel,
     gelu_erf_backward: vulkan::ComputeKernel,
     silu_forward: vulkan::ComputeKernel,
@@ -28575,7 +30106,12 @@ struct TransformerKernels {
     dsa_index_scores: vulkan::ComputeKernel,
     dsa_topk_mask: vulkan::ComputeKernel,
     minimax_m3_index_scores: vulkan::ComputeKernel,
-    minimax_m3_block_mask: vulkan::ComputeKernel,
+    /// Fused single-pass block mask. `None` when the adapter refuses the
+    /// module; `minimax_m3_block_scores` and `minimax_m3_block_select` then
+    /// carry the portable two-pass selector.
+    minimax_m3_block_mask: Option<vulkan::ComputeKernel>,
+    minimax_m3_block_scores: Option<vulkan::ComputeKernel>,
+    minimax_m3_block_select: Option<vulkan::ComputeKernel>,
     qwen4_qsa_mask: vulkan::ComputeKernel,
     qwen4_stream_mean: vulkan::ComputeKernel,
     qwen4_stream_mean_backward: vulkan::ComputeKernel,
@@ -28614,12 +30150,18 @@ struct TransformerKernels {
     scaled_add: vulkan::ComputeKernel,
     lora_scaled_add: vulkan::ComputeKernel,
     scale_copy: vulkan::ComputeKernel,
+    #[cfg(target_os = "android")]
+    android_softcap_divide: Option<vulkan::ComputeKernel>,
+    #[cfg(target_os = "android")]
+    android_silu_backward_exact: Option<vulkan::ComputeKernel>,
     row_scale: vulkan::ComputeKernel,
     dora_scale: vulkan::ComputeKernel,
     dora_forward: vulkan::ComputeKernel,
     dora_grad_scale: vulkan::ComputeKernel,
     dora_magnitude_grad: vulkan::ComputeKernel,
     moe_router_topk: vulkan::ComputeKernel,
+    #[cfg(target_os = "android")]
+    avx2_pair_router: Option<vulkan::ComputeKernel>,
     moe_hash_router: vulkan::ComputeKernel,
     group_slice: vulkan::ComputeKernel,
     group_scatter: vulkan::ComputeKernel,
@@ -28661,6 +30203,59 @@ struct TransformerKernels {
 }
 
 impl TransformerKernels {
+    // The projected CPU graph divides logits and the matching tanh input
+    // adjoint by the cap. Pre-rounding its reciprocal changes FP32 words.
+    fn softcap_input(&self, multiplier: f32, cap: f32) -> (&vulkan::ComputeKernel, f32) {
+        #[cfg(target_os = "android")]
+        if multiplier == 1.0 {
+            if let Some(kernel) = self.android_softcap_divide.as_ref() {
+                return (kernel, cap);
+            }
+        }
+        (&self.scale_copy, multiplier / cap)
+    }
+
+    fn mlp_silu_backward(&self, len: usize) -> &vulkan::ComputeKernel {
+        #[cfg(target_os = "android")]
+        if len > 1024 {
+            if let Some(kernel) = self.android_silu_backward_exact.as_ref() {
+                return kernel;
+            }
+        }
+        &self.silu_backward
+    }
+
+    fn android_moe_fused_gate_up(
+        &self,
+    ) -> Option<(&vulkan::ComputeKernel, &vulkan::ComputeKernel)> {
+        self.android_moe_serial_weight_grad
+            .as_ref()
+            .zip(self.android_moe_gate_up_input_grad.as_ref())
+    }
+
+    fn android_moe_router_backward_for(
+        &self,
+        score_function: VulkanMoeRouterScoreFunction,
+        normalize_top_k: bool,
+        top_k: usize,
+        routed_scaling_factor: f32,
+        router_logit_softcapping: f32,
+        router_group_count: usize,
+        router_topk_group: usize,
+    ) -> Option<&vulkan::ComputeKernel> {
+        reference_policy::minimax_m2_router_backward_supported(
+            score_function,
+            normalize_top_k,
+            top_k,
+            routed_scaling_factor,
+            router_logit_softcapping,
+            router_group_count,
+            router_topk_group,
+        )
+        .then_some(self.android_moe_router_backward_sigmoid.as_ref())
+        .flatten()
+    }
+
     fn install_rdna3_avx512_eager(&mut self, device: &VulkanDevice) -> Result<()> {
         if !vendor::rdna3_avx512_variants(device, aten_vector_width()) {
             return Ok(());
@@ -28685,17 +30280,13 @@ impl TransformerKernels {
         if !vendor::rdna3_avx512_variants(device, aten_vector_width()) {
             return Ok(());
         }
-        self.rope_forward = vulkan::ComputeKernel::new(
+        self.rope_forward = rope_kernel(
             device,
             include_bytes!("../shaders/image_text_rope_forward_avx512_amd_rdna3.spv"),
-            5,
-            std::mem::size_of::<RopePush>() as u32,
         )?;
-        self.rope_backward = vulkan::ComputeKernel::new(
+        self.rope_backward = rope_kernel(
             device,
             include_bytes!("../shaders/image_text_rope_backward_avx512_amd_rdna3.spv"),
-            5,
-            std::mem::size_of::<RopePush>() as u32,
         )?;
         Ok(())
     }
@@ -28784,10 +30375,38 @@ impl TransformerKernels {
         }
     }
 
+    /// Android workgroup-parallel counterpart of `falcon_cross_entropy` for
+    /// the admitted large-vocabulary geometry.  The lane count still follows
+    /// the host ATen vector width, exactly like the sequential selector; an
+    /// uncreated parallel module keeps the sequential kernel.
+    #[cfg(target_os = "android")]
+    fn parallel_falcon_cross_entropy(&self) -> Option<&vulkan::ComputeKernel> {
+        if self.rdna3_avx512_cross_entropy.is_some() {
+            return None;
+        }
+        if aten_vector_width() >= 16 {
+            self.falcon_cross_entropy_parallel_lanes16.as_ref()
+        } else {
+            self.falcon_cross_entropy_parallel.as_ref()
+        }
+    }
+
     /// Narrow-output (`output_dim == 8`) GEMM module at the host's ATen vector
     /// shape.  Both modules are always constructed; only the dispatched one
     /// changes, so each host stays byte-identical to its own oracle.
     fn narrow_output_forward(&self) -> &vulkan::ComputeKernel {
+        // The bounded Android profiles target the pinned AVX2 CPU oracle, whose
+        // narrow-output (N <= 8) GEMM materializes FP32 products in four
+        // interleaved lanes and reduces them in balanced pairs.  The host-free
+        // capability probe reports the non-x86 device (width 8), so select the
+        // verified four-lane topology explicitly on Android; the desktop path
+        // keeps its host-derived selector.
+        if reference_policy::android_narrow_output_uses_lane2(
+            cfg!(target_os = "android"),
+            self.android_avx2_oracle,
+        ) {
+            return &self.linear_forward_lane2;
+        }
         match narrow_gemm_plan(aten_vector_width()) {
             NarrowGemmPlan::Lane4 => &self.linear_forward_lane4,
             NarrowGemmPlan::Lane2 => &self.linear_forward_lane2,
@@ -28848,7 +30467,31 @@ impl TransformerKernels {
         Self::new_with_layer_norm(device, LAYER_NORM_FORWARD_SPV)
     }
 
+    #[cfg(any(test, feature = "diagnostics"))]
+    pub(crate) fn new_with_attention_policy(
+        device: &VulkanDevice,
+        attention_forward_policy: AttentionForwardPolicy,
+    ) -> Result<Self> {
+        Self::new_with_layer_norm_and_attention_policy(
+            device,
+            LAYER_NORM_FORWARD_SPV,
+            attention_forward_policy,
+        )
+    }
+
     fn new_with_layer_norm(device: &VulkanDevice, layer_norm_spv: &[u8]) -> Result<Self> {
+        Self::new_with_layer_norm_and_attention_policy(
+            device,
+            layer_norm_spv,
+            resolved_attention_forward_policy(),
+        )
+    }
+
+    fn new_with_layer_norm_and_attention_policy(
+        device: &VulkanDevice,
+        layer_norm_spv: &[u8],
+        attention_forward_policy: AttentionForwardPolicy,
+    ) -> Result<Self> {
         let wmma_mode = WmmaMode::from_env()?;
         if wmma_mode.requested() {
             let capabilities = device.wmma_capabilities();
@@ -28859,12 +30502,62 @@ impl TransformerKernels {
                 capabilities.diagnostics()
             );
         }
+        let sigmoid_gate = crate::platform_shaders::platform_sigmoid_gate_shaders();
         Ok(Self {
+            attention_forward_policy,
+            #[cfg(feature = "diagnostics")]
+            projection_forward_policy: resolved_projection_forward_policy(),
+            #[cfg(feature = "diagnostics")]
+            linear_forward_blocked32x32: projection_forward_blocked32x32_kernel(device),
             attention_backward_work_budget: vendor::attention_backward_work_budget(device),
             wmma_mode,
             wmma_linears: Mutex::new(HashMap::new()),
             wmma_epoch: Arc::new(std::sync::atomic::AtomicU64::new(1)),
             loss_scaler: Mutex::new(None),
+            #[cfg(target_os = "android")]
+            android_bias: None,
+            #[cfg(target_os = "android")]
+            android_serial_bias: None,
+            #[cfg(target_os = "android")]
+            android_bias_projection_only: false,
+            android_image_rotary: false,
+            android_seq2seq_attention: false,
+            android_seq2seq_eager_attention: None,
+            android_seq2seq_eager_attention_backward: None,
+            switch_reference: None,
+            android_avx2_oracle: {
+                #[cfg(target_os = "android")]
+                { device.android_avx2_oracle() }
+                #[cfg(not(target_os = "android"))]
+                { false }
+            },
+            linear_input_grad_owner: LinearInputGradKernelOwner::generic(),
+            #[cfg(target_os = "android")]
+            android_rms64: None,
+            #[cfg(target_os = "android")]
+            android_attention: None,
+            #[cfg(target_os = "android")]
+            android_avx2_short_attention: None,
+            #[cfg(target_os = "android")]
+            android_avx2_short_attention_serial_value: None,
+            #[cfg(target_os = "android")]
+            android_avx2_short_attention_backward: None,
+            #[cfg(target_os = "android")]
+            android_avx2_exact_attention_forward: None,
+            #[cfg(target_os = "android")]
+            android_avx2_exact_attention_backward: None,
+            android_phi3_gate_up_input_grad: None,
+            android_moe_gate_up_input_grad: None,
+            android_moe_serial_weight_grad: None,
+            android_moe_router_backward_sigmoid: None,
+            android_moe_row_dot: None,
+            android_phi_attention_forward: None,
+            android_phi_attention_backward: None,
+            android_phi_narrow_bias: None,
+            #[cfg(target_os = "android")]
+            android_linear: if device.android_vector_math() {
+                Some(vulkan::ComputeKernel::new(device, include_bytes!("../shaders/android_linear.spv"), 3, 12)?)
+            } else { None },
             linear_forward: vendor::VendorMatmulKernel::new(
                 device,
                 vendor::VendorKernelFamily::LinearForward,
@@ -28884,6 +30577,12 @@ impl TransformerKernels {
             linear_bias_forward_lane2: vulkan::ComputeKernel::new(
                 device,
                 LINEAR_BIAS_FORWARD_LANE2_SPV,
+                4,
+                12,
+            )?,
+            linear_bias_forward_lane4: vulkan::ComputeKernel::new(
+                device,
+                LINEAR_BIAS_FORWARD_LANE4_SPV,
                 4,
                 12,
             )?,
@@ -29004,15 +30703,18 @@ impl TransformerKernels {
                 12,
             )?,
             vector_add: vulkan::ComputeKernel::new(device, VECTOR_ADD_SPV, 3, 4)?,
+            vector_add_in_place: vulkan::ComputeKernel::new(
+                device,
+                VECTOR_ADD_IN_PLACE_SPV,
+                2,
+                4,
+            )?,
+            phi_policy: phi_execution_policy::PhiExecutionPolicy::disabled(),
             adamw: vendor::adamw_kernel(device)?,
             cpu_adamw: crate::cpu_adamw::CpuAdamW::new(device)?,
+            optimizer_inventory: Mutex::new(Default::default()),
             cpu_adamw_policy: Mutex::new(None),
-            attention_forward: vulkan::ComputeKernel::new(
-                device,
-                ATTENTION_FORWARD_SPV,
-                11,
-                std::mem::size_of::<AttentionPush>() as u32,
-            )?,
+            attention_forward: attention_forward_kernel(device, ATTENTION_FORWARD_SPV)?,
             rdna3_row_packed_attention: rdna3_row_packed_attention_kernel(device),
             rdna3_short_attention: None,
             rdna3_short_attention_backward: None,
@@ -29026,14 +30728,7 @@ impl TransformerKernels {
             rdna3_scratchreuse_attention_backward_query: std::cell::OnceCell::new(),
             rdna3_avx512_gpt2: None,
             rdna3_avx512_cross_entropy: None,
-            attention_backward: vulkan::ComputeKernel::new(
-                device,
-                ATTENTION_BACKWARD_SPV,
-                15,
-                // The backward push block carries the key-range block the submission
-                // owns, so its range is two words wider than the forward one.
-                std::mem::size_of::<AttentionBackwardPush>() as u32,
-            )?,
+            attention_backward: attention_backward_kernel(device, ATTENTION_BACKWARD_SPV)?,
             alibi_positions: vulkan::ComputeKernel::new(device, ALIBI_POSITIONS_SPV, 2, 8)?,
             position_add: vulkan::ComputeKernel::new(
                 device,
@@ -29086,8 +30781,16 @@ impl TransformerKernels {
                 5,
                 8,
             )?,
+            #[cfg(target_os = "android")]
+            cross_entropy_parallel: None,
+            #[cfg(target_os = "android")]
+            falcon_cross_entropy_parallel: None,
+            #[cfg(target_os = "android")]
+            falcon_cross_entropy_parallel_lanes16: None,
             gelu_tanh_forward: vulkan::ComputeKernel::new(device, GELU_TANH_FORWARD_SPV, 2, 4)?,
             gelu_tanh_backward: vulkan::ComputeKernel::new(device, GELU_TANH_BACKWARD_SPV, 3, 4)?,
+            gelu_new_backward_in_tanh_slot: false,
+            gelu_new_backward: vulkan::ComputeKernel::new(device, GELU_NEW_BACKWARD_SPV, 3, 4)?,
             gelu_erf_forward: vulkan::ComputeKernel::new(device, GELU_ERF_FORWARD_SPV, 2, 4)?,
             gelu_erf_backward: vulkan::ComputeKernel::new(device, GELU_ERF_BACKWARD_SPV, 3, 4)?,
             silu_forward: vendor::silu_forward_kernel(device)?,
@@ -29101,7 +30804,7 @@ impl TransformerKernels {
             } else {
                 None
             },
-            silu_backward: vendor::silu_backward_kernel(device)?,
+            silu_backward: crate::platform_shaders::silu_backward_kernel(device)?,
             situ_forward: vulkan::ComputeKernel::new(
                 device,
                 SITU_FORWARD_SPV,
@@ -29144,17 +30847,22 @@ impl TransformerKernels {
                 3,
                 std::mem::size_of::<KimiAttnResPush>() as u32,
             )?,
-            sigmoid_forward: vulkan::ComputeKernel::new(device, SIGMOID_FORWARD_SPV, 2, 4)?,
-            sigmoid_backward: vulkan::ComputeKernel::new(device, SIGMOID_BACKWARD_SPV, 3, 4)?,
+            sigmoid_forward: vulkan::ComputeKernel::new(device, sigmoid_gate.sigmoid_forward, 2, 4)?,
+            sigmoid_backward: vulkan::ComputeKernel::new(
+                device,
+                sigmoid_gate.sigmoid_backward,
+                3,
+                4,
+            )?,
             attention_gate_forward: vulkan::ComputeKernel::new(
                 device,
-                ATTENTION_GATE_FORWARD_SPV,
+                sigmoid_gate.attention_gate_forward,
                 4,
                 std::mem::size_of::<AttentionGatePush>() as u32,
             )?,
             attention_gate_backward: vulkan::ComputeKernel::new(
                 device,
-                ATTENTION_GATE_BACKWARD_SPV,
+                sigmoid_gate.attention_gate_backward,
                 5,
                 std::mem::size_of::<AttentionGatePush>() as u32,
             )?,
@@ -29235,12 +30943,36 @@ impl TransformerKernels {
                 4,
                 std::mem::size_of::<DsaIndexScoresPush>() as u32,
             )?,
-            minimax_m3_block_mask: vulkan::ComputeKernel::new(
-                device,
-                MINIMAX_M3_BLOCK_MASK_SPV,
-                3,
-                std::mem::size_of::<MiniMaxM3BlockMaskPush>() as u32,
-            )?,
+            minimax_m3_block_mask: if minimax_m3_fused_block_mask_admitted(device) {
+                Some(vulkan::ComputeKernel::new(
+                    device,
+                    MINIMAX_M3_BLOCK_MASK_SPV,
+                    3,
+                    std::mem::size_of::<MiniMaxM3BlockMaskPush>() as u32,
+                )?)
+            } else {
+                None
+            },
+            minimax_m3_block_scores: if minimax_m3_fused_block_mask_admitted(device) {
+                None
+            } else {
+                Some(vulkan::ComputeKernel::new(
+                    device,
+                    MINIMAX_M3_BLOCK_SCORES_SPV,
+                    2,
+                    std::mem::size_of::<MiniMaxM3BlockMaskPush>() as u32,
+                )?)
+            },
+            minimax_m3_block_select: if minimax_m3_fused_block_mask_admitted(device) {
+                None
+            } else {
+                Some(vulkan::ComputeKernel::new(
+                    device,
+                    MINIMAX_M3_BLOCK_SELECT_SPV,
+                    2,
+                    std::mem::size_of::<MiniMaxM3BlockMaskPush>() as u32,
+                )?)
+            },
             qwen4_qsa_mask: vulkan::ComputeKernel::new(
                 device,
                 if vulkan::is_intel_gen9_pci_id(device.vendor_id(), device.device_id())
@@ -29451,6 +31183,10 @@ impl TransformerKernels {
             scaled_add: vulkan::ComputeKernel::new(device, SCALED_ADD_SPV, 3, 8)?,
             lora_scaled_add: vulkan::ComputeKernel::new(device, LORA_SCALED_ADD_SPV, 3, 8)?,
             scale_copy: vulkan::ComputeKernel::new(device, SCALE_COPY_SPV, 2, 8)?,
+            #[cfg(target_os = "android")]
+            android_softcap_divide: None,
+            #[cfg(target_os = "android")]
+            android_silu_backward_exact: None,
             row_scale: vulkan::ComputeKernel::new(device, ROW_SCALE_SPV, 3, 8)?,
             dora_scale: vulkan::ComputeKernel::new(
                 device,
@@ -29476,6 +31212,8 @@ impl TransformerKernels {
                 6,
                 std::mem::size_of::<DoraForwardPush>() as u32,
             )?,
+            #[cfg(target_os = "android")]
+            avx2_pair_router: None,
             moe_router_topk: vulkan::ComputeKernel::new(
                 device,
                 MOE_ROUTER_TOPK_SPV,
@@ -29672,18 +31410,8 @@ impl TransformerKernels {
                 4,
                 std::mem::size_of::<DeepseekV4MhcPush>() as u32,
             )?,
-            rope_forward: vulkan::ComputeKernel::new(
-                device,
-                ROPE_FORWARD_SPV,
-                5,
-                std::mem::size_of::<RopePush>() as u32,
-            )?,
-            rope_backward: vulkan::ComputeKernel::new(
-                device,
-                ROPE_BACKWARD_SPV,
-                5,
-                std::mem::size_of::<RopePush>() as u32,
-            )?,
+            rope_forward: rope_kernel(device, ROPE_FORWARD_SPV)?,
+            rope_backward: rope_kernel(device, ROPE_BACKWARD_SPV)?,
             dropout: CanonicalDropoutVulkanOp::new(device.clone())?,
         })
     }
@@ -29692,6 +31420,9 @@ impl TransformerKernels {
 #[derive(Clone)]
 struct TrainableParameter {
     device: VulkanDevice,
+    /// Stable logical identity used by debug continuity measurements. Clones
+    /// share the identity with the base allocation; PEFT forks get a new one.
+    logical_id: u64,
     values: GpuBuffer,
     grad: Option<GpuBuffer>,
     exp_avg: Option<GpuBuffer>,
@@ -30680,6 +32411,39 @@ fn package_tensor_equals(
     Ok(true)
 }
 
+/// Download a list of transformer parameters with one device-to-host
+/// submission when they are resident. Streamed parameters keep their existing
+/// bounded materialization path; the returned values stay in request order.
+pub(super) fn read_parameter_values_batched(
+    parameters: &[&TrainableParameter],
+) -> Result<Vec<Vec<f32>>> {
+    let mut resident_items = Vec::with_capacity(parameters.len());
+    let mut resident_indices = Vec::with_capacity(parameters.len());
+    for (index, parameter) in parameters.iter().enumerate() {
+        if let Some((buffer, len)) = parameter.batch_read_item() {
+            resident_indices.push(index);
+            resident_items.push((buffer, len));
+        }
+    }
+    let resident_values = if resident_items.is_empty() {
+        Vec::new()
+    } else {
+        GpuBuffer::read_many_f32(&resident_items)?
+    };
+    let mut out = vec![Vec::new(); parameters.len()];
+    for (index, values) in resident_indices.into_iter().zip(resident_values) {
+        out[index] = values;
+    }
+    for (index, parameter) in parameters.iter().enumerate() {
+        if parameter.tiered_source().is_some() {
+            out[index] = parameter.read()?;
+        }
+    }
+    Ok(out)
+}
+
+static NEXT_LOGICAL_PARAMETER_ID: AtomicU64 = AtomicU64::new(1);
+
 impl TrainableParameter {
     fn from_tiered_source(device: &VulkanDevice, tiered: Arc<TieredLmHead>) -> Result<Self> {
         let len = tiered
@@ -30688,6 +32452,7 @@ impl TrainableParameter {
             .context("streamed parameter size overflow")?;
         Ok(Self {
             device: device.clone(),
+            logical_id: NEXT_LOGICAL_PARAMETER_ID.fetch_add(1, Ordering::Relaxed),
             values: GpuBuffer::zeros_f32(device, 1)?,
             grad: None,
             exp_avg: None,
@@ -30704,13 +32469,35 @@ impl TrainableParameter {
         if values.is_empty() || values.iter().any(|v| !v.is_finite()) {
             bail!("Transformer parameter must contain finite values");
         }
+        let len = values.len();
+        let values_buffer = GpuBuffer::from_f32(device, values)?;
+        // An inference-only graph never records backward or optimizer work, so
+        // eager gradient and AdamW moment buffers would be dead weight (three
+        // extra weight-sized allocations). Training-capable handles keep the
+        // established eager initialization and deterministic allocation phases;
+        // inference-only graphs allocate nothing until a training API explicitly
+        // asks for state (which such a graph rejects).
+        let (grad, exp_avg, exp_avg_sq) = if device.forward_only() {
+            (None, None, None)
+        } else {
+            // Parameter creation allocates the deterministic AdamW state; keep
+            // that initialization visible inside the enclosing graph-open or
+            // adapter-attach phase instead of hiding it in buffer requests.
+            let _phase = crate::profile::PhaseGuard::enter("optimizer.init");
+            (
+                Some(GpuBuffer::zeros_f32(device, len)?),
+                Some(GpuBuffer::zeros_f32(device, len)?),
+                Some(GpuBuffer::zeros_f32(device, len)?),
+            )
+        };
         Ok(Self {
             device: device.clone(),
-            values: GpuBuffer::from_f32(device, values)?,
-            grad: Some(GpuBuffer::zeros_f32(device, values.len())?),
-            exp_avg: Some(GpuBuffer::zeros_f32(device, values.len())?),
-            exp_avg_sq: Some(GpuBuffer::zeros_f32(device, values.len())?),
-            len: values.len(),
+            logical_id: NEXT_LOGICAL_PARAMETER_ID.fetch_add(1, Ordering::Relaxed),
+            values: values_buffer,
+            grad,
+            exp_avg,
+            exp_avg_sq,
+            len,
             decay,
             grad_accumulate: None,
             step_owner: true,
@@ -30744,7 +32531,20 @@ impl TrainableParameter {
         self.tiered.as_ref()
     }
 
+    fn batch_read_item(&self) -> Option<(&GpuBuffer, usize)> {
+        if self.tiered.is_some() {
+            None
+        } else {
+            Some((&self.values, self.len))
+        }
+    }
+
     fn ensure_training_state(&mut self) -> Result<()> {
+        if self.device.forward_only() {
+            bail!(
+                "inference-only Vulkan graph cannot allocate transformer training state; open a training-capable graph instead"
+            );
+        }
         if let Some(tiered) = self.tiered.as_ref() {
             bail!(
                 "streamed parameter {} cannot gain training state; load it resident to train it",
@@ -30760,6 +32560,7 @@ impl TrainableParameter {
             (false, false, false) | (true, false, false) => {}
             _ => bail!("Transformer parameter has a partially allocated training state"),
         }
+        let _phase = crate::profile::PhaseGuard::enter("optimizer.init");
         if self.grad.is_none() {
             self.grad = Some(GpuBuffer::zeros_f32(&self.device, self.len)?);
         }
@@ -30854,9 +32655,26 @@ impl TrainableParameter {
         if !self.step_owner {
             return Ok(());
         }
+        kernels.register_adamw(self, step)?;
         if kernels.amp_queue(self)? {
             return Ok(());
         }
+        self.record_step_class(commands, kernels, step, hyper, self.decay)
+    }
+
+    /// Apply one AdamW step with an explicit decay class.
+    ///
+    /// `record_step` passes this parameter's own class. A packed parameter
+    /// whose slices differ passes the class of one slice, so the class is an
+    /// argument instead of a field read.
+    fn record_step_class(
+        &self,
+        commands: &mut vulkan::ComputeBatch,
+        kernels: &TransformerKernels,
+        step: u32,
+        hyper: AdamWHyperParams,
+        decay: bool,
+    ) -> Result<()> {
         let grad = self.grad_buffer()?;
         let exp_avg = self
             .exp_avg
@@ -30871,7 +32689,18 @@ impl TrainableParameter {
             .lock()
             .map_err(|_| anyhow!("CPU AdamW policy lock poisoned"))?
         {
-            return kernels.cpu_adamw.record_step(
+            #[cfg(debug_assertions)]
+            continuity::snapshot(
+                commands,
+                &self.device,
+                [&self.values, grad, exp_avg, exp_avg_sq],
+                self.logical_id,
+                0,
+                self.len,
+                step,
+                true,
+            )?;
+            kernels.cpu_adamw.record_step(
                 commands,
                 &self.values,
                 grad,
@@ -30880,8 +32709,20 @@ impl TrainableParameter {
                 self.len,
                 step,
                 policy,
-                self.decay,
-            );
+                decay,
+            )?;
+            #[cfg(debug_assertions)]
+            continuity::snapshot(
+                commands,
+                &self.device,
+                [&self.values, grad, exp_avg, exp_avg_sq],
+                self.logical_id,
+                0,
+                self.len,
+                step,
+                false,
+            )?;
+            return Ok(());
         }
         let push = AdamWPush {
             len: self.len as u32,
@@ -30890,17 +32731,222 @@ impl TrainableParameter {
             beta1: hyper.beta1,
             beta2: hyper.beta2,
             eps: hyper.eps,
-            weight_decay: if self.decay { hyper.weight_decay } else { 0.0 },
+            weight_decay: if decay { hyper.weight_decay } else { 0.0 },
         };
+        #[cfg(debug_assertions)]
+        continuity::snapshot(
+            commands,
+            &self.device,
+            [&self.values, grad, exp_avg, exp_avg_sq],
+            self.logical_id,
+            0,
+            self.len,
+            step,
+            true,
+        )?;
         kernels.adamw.record_dispatch(
             commands,
             &[&self.values, grad, exp_avg, exp_avg_sq],
             bytemuck::bytes_of(&push),
             [div_ceil_u32(self.len, 256), 1, 1],
-        )
+        )?;
+        #[cfg(debug_assertions)]
+        continuity::snapshot(
+            commands,
+            &self.device,
+            [&self.values, grad, exp_avg, exp_avg_sq],
+            self.logical_id,
+            0,
+            self.len,
+            step,
+            false,
+        )?;
+        Ok(())
+    }
+
+    /// Apply one AdamW step per contiguous slice of a packed parameter.
+    ///
+    /// Falcon H1 packs one decaying `conv1d.weight` slice and five
+    /// non-decaying one-dimensional slices into one allocation, so the
+    /// reference policy (`ndim > 1` decays, `ndim <= 1` does not) cannot be
+    /// expressed by the parameter's single `decay` flag. `ranges` carries
+    /// `(offset, len, decay)` per slice and must tile `0..len` exactly, which
+    /// makes "every element receives exactly one update" a property of this
+    /// call rather than of its caller.
+    ///
+    /// The CPU AdamW policy and the mixed-precision queue hold one decay class
+    /// per parameter. A uniform plan uses them unchanged; a mixed plan is
+    /// refused instead of being silently flattened to one class.
+    fn record_step_ranges(
+        &self,
+        commands: &mut vulkan::ComputeBatch,
+        kernels: &TransformerKernels,
+        range_kernel: &vulkan::ComputeKernel,
+        step: u32,
+        hyper: AdamWHyperParams,
+        ranges: &[(usize, usize, bool)],
+    ) -> Result<()> {
+        if !self.step_owner {
+            return Ok(());
+        }
+        if self.len > u32::MAX as usize {
+            bail!("AdamW slice plan exceeds the 32-bit element space");
+        }
+        let mut cursor = 0usize;
+        for &(offset, len, _) in ranges {
+            if len == 0 {
+                bail!("AdamW slice must contain at least one element");
+            }
+            if offset != cursor {
+                bail!("AdamW slice at {offset} is not contiguous with the previous end {cursor}");
+            }
+            cursor = offset.checked_add(len).context("AdamW slice end overflow")?;
+            if cursor > self.len {
+                bail!("AdamW slice ends at {cursor} beyond {} elements", self.len);
+            }
+        }
+        if ranges.is_empty() || cursor != self.len {
+            bail!("AdamW slices cover {cursor} of {} elements", self.len);
+        }
+        let uniform = ranges
+            .iter()
+            .all(|&(_, _, decay)| decay == ranges[0].2)
+            .then_some(ranges[0].2);
+        let policy = *kernels
+            .cpu_adamw_policy
+            .lock()
+            .map_err(|_| anyhow!("CPU AdamW policy lock poisoned"))?;
+        let amp_active = kernels
+            .loss_scaler
+            .lock()
+            .map_err(|_| anyhow!("loss scaler lock poisoned"))?
+            .is_some();
+        if amp_active {
+            let Some(decay) = uniform else {
+                bail!(
+                    "packed per-slice weight decay requires the FP32 AdamW kernel; mixed precision carries one decay class per parameter"
+                );
+            };
+            if decay != self.decay {
+                bail!(
+                    "mixed precision would apply this parameter's whole-buffer decay class, which disagrees with the packed slice plan"
+                );
+            }
+            return self.record_step(commands, kernels, step, hyper);
+        }
+        kernels.register_adamw(self, step)?;
+        if let Some(policy) = policy {
+            if let Some(decay) = uniform {
+                return self.record_step_class(commands, kernels, step, hyper, decay);
+            }
+            let grad = self.grad_buffer()?;
+            let exp_avg = self
+                .exp_avg
+                .as_ref()
+                .context("Transformer parameter AdamW first-moment state is not allocated")?;
+            let exp_avg_sq = self
+                .exp_avg_sq
+                .as_ref()
+                .context("Transformer parameter AdamW second-moment state is not allocated")?;
+            for &(offset, len, decay) in ranges {
+                #[cfg(debug_assertions)]
+                continuity::snapshot(
+                    commands,
+                    &self.device,
+                    [&self.values, grad, exp_avg, exp_avg_sq],
+                    self.logical_id,
+                    offset,
+                    len,
+                    step,
+                    true,
+                )?;
+                kernels.cpu_adamw.record_step_offset(
+                    commands,
+                    &self.values,
+                    grad,
+                    exp_avg,
+                    exp_avg_sq,
+                    offset,
+                    len,
+                    step,
+                    policy,
+                    decay,
+                )?;
+                #[cfg(debug_assertions)]
+                continuity::snapshot(
+                    commands,
+                    &self.device,
+                    [&self.values, grad, exp_avg, exp_avg_sq],
+                    self.logical_id,
+                    offset,
+                    len,
+                    step,
+                    false,
+                )?;
+            }
+            return Ok(());
+        }
+        let grad = self.grad_buffer()?;
+        let exp_avg = self
+            .exp_avg
+            .as_ref()
+            .context("Transformer parameter AdamW first-moment state is not allocated")?;
+        let exp_avg_sq = self
+            .exp_avg_sq
+            .as_ref()
+            .context("Transformer parameter AdamW second-moment state is not allocated")?;
+        for &(offset, len, decay) in ranges {
+            let push = AdamWRangePush {
+                offset: offset as u32,
+                len: len as u32,
+                step,
+                lr: hyper.lr,
+                beta1: hyper.beta1,
+                beta2: hyper.beta2,
+                eps: hyper.eps,
+                weight_decay: if decay { hyper.weight_decay } else { 0.0 },
+            };
+            #[cfg(debug_assertions)]
+            continuity::snapshot(
+                commands,
+                &self.device,
+                [&self.values, grad, exp_avg, exp_avg_sq],
+                self.logical_id,
+                offset,
+                len,
+                step,
+                true,
+            )?;
+            range_kernel.record_dispatch(
+                commands,
+                &[&self.values, grad, exp_avg, exp_avg_sq],
+                bytemuck::bytes_of(&push),
+                [div_ceil_u32(len, 256), 1, 1],
+            )?;
+            #[cfg(debug_assertions)]
+            continuity::snapshot(
+                commands,
+                &self.device,
+                [&self.values, grad, exp_avg, exp_avg_sq],
+                self.logical_id,
+                offset,
+                len,
+                step,
+                false,
+            )?;
+        }
+        Ok(())
     }
 
     fn read(&self) -> Result<Vec<f32>> {
+        #[cfg(all(target_os = "android", debug_assertions))]
+        if let Some(plane) = gpt2_trace::PLANE.get() {
+            return match plane {
+                gpt2_trace::Plane::Gradient => self.grad_buffer()?,
+                gpt2_trace::Plane::First => self.exp_avg.as_ref().context("no first moment")?,
+                gpt2_trace::Plane::Second => self.exp_avg_sq.as_ref().context("no second moment")?,
+            }.read_f32(self.len);
+        }
         match self.tiered.as_ref() {
             // A streamed parameter still answers with the complete table, read
             // through the same bounded tiles the projection uses.
@@ -30934,6 +32980,7 @@ impl TrainableParameter {
         }
         let mut fork = Self {
             device: self.device.clone(),
+            logical_id: NEXT_LOGICAL_PARAMETER_ID.fetch_add(1, Ordering::Relaxed),
             values: self.values.duplicate_f32(self.len)?,
             grad: None,
             exp_avg: None,
@@ -31272,6 +33319,23 @@ impl VulkanLora {
     }
 }
 
+/// Return the diagnostic-only blocked projection kernel when this kernel set
+/// holds one; production builds have no such module.
+#[allow(dead_code)]
+fn linear_forward_blocked32x32_kernel_ref(
+    kernels: &TransformerKernels,
+) -> Option<&vulkan::ComputeKernel> {
+    #[cfg(feature = "diagnostics")]
+    {
+        kernels.linear_forward_blocked32x32.as_ref()
+    }
+    #[cfg(not(feature = "diagnostics"))]
+    {
+        let _ = kernels;
+        None
+    }
+}
+
 /// Record one weight/bias-backed projection dispatch.
 ///
 /// Shared by the resident linear and the streamed LM-head tile path so a tile
@@ -31294,9 +33358,63 @@ fn record_linear_projection(
     narrow_output: bool,
     allow_wmma: bool,
 ) -> Result<()> {
+    record_linear_projection_with_policy(
+        commands,
+        kernels,
+        input,
+        weight,
+        bias,
+        output,
+        rows,
+        input_dim,
+        output_dim,
+        narrow_output,
+        allow_wmma,
+        {
+            #[cfg(feature = "diagnostics")]
+            {
+                kernels.projection_forward_policy
+            }
+            #[cfg(not(feature = "diagnostics"))]
+            {
+                ProjectionForwardPolicy::Automatic
+            }
+        },
+    )
+}
+
+/// Record one weight/bias-backed projection dispatch under an explicit typed
+/// forward-projection policy. The ordinary path passes the policy resolved with
+/// the kernel set; the diagnostics matrix passes each policy explicitly so it
+/// exercises the same selection and dispatch code.
+#[allow(clippy::too_many_arguments)]
+fn record_linear_projection_with_policy(
+    commands: &mut vulkan::ComputeBatch,
+    kernels: &TransformerKernels,
+    input: &GpuBuffer,
+    weight: &GpuBuffer,
+    bias: Option<&GpuBuffer>,
+    output: &GpuBuffer,
+    rows: usize,
+    input_dim: usize,
+    output_dim: usize,
+    narrow_output: bool,
+    allow_wmma: bool,
+    projection_policy: ProjectionForwardPolicy,
+) -> Result<()> {
     if input_dim == 0 || output_dim == 0 || rows == 0 {
         bail!("linear dispatch requires positive rows and dimensions");
     }
+    let record_shape = |route: &'static str| {
+        crate::profile::record_shape(crate::profile::ShapeDescriptor {
+            kernel_route: route,
+            dtype: "f32",
+            m: rows as u32,
+            n: output_dim as u32,
+            k: input_dim as u32,
+            ..crate::profile::ShapeDescriptor::default()
+        });
+    };
     // Opt-in cooperative-matrix execution. `output` is the same FP32 buffer the
     // qualified kernel writes, so a later bias add, residual or checkpoint copy
     // sees the layout it already expects. Shapes outside the tile contract keep
@@ -31304,6 +33422,7 @@ fn record_linear_projection(
     if allow_wmma {
         if let Some(executor) = kernels.wmma_linear(rows, input_dim, output_dim)? {
             if executor.record_forward(commands, input, weight, output, rows)? {
+                record_shape("wmma_linear_forward");
                 if let Some(bias) = bias {
                     let bias_push = BiasPush {
                         rows: rows as u32,
@@ -31326,6 +33445,68 @@ fn record_linear_projection(
         output_dim: output_dim as u32,
     };
     let geometry = [div_ceil_u32(output_dim, 16), div_ceil_u32(rows, 16), 1];
+    // The Android narrow-output Lane4 reroute is scoped to the projected
+    // training contract (device.android_avx2_oracle); full training, PEFT and
+    // inference keep their qualified C52 routing.
+    let android_lane4 = reference_policy::android_lane4_selected(
+        cfg!(target_os = "android"),
+        kernels.android_avx2_oracle,
+    );
+    // ATen's CPU GEMM uses a distinct narrow-output (N == 8) micro-kernel
+    // topology at the host's vector shape.  Keep the narrow-output selector
+    // authoritative: android_bias/android_linear emulate the serial multi-row
+    // GEMM and do not match the interleaved two-lane narrow kernel.
+    #[cfg(target_os = "android")]
+    if let (Some(kernel), Some(bias)) = (&kernels.android_phi_narrow_bias, bias) {
+        if kernels.phi_policy.narrow_linear_bias_supported(
+            kernels.android_bias_projection_only,
+            rows,
+            input_dim,
+            output_dim,
+        ) {
+            record_shape("android_phi_narrow_bias_forward");
+            return kernel.record_dispatch(
+                commands,
+                &[input, weight, bias, output],
+                bytemuck::bytes_of(&push),
+                geometry,
+            );
+        }
+    }
+    #[cfg(target_os = "android")]
+    if let (Some(kernel), Some(bias)) = (&kernels.android_serial_bias, bias) {
+        if !narrow_output
+            && (2..=16).contains(&rows)
+            && input_dim <= 256
+            && output_dim <= 256
+            && !(input_dim == 64 && output_dim == 64)
+        {
+            record_shape("android_serial_bias_forward");
+            return kernel.record_dispatch(
+                commands,
+                &[input, weight, bias, output],
+                bytemuck::bytes_of(&push),
+                geometry,
+            );
+        }
+    }
+    #[cfg(target_os = "android")]
+    if let (Some(kernel), Some(bias)) = (&kernels.android_bias, bias) {
+        let geometry_ok = !kernels.android_bias_projection_only
+            || (input_dim == 64 && output_dim == 64);
+        if geometry_ok && (!narrow_output || !android_lane4) && (2..=16).contains(&rows) && input_dim <= 256 && output_dim <= 256 {
+            record_shape("android_bias_forward");
+            return kernel.record_dispatch(commands, &[input, weight, bias, output],
+                bytemuck::bytes_of(&push), geometry);
+        }
+    }
+    #[cfg(target_os = "android")]
+    if let Some(kernel) = kernels.android_linear.as_ref().filter(|_| {
+        bias.is_none() && (!narrow_output || !android_lane4) && rows <= 16 && input_dim <= 256 && output_dim <= 320
+    }) {
+        record_shape("android_linear");
+        return kernel.record_dispatch(commands, &[input, weight, output], bytemuck::bytes_of(&push), geometry);
+    }
     if let Some((forward, _)) = kernels.cpu_row_gemm.as_ref().filter(|_| {
         vision::cpu_avx2_vision_gemm(rows, input_dim, output_dim, aten_vector_width())
             || (kernels.cpu_wide_row_gemm
@@ -31341,6 +33522,7 @@ fn record_linear_projection(
             output_dim as u32,
             u32::from(bias.is_some()),
         ];
+        record_shape("cpu_row_gemm");
         return forward.record_dispatch(
             commands,
             &[input, weight, bias.unwrap_or(weight), output],
@@ -31358,7 +33540,16 @@ fn record_linear_projection(
             // wider serial kernel this slot already holds.  Only the AVX2 shape
             // has a dedicated module, so the narrow biased slot uses it when the
             // host asks for that shape and the shared kernel otherwise.
-            if output_dim == 8 && aten_vector_width() < 16 {
+            if output_dim == 8 && android_lane4 {
+                record_shape("linear_bias_forward_lane2");
+                kernels.linear_bias_forward_lane2.record_dispatch(
+                    commands,
+                    &[input, weight, bias, output],
+                    bytemuck::bytes_of(&push),
+                    geometry,
+                )?;
+            } else if output_dim == 8 && aten_vector_width() < 16 {
+                record_shape("linear_bias_forward_lane2");
                 kernels.linear_bias_forward_lane2.record_dispatch(
                     commands,
                     &[input, weight, bias, output],
@@ -31370,6 +33561,7 @@ fn record_linear_projection(
                 .as_ref()
                 .filter(|_| input_dim > 128)
             {
+                record_shape("linear_bias_forward_amd_rdna3_kblock128");
                 kernel.record_dispatch(
                     commands,
                     &[input, weight, bias, output],
@@ -31377,6 +33569,7 @@ fn record_linear_projection(
                     geometry,
                 )?;
             } else {
+                record_shape("linear_bias_forward");
                 kernels.linear_bias_forward.record_dispatch(
                     commands,
                     &[input, weight, bias, output],
@@ -31387,6 +33580,7 @@ fn record_linear_projection(
         }
         None => {
             if narrow_output {
+                record_shape("narrow_output_forward");
                 kernels.narrow_output_forward().record_dispatch(
                     commands,
                     &[input, weight, output],
@@ -31394,6 +33588,43 @@ fn record_linear_projection(
                     geometry,
                 )?;
             } else {
+                // The selector runs only in this bias-free, non-narrow final
+                // branch and only in diagnostics builds. `android_linear`
+                // (exact-oracle ownership) returned above, so exact-oracle
+                // geometries never reach this point.
+                #[cfg(feature = "diagnostics")]
+                {
+                    let blocked_kernel = linear_forward_blocked32x32_kernel_ref(kernels);
+                    let decision = select_linear_forward_route(
+                        projection_policy,
+                        rows,
+                        input_dim,
+                        output_dim,
+                        false,
+                        false,
+                        false,
+                        cfg!(target_os = "android"),
+                        blocked_kernel.is_some(),
+                    );
+                    if decision.route == LinearForwardRoute::Blocked32x32 {
+                        if let Some(kernel) = blocked_kernel {
+                            use std::sync::atomic::Ordering;
+                            PROJECTION_FORWARD_BLOCKED32X32_DISPATCHES
+                                .fetch_add(1, Ordering::Relaxed);
+                            record_shape("linear_forward_blocked32x32");
+                            return kernel.record_dispatch(
+                                commands,
+                                &[input, weight, output],
+                                bytemuck::bytes_of(&push),
+                                [div_ceil_u32(output_dim, 32), div_ceil_u32(rows, 32), 1],
+                            );
+                        }
+                    }
+                    PROJECTION_FORWARD_PORTABLE_DISPATCHES.fetch_add(1, Ordering::Relaxed);
+                }
+                #[cfg(not(feature = "diagnostics"))]
+                let _ = projection_policy;
+                record_shape("linear_forward");
                 kernels.linear_forward.record_dispatch(
                     commands,
                     &[input, weight, output],
@@ -31404,6 +33635,26 @@ fn record_linear_projection(
         }
     }
     Ok(())
+}
+
+/// Build the diagnostic-only blocked projection module. Production never
+/// compiles this function. A device that cannot launch a 16x16 workgroup or
+/// cannot hold both padded 32x33 shared tiles (8,448 bytes) leaves the module
+/// absent and the selector keeps the production route.
+#[cfg(feature = "diagnostics")]
+fn projection_forward_blocked32x32_kernel(device: &VulkanDevice) -> Option<vulkan::ComputeKernel> {
+    if !device.supports_compute_work_group_size([16, 16, 1])
+        || device.max_compute_shared_memory_bytes() < 2 * 32 * 33 * 4
+    {
+        return None;
+    }
+    match vulkan::ComputeKernel::new(device, LINEAR_FORWARD_BLOCKED32X32_SPV, 3, 12) {
+        Ok(kernel) => Some(kernel),
+        Err(error) => {
+            eprintln!("projection-forward: blocked32x32 module unavailable: {error:#}");
+            None
+        }
+    }
 }
 
 impl VulkanLinear {
@@ -31680,6 +33931,45 @@ impl VulkanLinear {
         self.record_forward_mode(commands, kernels, input, output, rows, false, 0, 0, false)
     }
 
+    /// Android shared seq2seq Switch router classifier reference arithmetic.
+    ///
+    /// PyTorch CPU's narrow-output GEMM path (N <= 8) materializes FP32
+    /// products across four interleaved lanes and folds them in balanced pairs.
+    /// The existing `linear_forward_lane4` module is that topology, so this
+    /// policy reuses it for the dense bias-free, LoRA-free Switch router
+    /// classifier. Other layouts and geometries keep their established path.
+    fn record_forward_switch_router_lane4(
+        &self,
+        commands: &mut vulkan::ComputeBatch,
+        kernels: &TransformerKernels,
+        input: &GpuBuffer,
+        output: &GpuBuffer,
+        rows: usize,
+    ) -> Result<()> {
+        if self.has_bias
+            || self.lora.is_some()
+            || self.weight.tiered_source().is_some()
+            || self.output_dim > 8
+            || !self.input_dim.is_multiple_of(4)
+        {
+            return self.record_forward(commands, kernels, input, output, rows);
+        }
+        if rows == 0 {
+            return Ok(());
+        }
+        let push = LinearPush {
+            rows: rows as u32,
+            input_dim: self.input_dim as u32,
+            output_dim: self.output_dim as u32,
+        };
+        kernels.linear_forward_lane4.record_dispatch(
+            commands,
+            &[input, &self.weight.values, output],
+            bytemuck::bytes_of(&push),
+            [div_ceil_u32(self.output_dim, 16), div_ceil_u32(rows, 16), 1],
+        )
+    }
+
     fn record_forward_training(
         &self,
         commands: &mut vulkan::ComputeBatch,
@@ -31859,16 +34149,25 @@ impl VulkanLinear {
             // AVX2 eight-lane dot even at K=16; sandwich RMSNorms amplify
             // the resulting one-ULP forward difference during backward.
             // Keep the qualified vector-aligned, N<=8 geometry explicit.
-            let a_kernel = if aten_vector_width() >= 16
+            let (a_kernel, a_route) = if aten_vector_width() >= 16
                 && lora.rank <= 8
                 && self.input_dim.is_multiple_of(4)
             {
-                &kernels.linear_forward_lane4
+                (&kernels.linear_forward_lane4, "linear_forward_lane4_lora_a")
             } else if lane8_muladd {
-                &kernels.lora_a_forward_lane8_muladd
+                (&kernels.lora_a_forward_lane8_muladd, "lora_a_forward_lane8_muladd")
             } else {
-                &kernels.lora_a_forward
+                (&kernels.lora_a_forward, "lora_a_forward")
             };
+            crate::profile::record_shape(crate::profile::ShapeDescriptor {
+                kernel_route: a_route,
+                dtype: "f32",
+                m: rows as u32,
+                n: lora.rank as u32,
+                k: self.input_dim as u32,
+                lora_rank: lora.rank as u32,
+                ..crate::profile::ShapeDescriptor::default()
+            });
             a_kernel.record_dispatch(
                 commands,
                 &[lora_input, &lora.a.values, &lora.a_output],
@@ -31893,13 +34192,34 @@ impl VulkanLinear {
                     [div_ceil_u32(self.output_dim, 16), div_ceil_u32(rows, 16), 1],
                 )?;
             } else {
+                // The Android exact-FMA helper must also cover the masked
+                // LoRA-B dot: on this Adreno target the portable linear
+                // module's GLSL Fma lowers to separately rounded multiply and
+                // add, while the CPU reference keeps a fused chain.  Reuse the
+                // same bounded kernel and geometry gate as the biasless base
+                // projections; desktop and other vendors keep their path.
+                #[cfg(target_os = "android")]
+                let android_lora_b = kernels.android_linear.as_ref().filter(|_| {
+                    rows <= 16 && lora.rank <= 256 && self.output_dim <= 320
+                });
+                #[cfg(not(target_os = "android"))]
+                let android_lora_b: Option<&vulkan::ComputeKernel> = None;
                 // Gemma3/4's narrow K/V projections follow PyTorch's
                 // small-output CPU GEMM path for both the frozen base
                 // projection and the rank-2 LoRA-B projection, at the host's
                 // ATen vector shape.  Reuse the already-scoped K/V selector
                 // rather than changing the shared linear kernel or all other
                 // LoRA-B projections.
-                if self.output_dim == 8 || (aten_vector_width() >= 16 && self.output_dim < 8) {
+                if let Some(kernel) = android_lora_b {
+                    kernel.record_dispatch(
+                        commands,
+                        &[&lora.a_output, &lora.b.values, &lora.b_output],
+                        bytemuck::bytes_of(&b_push),
+                        [div_ceil_u32(self.output_dim, 16), div_ceil_u32(rows, 16), 1],
+                    )?;
+                } else if self.output_dim == 8
+                    || (aten_vector_width() >= 16 && self.output_dim < 8)
+                {
                     kernels.narrow_output_forward().record_dispatch(
                         commands,
                         &[&lora.a_output, &lora.b.values, &lora.b_output],
@@ -32019,6 +34339,88 @@ impl VulkanLinear {
         )
     }
 
+    /// Record only this projection's weight gradient with a caller-selected
+    /// kernel. MiniMax-M2's fused expert gate_up uses the serial FMA artifact
+    /// across both halves; the caller records the fused input gradient after
+    /// both member projections have contributed their gradients.
+    fn record_weight_grad_with_kernel(
+        &self,
+        commands: &mut vulkan::ComputeBatch,
+        kernels: &TransformerKernels,
+        kernel: &vulkan::ComputeKernel,
+        input: &GpuBuffer,
+        grad_output: &GpuBuffer,
+        rows: usize,
+    ) -> Result<()> {
+        if !self.train_base {
+            return Ok(());
+        }
+        let push = LinearPush {
+            rows: rows as u32,
+            input_dim: self.input_dim as u32,
+            output_dim: self.output_dim as u32,
+        };
+        kernel.record_dispatch(
+            commands,
+            &[input, grad_output, self.weight.grad_target()?],
+            bytemuck::bytes_of(&push),
+            [
+                div_ceil_u32(self.input_dim, 16),
+                div_ceil_u32(self.output_dim, 16),
+                1,
+            ],
+        )?;
+        self.weight.record_grad_accumulate(commands, kernels)?;
+        Ok(())
+    }
+
+    fn record_backward_with_moe_routing(
+        &self,
+        commands: &mut vulkan::ComputeBatch,
+        kernels: &TransformerKernels,
+        input: &GpuBuffer,
+        grad_output: &GpuBuffer,
+        grad_input: &GpuBuffer,
+        rows: usize,
+        expert_counts: &GpuBuffer,
+        expert: usize,
+        num_experts: usize,
+    ) -> Result<()> {
+        self.record_backward_impl_routed(
+            commands,
+            kernels,
+            input,
+            grad_output,
+            grad_input,
+            rows,
+            false,
+            Some((expert_counts, expert, num_experts)),
+            false,
+        )
+    }
+
+    fn record_backward_with_switch_router_reference(
+        &self,
+        commands: &mut vulkan::ComputeBatch,
+        kernels: &TransformerKernels,
+        input: &GpuBuffer,
+        grad_output: &GpuBuffer,
+        grad_input: &GpuBuffer,
+        rows: usize,
+    ) -> Result<()> {
+        self.record_backward_impl_routed(
+            commands,
+            kernels,
+            input,
+            grad_output,
+            grad_input,
+            rows,
+            false,
+            None,
+            true,
+        )
+    }
+
     fn record_backward_impl(
         &self,
         commands: &mut vulkan::ComputeBatch,
@@ -32028,6 +34430,31 @@ impl VulkanLinear {
         grad_input: &GpuBuffer,
         rows: usize,
         unfused_lora_b: bool,
+    ) -> Result<()> {
+        self.record_backward_impl_routed(
+            commands,
+            kernels,
+            input,
+            grad_output,
+            grad_input,
+            rows,
+            unfused_lora_b,
+            None,
+            false,
+        )
+    }
+
+    fn record_backward_impl_routed(
+        &self,
+        commands: &mut vulkan::ComputeBatch,
+        kernels: &TransformerKernels,
+        input: &GpuBuffer,
+        grad_output: &GpuBuffer,
+        grad_input: &GpuBuffer,
+        rows: usize,
+        unfused_lora_b: bool,
+        moe_expert_routing: Option<(&GpuBuffer, usize, usize)>,
+        switch_router_reference: bool,
     ) -> Result<()> {
         if self.weight.tiered_source().is_some()
             && (self.train_base
@@ -32080,16 +34507,59 @@ impl VulkanLinear {
                 false
             };
             if !via_wmma {
-                kernels.linear_weight_grad.record_dispatch(
-                    commands,
-                    &[input, base_grad_output, self.weight.grad_target()?],
-                    bytemuck::bytes_of(&push),
-                    [
-                        div_ceil_u32(self.input_dim, 16),
-                        div_ceil_u32(self.output_dim, 16),
-                        1,
-                    ],
-                )?;
+                let _base_weight_grad_op =
+                    crate::profile::OpGuard::enter("backward.base_linear_weight_grad");
+                crate::profile::record_shape(crate::profile::ShapeDescriptor {
+                    kernel_route: "linear_weight_grad",
+                    dtype: "f32",
+                    m: self.output_dim as u32,
+                    n: self.input_dim as u32,
+                    k: rows as u32,
+                    grad_rows: self.output_dim as u32,
+                    grad_cols: self.input_dim as u32,
+                    lora_rank: self.lora.as_ref().map(|lora| lora.rank as u32).unwrap_or(0),
+                    ..crate::profile::ShapeDescriptor::default()
+                });
+                let weight_grad_kernel = if switch_router_reference
+                    && kernels.switch_reference.is_some()
+                    && self.lora.is_none()
+                    && self.weight.tiered_source().is_none()
+                {
+                    Some(
+                        kernels
+                            .switch_reference
+                            .as_ref()
+                            .map(|policy| &policy.router_weight_grad)
+                            .context(
+                                "Android seq2seq Switch reference router weight gradient kernel is not installed",
+                            )?,
+                    )
+                } else {
+                    None
+                };
+                if let Some(kernel) = weight_grad_kernel {
+                    kernel.record_dispatch(
+                        commands,
+                        &[input, base_grad_output, self.weight.grad_target()?],
+                        bytemuck::bytes_of(&push),
+                        [
+                            div_ceil_u32(self.input_dim, 16),
+                            div_ceil_u32(self.output_dim, 16),
+                            1,
+                        ],
+                    )?;
+                } else {
+                    kernels.linear_weight_grad.record_dispatch(
+                        commands,
+                        &[input, base_grad_output, self.weight.grad_target()?],
+                        bytemuck::bytes_of(&push),
+                        [
+                            div_ceil_u32(self.input_dim, 16),
+                            div_ceil_u32(self.output_dim, 16),
+                            1,
+                        ],
+                    )?;
+                }
             }
             self.weight.record_grad_accumulate(commands, kernels)?;
         }
@@ -32098,7 +34568,46 @@ impl VulkanLinear {
             .as_ref()
             .map(|lora| &lora.grad_input_base)
             .unwrap_or(grad_input);
-        if let Some(tiered) = self.weight.tiered_source() {
+        let scoped_moe_input_grad = moe_expert_routing.and_then(
+            |(expert_counts, expert, num_experts)| {
+                if kernels.switch_reference.is_some()
+                    && self.lora.is_none()
+                    && self.weight.tiered_source().is_none()
+                {
+                    kernels
+                        .switch_reference
+                        .as_ref()
+                        .map(|policy| &policy.expert_input_grad)
+                        .map(|kernel| (kernel, expert_counts, expert, num_experts))
+                } else {
+                    None
+                }
+            },
+        );
+        if let Some((kernel, expert_counts, expert, num_experts)) = scoped_moe_input_grad {
+            let push = MoeExpertForwardPush {
+                rows: rows as u32,
+                input_dim: self.input_dim as u32,
+                output_dim: self.output_dim as u32,
+                experts: num_experts as u32,
+                expert: expert as u32,
+            };
+            kernel.record_dispatch(
+                commands,
+                &[
+                    base_grad_output,
+                    &self.weight.values,
+                    base_grad_input,
+                    expert_counts,
+                ],
+                bytemuck::bytes_of(&push),
+                [
+                    div_ceil_u32(self.input_dim, 16),
+                    div_ceil_u32(rows, 16),
+                    1,
+                ],
+            )?;
+        } else if let Some(tiered) = self.weight.tiered_source() {
             tiered.record_input_gradient(commands, base_grad_output, base_grad_input, rows)?;
         } else if let Some(kernel) = kernels.rdna3_avx512_input_grad.as_ref().filter(|_| {
             (rows == 16
@@ -32155,15 +34664,19 @@ impl VulkanLinear {
                 false
             };
             if !via_wmma {
-                // Phase XXII: the promoted output-tiled kernel for 32-aligned
-                // shapes, with the original 16 x 16 kernel as the fallback.
-                let mut tile32_dispatched = false;
-                if linear_input_grad_output_tile_selected(
+                let _base_input_grad_op =
+                    crate::profile::OpGuard::enter("backward.base_linear_input_grad");
+                // The owner selects the route; the kernel is resolved before
+                // the route label is recorded so a failed optimized-kernel
+                // creation falls back to tile16 with the matching label and
+                // the reported route can never disagree with the dispatch.
+                let mut route = kernels.linear_input_grad_owner.select_route(
                     rows,
                     self.input_dim,
                     self.output_dim,
-                ) {
-                    let kernel = kernels.linear_input_grad_output_tile32.get_or_init(|| {
+                );
+                let tile32_kernel = if route == LinearInputGradRoute::Tile32 {
+                    match kernels.linear_input_grad_output_tile32.get_or_init(|| {
                         vulkan::ComputeKernel::new(
                             &kernels.peft_kernel_device,
                             LINEAR_INPUT_GRAD_OUTPUT_TILE_SPV,
@@ -32171,35 +34684,54 @@ impl VulkanLinear {
                             12,
                         )
                         .map_err(|error| error.to_string())
-                    });
-                    if let Ok(kernel) = kernel {
-                        // One line per process, during warmup, so an ABBA log
-                        // proves the candidate seam selected this kernel.
-                        #[cfg(test)]
-                        {
-                            use std::sync::atomic::{AtomicBool, Ordering};
-                            static ANNOUNCED: AtomicBool = AtomicBool::new(false);
-                            if !ANNOUNCED.swap(true, Ordering::Relaxed) {
-                                eprintln!(
-                                    "[phase-xxii-tile] dispatch rows={} input_dim={} output_dim={}",
-                                    rows, self.input_dim, self.output_dim
-                                );
-                            }
+                    }) {
+                        Ok(kernel) => Some(kernel),
+                        Err(_) => {
+                            route = LinearInputGradRoute::Tile16;
+                            None
                         }
-                        kernel.record_dispatch(
-                            commands,
-                            &[base_grad_output, &self.weight.values, base_grad_input],
-                            bytemuck::bytes_of(&push),
-                            [
-                                div_ceil_u32(self.input_dim, 32),
-                                div_ceil_u32(rows, 32),
-                                1,
-                            ],
-                        )?;
-                        tile32_dispatched = true;
                     }
-                }
-                if !tile32_dispatched {
+                } else {
+                    None
+                };
+                crate::profile::record_shape(crate::profile::ShapeDescriptor {
+                    kernel_route: route.label(),
+                    dtype: "f32",
+                    m: rows as u32,
+                    n: self.input_dim as u32,
+                    k: self.output_dim as u32,
+                    grad_rows: rows as u32,
+                    grad_cols: self.input_dim as u32,
+                    lora_rank: self.lora.as_ref().map(|lora| lora.rank as u32).unwrap_or(0),
+                    ..crate::profile::ShapeDescriptor::default()
+                });
+                // Phase XXII: the promoted output-tiled kernel for 32-aligned
+                // shapes, with the original 16 x 16 kernel as the fallback.
+                if let Some(kernel) = tile32_kernel {
+                    // One line per process, during warmup, so an ABBA log
+                    // proves the candidate seam selected this kernel.
+                    #[cfg(test)]
+                    {
+                        use std::sync::atomic::{AtomicBool, Ordering};
+                        static ANNOUNCED: AtomicBool = AtomicBool::new(false);
+                        if !ANNOUNCED.swap(true, Ordering::Relaxed) {
+                            eprintln!(
+                                "[phase-xxii-tile] dispatch rows={} input_dim={} output_dim={}",
+                                rows, self.input_dim, self.output_dim
+                            );
+                        }
+                    }
+                    kernel.record_dispatch(
+                        commands,
+                        &[base_grad_output, &self.weight.values, base_grad_input],
+                        bytemuck::bytes_of(&push),
+                        [
+                            div_ceil_u32(self.input_dim, 32),
+                            div_ceil_u32(rows, 32),
+                            1,
+                        ],
+                    )?;
+                } else {
                     kernels.linear_input_grad.record_dispatch(
                         commands,
                         &[base_grad_output, &self.weight.values, base_grad_input],
@@ -32282,6 +34814,16 @@ impl VulkanLinear {
                     len: (rows * self.output_dim) as u32,
                     scale: lora.scale,
                 };
+                let _lora_scale_op =
+                    crate::profile::OpGuard::enter("backward.lora_scaled_grad");
+                crate::profile::record_shape(crate::profile::ShapeDescriptor {
+                    kernel_route: "scale_copy",
+                    dtype: "f32",
+                    m: rows as u32,
+                    n: self.output_dim as u32,
+                    lora_rank: lora.rank as u32,
+                    ..crate::profile::ShapeDescriptor::default()
+                });
                 kernels.scale_copy.record_dispatch(
                     commands,
                     &[grad_output, &lora.scaled_grad_output],
@@ -32295,6 +34837,19 @@ impl VulkanLinear {
                 output_dim: self.output_dim as u32,
             };
             if lora.trainable {
+                let _lora_b_weight_op =
+                    crate::profile::OpGuard::enter("backward.lora_b_weight_grad");
+                crate::profile::record_shape(crate::profile::ShapeDescriptor {
+                    kernel_route: "lora_b_weight_grad",
+                    dtype: "f32",
+                    m: self.output_dim as u32,
+                    n: lora.rank as u32,
+                    k: rows as u32,
+                    lora_rank: lora.rank as u32,
+                    grad_rows: self.output_dim as u32,
+                    grad_cols: lora.rank as u32,
+                    ..crate::profile::ShapeDescriptor::default()
+                });
                 kernels.linear_weight_grad.record_dispatch(
                     commands,
                     &[
@@ -32344,16 +34899,31 @@ impl VulkanLinear {
             } else {
                 &kernels.linear_input_grad
             };
-            b_input_kernel.record_dispatch(
-                commands,
-                &[
-                    &lora.scaled_grad_output,
-                    &lora.b.values,
-                    &lora.grad_a_output,
-                ],
-                bytemuck::bytes_of(&b_push),
-                [div_ceil_u32(lora.rank, 16), div_ceil_u32(rows, 16), 1],
-            )?;
+            {
+                let _lora_b_adjoint_op =
+                    crate::profile::OpGuard::enter("backward.lora_b_adjoint");
+                crate::profile::record_shape(crate::profile::ShapeDescriptor {
+                    kernel_route: "lora_b_adjoint",
+                    dtype: "f32",
+                    m: rows as u32,
+                    n: lora.rank as u32,
+                    k: self.output_dim as u32,
+                    lora_rank: lora.rank as u32,
+                    grad_rows: rows as u32,
+                    grad_cols: lora.rank as u32,
+                    ..crate::profile::ShapeDescriptor::default()
+                });
+                b_input_kernel.record_dispatch(
+                    commands,
+                    &[
+                        &lora.scaled_grad_output,
+                        &lora.b.values,
+                        &lora.grad_a_output,
+                    ],
+                    bytemuck::bytes_of(&b_push),
+                    [div_ceil_u32(lora.rank, 16), div_ceil_u32(rows, 16), 1],
+                )?;
+            }
             let a_push = LinearPush {
                 rows: rows as u32,
                 input_dim: self.input_dim as u32,
@@ -32367,6 +34937,19 @@ impl VulkanLinear {
                 input
             };
             if lora.trainable {
+                let _lora_a_weight_op =
+                    crate::profile::OpGuard::enter("backward.lora_a_weight_grad");
+                crate::profile::record_shape(crate::profile::ShapeDescriptor {
+                    kernel_route: "lora_a_weight_grad",
+                    dtype: "f32",
+                    m: self.input_dim as u32,
+                    n: lora.rank as u32,
+                    k: rows as u32,
+                    lora_rank: lora.rank as u32,
+                    grad_rows: self.input_dim as u32,
+                    grad_cols: lora.rank as u32,
+                    ..crate::profile::ShapeDescriptor::default()
+                });
                 let a_grad_target = if let Some(grad) = lora.a_grad_accumulate.as_ref() {
                     grad
                 } else {
@@ -32402,12 +34985,27 @@ impl VulkanLinear {
             } else {
                 &lora.grad_input_lora
             };
-            kernels.linear_input_grad.record_dispatch(
-                commands,
-                &[&lora.grad_a_output, &lora.a.values, grad_input_lora_target],
-                bytemuck::bytes_of(&a_push),
-                [div_ceil_u32(self.input_dim, 16), div_ceil_u32(rows, 16), 1],
-            )?;
+            {
+                let _lora_a_input_op =
+                    crate::profile::OpGuard::enter("backward.lora_a_input_grad");
+                crate::profile::record_shape(crate::profile::ShapeDescriptor {
+                    kernel_route: "lora_a_input_grad",
+                    dtype: "f32",
+                    m: rows as u32,
+                    n: self.input_dim as u32,
+                    k: lora.rank as u32,
+                    lora_rank: lora.rank as u32,
+                    grad_rows: rows as u32,
+                    grad_cols: self.input_dim as u32,
+                    ..crate::profile::ShapeDescriptor::default()
+                });
+                kernels.linear_input_grad.record_dispatch(
+                    commands,
+                    &[&lora.grad_a_output, &lora.a.values, grad_input_lora_target],
+                    bytemuck::bytes_of(&a_push),
+                    [div_ceil_u32(self.input_dim, 16), div_ceil_u32(rows, 16), 1],
+                )?;
+            }
             if lora.dropout > 0.0 {
                 let mask = lora
                     .dropout_mask
@@ -32440,6 +35038,18 @@ impl VulkanLinear {
                     [div_ceil_u32(rows * self.input_dim, 256), 1, 1],
                 )?;
             }
+            let _lora_merge_op =
+                crate::profile::OpGuard::enter("backward.lora_gradient_merge");
+            crate::profile::record_shape(crate::profile::ShapeDescriptor {
+                kernel_route: "residual_add",
+                dtype: "f32",
+                m: rows as u32,
+                n: self.input_dim as u32,
+                lora_rank: lora.rank as u32,
+                grad_rows: rows as u32,
+                grad_cols: self.input_dim as u32,
+                ..crate::profile::ShapeDescriptor::default()
+            });
             record_add(
                 commands,
                 kernels,
@@ -32839,6 +35449,7 @@ impl VulkanLayerNorm {
         rstd: &GpuBuffer,
         rows: usize,
     ) -> Result<()> {
+        let _forward_norm_op = crate::profile::OpGuard::enter("forward.norm");
         if self.rms {
             if self.parameter_groups == 0 || !rows.is_multiple_of(self.parameter_groups) {
                 bail!("grouped RMSNorm rows must be divisible by parameter_groups");
@@ -32876,7 +35487,15 @@ impl VulkanLayerNorm {
                 weight_offset: self.weight_offset,
                 pow_rstd: u32::from(self.pow_rstd),
                 unfused_products: u32::from(self.unfused_products),
-                extra_rsqrt_refinement: self.extra_rsqrt_refinement,
+                // Match the oracle's vectorized four-accumulator sum and
+                // rounded sqrt/reciprocal for bounded Android projections.
+                extra_rsqrt_refinement: reference_policy::rmsnorm_extra_rsqrt_refinement(
+                    self.weight.device.android_vector_math(),
+                    self.weight.device.android_avx2_oracle(),
+                    self.pow_rstd,
+                    self.dim,
+                    self.extra_rsqrt_refinement,
+                ),
             };
             let kernel = kernels
                 .rdna3_avx512_rms
@@ -32884,6 +35503,9 @@ impl VulkanLayerNorm {
                 .filter(|_| self.dim == 64 && !self.pow_rstd && self.extra_rsqrt_refinement == 3)
                 .map(|family| &family[0])
                 .unwrap_or(&kernels.rms_norm_forward);
+            #[cfg(target_os = "android")]
+            let kernel = kernels.android_rms64.as_ref()
+                .filter(|_| self.dim == 64 && !self.pow_rstd).unwrap_or(kernel);
             kernel.record_dispatch(
                 commands,
                 &[input, &self.weight.values, output, rstd, mean],
@@ -32968,6 +35590,7 @@ impl VulkanLayerNorm {
         grad_input: &GpuBuffer,
         rows: usize,
     ) -> Result<()> {
+        let _norm_backward_op = crate::profile::OpGuard::enter("backward.norm");
         if self.rms {
             if self.parameter_groups == 0 || !rows.is_multiple_of(self.parameter_groups) {
                 bail!("grouped RMSNorm rows must be divisible by parameter_groups");
@@ -32986,6 +35609,10 @@ impl VulkanLayerNorm {
                 )?;
                 self.weight.record_grad_accumulate(commands, kernels)?;
             }
+            let vector_reduction = reference_policy::rmsnorm_vector_reduction(
+                self.weight.device.android_avx2_oracle(),
+                self.dim,
+            );
             let input_push = RmsNormBackwardPush {
                 rows: rows as u32,
                 dim: self.dim as u32,
@@ -33007,11 +35634,13 @@ impl VulkanLayerNorm {
                 // source-order scalar fold lands one or two FP32 ulps away and
                 // that seed is amplified by every lower RMSNorm.
                 unfused_products: if self.pow_rstd {
-                    if self.extra_rsqrt_refinement == 3 {
+                    if vector_reduction || self.extra_rsqrt_refinement == 3 {
                         2
                     } else {
                         u32::from(self.unfused_products)
                     }
+                } else if vector_reduction {
+                    2
                 } else if self.extra_rsqrt_refinement == 3 {
                     2
                 } else if self.materialized_backward {
@@ -33031,7 +35660,7 @@ impl VulkanLayerNorm {
                 // the correctly rounded path leaves them at 2.5-3.1e-7. Keep
                 // that selector available for fixtures whose reference
                 // provably reaches a scalar pow.
-                exact_pow_backward: 0,
+                exact_pow_backward: u32::from(self.pow_rstd),
             };
             let kernel = kernels
                 .rdna3_avx512_rms
@@ -33153,6 +35782,39 @@ impl VulkanLayerNorm {
         }
     }
 
+    // The projected pow-RMS graph has two independent edges to the input.
+    // Keep the identity contribution before the variance edge in autograd order.
+    fn android_pow_residual(&self) -> bool {
+        reference_policy::rmsnorm_pow_residual_selected(
+            self.rms,
+            self.pow_rstd,
+            self.weight.device.android_avx2_oracle(),
+        )
+    }
+
+    // Residual join arithmetic follows PyTorch autograd accumulation order for
+    // residual + RMSNorm: residual edge, then the direct rstd path, then the
+    // variance path, for every norm width. The residual-aware shader implements
+    // that split in its eight-lane unfused_products == 2 branch, which is
+    // selected for Android AVX2 oracle norms whose width is a multiple of 8.
+    // This predicate follows that shader dispatch; it is not a fixture-size
+    // gate. The earlier power-of-two, dim<=32 restriction was removed because
+    // the local autograd probe showed (residual + direct) + through holds for
+    // every tested width (4..64) and both standard and zero-centered RMSNorm;
+    // width alignment is the dispatch boundary, not the reference association.
+    //
+    // The enclosing pow-RMS residual path is handled by android_pow_residual.
+    // Keep this non-pow path on the same Android AVX2 oracle contract without
+    // widening desktop or shared-image arithmetic.
+    fn android_non_pow_residual(&self) -> bool {
+        reference_policy::rmsnorm_non_pow_residual_selected(
+            self.rms,
+            self.pow_rstd,
+            self.dim,
+            self.weight.device.android_avx2_oracle(),
+        )
+    }
+
     /// Backpropagate RMSNorm while preserving the residual join's FP32
     /// association. PyTorch's autograd graph exposes the RMS direct-x path and
     /// variance path as separate additions, so `(residual + direct) + through`
@@ -33172,6 +35834,7 @@ impl VulkanLayerNorm {
         grad_input: &GpuBuffer,
         rows: usize,
     ) -> Result<()> {
+        let _norm_backward_op = crate::profile::OpGuard::enter("backward.norm");
         if !self.rms {
             bail!("residual-aware norm backward currently requires RMSNorm");
         }
@@ -33192,6 +35855,10 @@ impl VulkanLayerNorm {
             )?;
             self.weight.record_grad_accumulate(commands, kernels)?;
         }
+        let vector_reduction = reference_policy::rmsnorm_vector_reduction(
+            self.weight.device.android_avx2_oracle(),
+            self.dim,
+        );
         let input_push = RmsNormBackwardPush {
             rows: rows as u32,
             dim: self.dim as u32,
@@ -33201,11 +35868,13 @@ impl VulkanLayerNorm {
             // Keep pow-RMS backward reduction semantics independent from the
             // forward rsqrt refinement mode; see the ordinary backward path.
             unfused_products: if self.pow_rstd {
-                if self.extra_rsqrt_refinement == 3 {
+                if vector_reduction || self.extra_rsqrt_refinement == 3 {
                     2
                 } else {
                     u32::from(self.unfused_products)
                 }
+            } else if vector_reduction {
+                2
             } else if self.extra_rsqrt_refinement == 3 {
                 2
             } else if self.materialized_backward {
@@ -33218,7 +35887,7 @@ impl VulkanLayerNorm {
             // Keep the pow-RMS derivative aligned with the ordinary backward
             // path (see record_backward): the CPU oracle follows SLEEF u10,
             // not correctly rounded real arithmetic.
-            exact_pow_backward: 0,
+            exact_pow_backward: u32::from(self.pow_rstd),
         };
         let kernel = kernels
             .rdna3_avx512_rms
@@ -33672,7 +36341,7 @@ impl Qwen4SparseEmbeddingState {
         }
         self.history
             .push(Qwen4SparseEmbeddingOptimizerStep { step, hyper });
-        self.untouched_decay *= 1.0 - hyper.lr * hyper.weight_decay;
+        self.untouched_decay *= qwen4_checkpoint::sparse_ple_decay_factor(hyper.lr, hyper.weight_decay);
         self.current_row_ids.clear();
         Ok(())
     }
@@ -36037,6 +38706,12 @@ struct HostQwenGatedDeltaNet {
     beta_scale: f32,
     norm_epsilon: f32,
     safe_gate_lower_bound: Option<f32>,
+    /// KimiLinear fixture layout: convolution tensors use [channels, kernel]
+    /// and A_log uses rank-one [heads]. Published checkpoints use
+    /// [channels, 1, kernel] and [1, 1, heads, 1]. Export preserves the
+    /// layout that the loaded checkpoint used.
+    kimi_conv_rank_two: bool,
+    kimi_a_log_rank_one: bool,
 }
 
 impl HostQwenGatedDeltaNet {
@@ -38368,6 +41043,31 @@ impl Gpt2TensorStore {
         self.tensors.contains_key(name)
     }
 
+    fn tensor_shape(&self, name: &str) -> Option<&[usize]> {
+        self.tensors
+            .get(name)
+            .map(|source| source.shape.as_slice())
+    }
+
+    // Published OLMo Hybrid packages use the pre-conversion norm names.
+    // Remap the index only. Keep the original source descriptor for decoding.
+    fn normalize_olmo_hybrid_norms(&mut self, prefix: &str) -> Result<()> {
+        for (external, canonical) in [
+            ("attention_layer_norm", "input_layernorm"),
+            ("feedforward_layer_norm", "post_attention_layernorm"),
+        ] {
+            let external = format!("{prefix}.{external}.weight");
+            let canonical = format!("{prefix}.{canonical}.weight");
+            if let Some(source) = self.tensors.remove(&external) {
+                if self.contains(&canonical) {
+                    bail!("ambiguous OLMo Hybrid norm: both {external} and {canonical}");
+                }
+                self.tensors.insert(canonical, source);
+            }
+        }
+        Ok(())
+    }
+
     fn rebase_model_prefix(mut self, wrapper_prefix: &str) -> Result<Self> {
         let prefix = format!("{wrapper_prefix}.");
         let names = self
@@ -38448,6 +41148,46 @@ impl Gpt2TensorStore {
             );
         }
         Ok(decode_transformer_float_source(name, &source)?.values)
+    }
+
+    fn take_expected_one_of(&mut self, name: &str, expected: &[&[usize]]) -> Result<Vec<f32>> {
+        let source = self
+            .tensors
+            .remove(name)
+            .with_context(|| format!("missing GPT-2 tensor {name:?}"))?;
+        if !expected.iter().any(|shape| source.shape.as_slice() == *shape) {
+            bail!(
+                "tensor {name:?} has shape {:?}; expected one of {expected:?}",
+                source.shape
+            );
+        }
+        Ok(decode_transformer_float_source(name, &source)?.values)
+    }
+
+    fn take_expected_conv1d(
+        &mut self,
+        name: &str,
+        channels: usize,
+        kernel: usize,
+        allow_flat: bool,
+    ) -> Result<Vec<f32>> {
+        let expected_flat = [channels, kernel];
+        let expected_channel_major = [channels, 1, kernel];
+        let shape = self
+            .tensors
+            .get(name)
+            .with_context(|| format!("missing GPT-2 tensor {name:?}"))?
+            .shape
+            .clone();
+        if shape != expected_channel_major && !(allow_flat && shape == expected_flat) {
+            if allow_flat {
+                bail!(
+                    "tensor {name:?} has shape {shape:?}; expected {expected_channel_major:?} or {expected_flat:?}"
+                );
+            }
+            bail!("tensor {name:?} has shape {shape:?}; expected {expected_channel_major:?}");
+        }
+        Ok(decode_transformer_float_source(name, &self.tensors.remove(name).expect("conv tensor"))?.values)
     }
 
     /// Remove a tensor from the checkpoint index without decoding its payload.
@@ -46168,15 +48908,17 @@ fn load_qwen_hybrid_gated_delta_nets(
                     format!("KimiLinear linear_attn_config.{field} must be a positive integer")
                 })
         };
-        if linear
+        // The published Kimi-Linear class always builds the factorized
+        // g_a_proj/g_b_proj pair and ignores this flag, so the checkpoint's
+        // tensors decide the gate layout. The flag is type-checked only.
+        linear
             .get("use_full_rank_gate")
-            .and_then(serde_json::Value::as_bool)
-            != Some(true)
-        {
-            bail!(
-                    "KimiLinear native KDA currently requires linear_attn_config.use_full_rank_gate=true"
-                );
-        }
+            .map(|value| {
+                value.as_bool().context(
+                    "KimiLinear linear_attn_config.use_full_rank_gate must be a boolean",
+                )
+            })
+            .transpose()?;
         let conv_kernel_size = positive("short_conv_kernel_size")?;
         let num_heads = positive("num_heads")?;
         let head_dim = positive("head_dim")?;
@@ -46253,54 +48995,90 @@ fn load_qwen_hybrid_gated_delta_nets(
             }
         } else if config.architecture == VulkanTransformerArchitecture::KimiLinear {
             let low_rank = key_head_dim;
-            HostQwenGatedDeltaProjection::Kimi {
-                q: HostLinear {
-                    weight: store.take_expected(
-                        &format!("{p}.q_proj.weight"),
-                        &[key_dim, config.hidden_size],
-                    )?,
-                    bias: None,
-                },
-                k: HostLinear {
-                    weight: store.take_expected(
-                        &format!("{p}.k_proj.weight"),
-                        &[key_dim, config.hidden_size],
-                    )?,
-                    bias: None,
-                },
-                v: HostLinear {
-                    weight: store.take_expected(
-                        &format!("{p}.v_proj.weight"),
-                        &[value_dim, config.hidden_size],
-                    )?,
-                    bias: None,
-                },
-                forget_a: HostLinear {
-                    weight: store.take_expected(
-                        &format!("{p}.f_a_proj.weight"),
-                        &[low_rank, config.hidden_size],
-                    )?,
-                    bias: None,
-                },
-                forget_b: HostLinear {
-                    weight: store
-                        .take_expected(&format!("{p}.f_b_proj.weight"), &[key_dim, low_rank])?,
-                    bias: None,
-                },
-                beta: HostLinear {
-                    weight: store.take_expected(
-                        &format!("{p}.b_proj.weight"),
-                        &[num_value_heads, config.hidden_size],
-                    )?,
-                    bias: None,
-                },
-                gate: HostLinear {
-                    weight: store.take_expected(
-                        &format!("{p}.g_proj.weight"),
-                        &[value_dim, config.hidden_size],
-                    )?,
-                    bias: None,
-                },
+            let q = HostLinear {
+                weight: store.take_expected(
+                    &format!("{p}.q_proj.weight"),
+                    &[key_dim, config.hidden_size],
+                )?,
+                bias: None,
+            };
+            let k = HostLinear {
+                weight: store.take_expected(
+                    &format!("{p}.k_proj.weight"),
+                    &[key_dim, config.hidden_size],
+                )?,
+                bias: None,
+            };
+            let v = HostLinear {
+                weight: store.take_expected(
+                    &format!("{p}.v_proj.weight"),
+                    &[value_dim, config.hidden_size],
+                )?,
+                bias: None,
+            };
+            let forget_a = HostLinear {
+                weight: store.take_expected(
+                    &format!("{p}.f_a_proj.weight"),
+                    &[low_rank, config.hidden_size],
+                )?,
+                bias: None,
+            };
+            let forget_b = HostLinear {
+                weight: store
+                    .take_expected(&format!("{p}.f_b_proj.weight"), &[key_dim, low_rank])?,
+                bias: None,
+            };
+            let beta = HostLinear {
+                weight: store.take_expected(
+                    &format!("{p}.b_proj.weight"),
+                    &[num_value_heads, config.hidden_size],
+                )?,
+                bias: None,
+            };
+            let g_a = format!("{p}.g_a_proj.weight");
+            let g_b = format!("{p}.g_b_proj.weight");
+            if store.contains(&g_a) || store.contains(&g_b) {
+                if store.contains(&format!("{p}.g_proj.weight")) {
+                    bail!(
+                        "KimiLinear checkpoint carries both a full-rank g_proj and a low-rank g_a_proj/g_b_proj"
+                    );
+                }
+                // The factorized gate is the same KDA operator GLM-5.3 already
+                // executes: q/k/v, a two-stage forget gate, a two-stage output
+                // gate and a scalar beta. Only the checkpoint names differ, and
+                // both gate matrices stay separate trainable parameters.
+                HostQwenGatedDeltaProjection::Glm5 {
+                    q,
+                    k,
+                    v,
+                    forget_a,
+                    forget_b,
+                    beta,
+                    gate_a: HostLinear {
+                        weight: store.take_expected(&g_a, &[low_rank, config.hidden_size])?,
+                        bias: None,
+                    },
+                    gate_b: HostLinear {
+                        weight: store.take_expected(&g_b, &[value_dim, low_rank])?,
+                        bias: None,
+                    },
+                }
+            } else {
+                HostQwenGatedDeltaProjection::Kimi {
+                    q,
+                    k,
+                    v,
+                    forget_a,
+                    forget_b,
+                    beta,
+                    gate: HostLinear {
+                        weight: store.take_expected(
+                            &format!("{p}.g_proj.weight"),
+                            &[value_dim, config.hidden_size],
+                        )?,
+                        bias: None,
+                    },
+                }
             }
         } else if config.architecture == VulkanTransformerArchitecture::Glm5Next {
             let low_rank = key_head_dim;
@@ -46437,25 +49215,54 @@ fn load_qwen_hybrid_gated_delta_nets(
                 },
             }
         };
-        let conv_weight = if config.architecture == VulkanTransformerArchitecture::KimiLinear {
-            let mut packed = store.take_expected(
+        let kimi = config.architecture == VulkanTransformerArchitecture::KimiLinear;
+        let kimi_conv_rank_two = kimi
+            && store
+                .tensor_shape(&format!("{p}.q_conv1d.weight"))
+                .is_some_and(|shape| shape.len() == 2);
+        let kimi_a_log_rank_one = kimi
+            && store
+                .tensor_shape(&format!("{p}.A_log"))
+                .is_some_and(|shape| shape.len() == 1);
+        let olmo = config.architecture == VulkanTransformerArchitecture::OlmoHybrid;
+        let packed_name = format!("{p}.conv1d.weight");
+        let has_packed = store.contains(&packed_name);
+        if kimi || olmo {
+            let has_split = ["q", "k", "v"].iter()
+                .any(|axis| store.contains(&format!("{p}.{axis}_conv1d.weight")));
+            if has_packed && has_split {
+                bail!("ambiguous packed and separate convolution weights at {p}");
+            }
+            for name in ["conv1d", "q_conv1d", "k_conv1d", "v_conv1d"] {
+                if store.contains(&format!("{p}.{name}.bias")) {
+                    bail!("unsupported depthwise convolution bias at {p}.{name}");
+                }
+            }
+        }
+        let conv_weight = if kimi || (olmo && !has_packed) {
+            // Channel-major [Q; K; V], kernel taps contiguous. Grouped
+            // value heads expand Q/K only after this depthwise convolution.
+            let mut packed = store.take_expected_conv1d(
                 &format!("{p}.q_conv1d.weight"),
-                &[key_dim, conv_kernel_size],
+                key_dim,
+                conv_kernel_size,
+                kimi,
             )?;
-            packed.extend(store.take_expected(
+            packed.extend(store.take_expected_conv1d(
                 &format!("{p}.k_conv1d.weight"),
-                &[key_dim, conv_kernel_size],
+                key_dim,
+                conv_kernel_size,
+                kimi,
             )?);
-            packed.extend(store.take_expected(
+            packed.extend(store.take_expected_conv1d(
                 &format!("{p}.v_conv1d.weight"),
-                &[value_dim, conv_kernel_size],
+                value_dim,
+                conv_kernel_size,
+                kimi,
             )?);
             packed
         } else {
-            store.take_expected(
-                &format!("{p}.conv1d.weight"),
-                &[conv_dim, 1, conv_kernel_size],
-            )?
+            store.take_expected(&packed_name, &[conv_dim, 1, conv_kernel_size])?
         };
         layers.push(Some(HostQwenGatedDeltaNet {
             projection,
@@ -46469,6 +49276,14 @@ fn load_qwen_hybrid_gated_delta_nets(
             },
             a_log: if config.architecture == VulkanTransformerArchitecture::Glm5Next {
                 store.take_expected(&format!("{p}.forget_gate.A_log"), &[num_value_heads])?
+            } else if config.architecture == VulkanTransformerArchitecture::KimiLinear {
+                // Kimi's published serializer uses [1, 1, heads, 1], while the
+                // maintained tiny remote-code fixture stores the same flat
+                // parameter as [heads]. Both layouts carry one value per head.
+                store.take_expected_one_of(
+                    &format!("{p}.A_log"),
+                    &[&[1, 1, num_value_heads, 1], &[num_value_heads]],
+                )?
             } else {
                 store.take_expected(&format!("{p}.A_log"), &[num_value_heads])?
             },
@@ -46500,6 +49315,11 @@ fn load_qwen_hybrid_gated_delta_nets(
             } else {
                 1.0
             },
+            // The published SiLU KimiLinearForgetGate has no lower bound: it
+            // applies -exp(A_log) * softplus(g + dt_bias), so serialized
+            // gate_lower_bound is not used for that class. The maintained
+            // Kimi-K3 SiTU remote class does pass gate_lower_bound as the safe
+            // gate lower bound; keep the two config contracts distinct.
             safe_gate_lower_bound: if config.architecture == VulkanTransformerArchitecture::Glm5Next
             {
                 package
@@ -46507,7 +49327,9 @@ fn load_qwen_hybrid_gated_delta_nets(
                     .filter(|value| !value.is_null())
                     .and_then(serde_json::Value::as_f64)
                     .map(|value| value as f32)
-            } else if config.architecture == VulkanTransformerArchitecture::KimiLinear {
+            } else if config.architecture == VulkanTransformerArchitecture::KimiLinear
+                && config.activation_function == "situ"
+            {
                 package
                     .get("linear_attn_config")
                     .and_then(serde_json::Value::as_object)
@@ -46518,11 +49340,22 @@ fn load_qwen_hybrid_gated_delta_nets(
             } else {
                 None
             },
-            norm_epsilon: if config.architecture == VulkanTransformerArchitecture::OlmoHybrid {
+            // KimiLinearRMSNormGated is built with config.rms_norm_eps; the GLM
+            // Q/K route keeps its class-default epsilon.
+            norm_epsilon: if config.architecture == VulkanTransformerArchitecture::KimiLinear {
+                package
+                    .get("rms_norm_eps")
+                    .and_then(serde_json::Value::as_f64)
+                    .map(|value| value as f32)
+                    .filter(|value| value.is_finite() && *value > 0.0)
+                    .context("KimiLinear rms_norm_eps must be finite and positive")?
+            } else if config.architecture == VulkanTransformerArchitecture::OlmoHybrid {
                 1.0e-5
             } else {
                 1.0e-6
             },
+            kimi_conv_rank_two,
+            kimi_a_log_rank_one,
         }));
     }
     Ok(Some(layers))
@@ -46649,6 +49482,33 @@ fn load_qwen_hybrid_attention_gates(
         .and_then(serde_json::Value::as_bool)
         .unwrap_or(false);
     let mut store = load_llama_layout_tensor_store(model_dir)?;
+    // KimiLinear accepted `mla_use_output_gate` in Transformers 5.25 without a
+    // g_proj module. The tensor table, not the flag alone, is the contract.
+    // A partial table is an error rather than a silently ungated layer.
+    let kimi_gate_layers = if kimi_mla_output_gate {
+        let full: Vec<usize> = (0..config.num_layers)
+            .filter(|layer| !config.layer_uses_linear_attention(*layer))
+            .collect();
+        let present: Vec<usize> = full
+            .iter()
+            .copied()
+            .filter(|layer| {
+                store.contains(&format!(
+                    "model.layers.{layer}.self_attn.g_proj.weight"
+                ))
+            })
+            .collect();
+        if !present.is_empty() && present.len() != full.len() {
+            bail!(
+                "KimiLinear output-gate checkpoint has g_proj for {} of {} full-attention layers",
+                present.len(),
+                full.len()
+            );
+        }
+        present
+    } else {
+        Vec::new()
+    };
     let backbone_prefix = [
         "model",
         "model.language_model",
@@ -46681,7 +49541,7 @@ fn load_qwen_hybrid_attention_gates(
             continue;
         }
         if config.architecture == VulkanTransformerArchitecture::KimiLinear {
-            if !kimi_mla_output_gate {
+            if kimi_gate_layers.is_empty() {
                 gates.push(None);
                 continue;
             }
@@ -47167,6 +50027,9 @@ fn load_llama_weights_with_head_policy(
                     | VulkanTransformerArchitecture::Glm5Next
                     | VulkanTransformerArchitecture::KimiLinear
             );
+        if config.architecture == VulkanTransformerArchitecture::OlmoHybrid {
+            store.normalize_olmo_hybrid_norms(&p)?;
+        }
         let qwen_linear_attention = hybrid_gated_delta && config.layer_uses_linear_attention(layer);
         let kimi_sparse_moe = config.architecture == VulkanTransformerArchitecture::KimiLinear
             && config.layer_uses_moe(layer);
@@ -48062,9 +50925,21 @@ fn load_llama_weights_with_head_policy(
                 },
             )
         } else {
+            // The published Kimi-Linear converter re-serializes the dense MLP under
+            // mlp.*, while some raw checkpoints keep it in the block_sparse_moe
+            // namespace next to the sparse layers. Select by the actual tensor
+            // namespace present instead of rejecting one pack layout.
+            let mlp_prefix = if config.architecture == VulkanTransformerArchitecture::KimiLinear
+                && !store.contains(&format!("{p}.mlp.gate_proj.weight"))
+            {
+                "block_sparse_moe"
+            } else {
+                "mlp"
+            };
             let c_gate = if config.uses_gated_mlp() {
                 Some(HostLinear {
-                    weight: store.take_expected(&format!("{p}.mlp.gate_proj.weight"), &[i, d])?,
+                    weight: store
+                        .take_expected(&format!("{p}.{mlp_prefix}.gate_proj.weight"), &[i, d])?,
                     bias: if configurable_mlp_bias
                         || config.architecture == VulkanTransformerArchitecture::SeedOss
                             && seed_oss_mlp_bias
@@ -48076,7 +50951,10 @@ fn load_llama_weights_with_head_policy(
                         || config.architecture == VulkanTransformerArchitecture::HyperClovax
                             && hyperclovax_mlp_bias
                     {
-                        Some(store.take_expected(&format!("{p}.mlp.gate_proj.bias"), &[i])?)
+                        Some(store.take_expected(
+                            &format!("{p}.{mlp_prefix}.gate_proj.bias"),
+                            &[i],
+                        )?)
                     } else {
                         None
                     },
@@ -48085,7 +50963,8 @@ fn load_llama_weights_with_head_policy(
                 None
             };
             let c_fc = HostLinear {
-                weight: store.take_expected(&format!("{p}.mlp.up_proj.weight"), &[i, d])?,
+                weight: store
+                    .take_expected(&format!("{p}.{mlp_prefix}.up_proj.weight"), &[i, d])?,
                 bias: if configurable_mlp_bias
                     || (config.architecture == VulkanTransformerArchitecture::Jais2
                         && jais2_mlp_bias)
@@ -48101,7 +50980,10 @@ fn load_llama_weights_with_head_policy(
                     || (config.architecture == VulkanTransformerArchitecture::HyperClovax
                         && hyperclovax_mlp_bias)
                 {
-                    Some(store.take_expected(&format!("{p}.mlp.up_proj.bias"), &[i])?)
+                    Some(store.take_expected(
+                        &format!("{p}.{mlp_prefix}.up_proj.bias"),
+                        &[i],
+                    )?)
                 } else {
                     None
                 },
@@ -48111,6 +50993,16 @@ fn load_llama_weights_with_head_policy(
         let c_mlp_proj = HostLinear {
             weight: if kimi_sparse_moe {
                 vec![0.0; d * i]
+            } else if config.architecture == VulkanTransformerArchitecture::KimiLinear {
+                let dense_prefix = if store.contains(&format!("{p}.mlp.down_proj.weight")) {
+                    "mlp"
+                } else {
+                    "block_sparse_moe"
+                };
+                store.take_expected(
+                    &format!("{p}.{dense_prefix}.down_proj.weight"),
+                    &[d, i],
+                )?
             } else if config.architecture == VulkanTransformerArchitecture::Llama4Text {
                 if config.layer_uses_moe(layer) {
                     let moe = config
@@ -50243,7 +53135,12 @@ fn load_mixtral_moe_layers(
     } else {
         serde_json::Value::Null
     };
-    let kimi_routed_hidden = if config.architecture == VulkanTransformerArchitecture::KimiLinear {
+    // Serialized Kimi configs can carry latent-MoE fields from earlier drafts
+    // even when the checkpoint stores full-width experts (and the published
+    // class ignores them). Only take the latent path per layer when the
+    // checkpoint actually contains its routed_expert_down_proj tensor, and
+    // fail closed if that latent layout lacks the required config fields.
+    let package_kimi_routed_hidden = if config.architecture == VulkanTransformerArchitecture::KimiLinear {
         package_config
             .get("routed_expert_hidden_size")
             .filter(|value| !value.is_null())
@@ -50252,15 +53149,13 @@ fn load_mixtral_moe_layers(
                     .as_u64()
                     .and_then(|value| usize::try_from(value).ok())
                     .filter(|value| *value != 0)
-                    .context(
-                        "KimiLinear routed_expert_hidden_size must be a positive integer or null",
-                    )
+                    .context("KimiLinear routed_expert_hidden_size must be a positive integer or null")
             })
             .transpose()?
     } else {
         None
     };
-    let kimi_latent_moe_use_norm =
+    let package_kimi_latent_moe_use_norm =
         if config.architecture == VulkanTransformerArchitecture::KimiLinear {
             match package_config.get("latent_moe_use_norm") {
                 Some(value) if !value.is_null() => value
@@ -50271,9 +53166,6 @@ fn load_mixtral_moe_layers(
         } else {
             false
         };
-    if kimi_latent_moe_use_norm && kimi_routed_hidden.is_none() {
-        bail!("KimiLinear latent_moe_use_norm=true requires routed_expert_hidden_size");
-    }
     let deepseek_v4_hash_layers = deepseek_v4_hash_moe_mask(&package_config, config.num_layers)?;
     let aria_mlp_bias = if config.architecture == VulkanTransformerArchitecture::AriaText {
         package_config
@@ -50392,8 +53284,18 @@ fn load_mixtral_moe_layers(
             };
         let mut experts = Vec::with_capacity(moe.num_experts.saturating_sub(1));
         let mut owned_expert0 = None;
+        let kimi_latent_layer = config.architecture == VulkanTransformerArchitecture::KimiLinear
+            && store.contains(&format!("{p}.block_sparse_moe.routed_expert_down_proj.weight"));
+        if kimi_latent_layer && package_kimi_routed_hidden.is_none() {
+            bail!("KimiLinear latent MoE checkpoint requires routed_expert_hidden_size");
+        }
+        let layer_kimi_routed_hidden = if kimi_latent_layer {
+            package_kimi_routed_hidden
+        } else {
+            None
+        };
         if config.architecture == VulkanTransformerArchitecture::KimiLinear {
-            let routed_hidden = kimi_routed_hidden.unwrap_or(d);
+            let routed_hidden = layer_kimi_routed_hidden.unwrap_or(d);
             let mut load_expert = |expert_index: usize| -> Result<HostMoeExpert> {
                 let expert = format!("{p}.block_sparse_moe.experts.{expert_index}");
                 Ok(HostMoeExpert {
@@ -50675,6 +53577,8 @@ fn load_mixtral_moe_layers(
                 | VulkanTransformerArchitecture::Afmoe
                 | VulkanTransformerArchitecture::Laguna
                 | VulkanTransformerArchitecture::HyV3
+                | VulkanTransformerArchitecture::DeepseekV2
+                | VulkanTransformerArchitecture::DeepseekV3
         ) || (config.architecture == VulkanTransformerArchitecture::Cohere2Moe
             && moe.shared_expert_intermediate_size > 0)
             || (config.architecture == VulkanTransformerArchitecture::Ernie45Moe
@@ -50874,7 +53778,7 @@ fn load_mixtral_moe_layers(
             (None, None)
         };
         let latent = if config.architecture == VulkanTransformerArchitecture::KimiLinear {
-            if let Some(routed_hidden) = kimi_routed_hidden {
+            if let Some(routed_hidden) = layer_kimi_routed_hidden {
                 Some(HostMoeLatent {
                     hidden_size: routed_hidden,
                     down_proj: HostLinear {
@@ -50884,7 +53788,7 @@ fn load_mixtral_moe_layers(
                         )?,
                         bias: None,
                     },
-                    norm: if kimi_latent_moe_use_norm {
+                    norm: if package_kimi_latent_moe_use_norm {
                         Some(HostLayerNorm {
                             weight: store.take_expected(
                                 &format!("{p}.block_sparse_moe.routed_expert_norm.weight"),
@@ -51586,6 +54490,7 @@ struct TransformerLayerTape {
     post_attention_norm_rstd: GpuBuffer,
     kimi_attention_input: GpuBuffer,
     residual1: GpuBuffer,
+    phi_parallel_residual_sum: GpuBuffer,
     kimi_mlp_input: GpuBuffer,
     ln2: GpuBuffer,
     ln2_mean: GpuBuffer,
@@ -51602,51 +54507,51 @@ struct TransformerLayerTape {
     post_mlp_norm_rstd: GpuBuffer,
     output: GpuBuffer,
 
-    grad_mlp_activation: GpuBuffer,
-    grad_mlp_activation_pre_dropout: GpuBuffer,
-    grad_mlp_gate_activation: GpuBuffer,
-    grad_mlp_gate_pre: GpuBuffer,
-    grad_mlp_pre: GpuBuffer,
-    grad_ln2_up: GpuBuffer,
-    grad_ln2_gate: GpuBuffer,
-    grad_ln2: GpuBuffer,
-    grad_residual1_mlp: GpuBuffer,
-    grad_residual1: GpuBuffer,
-    grad_mlp_residual_branch: GpuBuffer,
-    grad_post_mlp_norm: GpuBuffer,
-    grad_mlp_output: GpuBuffer,
-    grad_attention_residual_branch: GpuBuffer,
-    grad_post_attention_norm: GpuBuffer,
-    grad_attention_projection: GpuBuffer,
-    grad_attention: GpuBuffer,
-    grad_attention_ungated: GpuBuffer,
-    grad_attention_gate_values: GpuBuffer,
-    grad_attention_gate_pre: GpuBuffer,
-    grad_attention_gate_input: GpuBuffer,
-    grad_attention_linear_input: GpuBuffer,
-    grad_kimi_attention_input: GpuBuffer,
-    grad_kimi_mlp_input: GpuBuffer,
-    grad_q: GpuBuffer,
-    grad_k: GpuBuffer,
-    grad_v: GpuBuffer,
-    grad_q_preclip: GpuBuffer,
-    grad_k_preclip: GpuBuffer,
-    grad_v_preclip: GpuBuffer,
-    grad_q_norm: GpuBuffer,
-    grad_k_norm: GpuBuffer,
-    grad_v_norm: GpuBuffer,
-    grad_q_rotary: GpuBuffer,
-    grad_k_rotary: GpuBuffer,
-    grad_v_rotary: GpuBuffer,
-    grad_qkv: GpuBuffer,
-    grad_qkv_preclip: GpuBuffer,
-    grad_ln1_q: GpuBuffer,
-    grad_ln1_k: GpuBuffer,
-    grad_ln1_v: GpuBuffer,
-    grad_ln1_qk: GpuBuffer,
-    grad_ln1: GpuBuffer,
-    grad_input_attention: GpuBuffer,
-    grad_input: GpuBuffer,
+    grad_mlp_activation: ReverseBuffer,
+    grad_mlp_activation_pre_dropout: ReverseBuffer,
+    grad_mlp_gate_activation: ReverseBuffer,
+    grad_mlp_gate_pre: ReverseBuffer,
+    grad_mlp_pre: ReverseBuffer,
+    grad_ln2_up: ReverseBuffer,
+    grad_ln2_gate: ReverseBuffer,
+    grad_ln2: ReverseBuffer,
+    grad_residual1_mlp: ReverseBuffer,
+    grad_residual1: ReverseBuffer,
+    grad_mlp_residual_branch: ReverseBuffer,
+    grad_post_mlp_norm: ReverseBuffer,
+    grad_mlp_output: ReverseBuffer,
+    grad_attention_residual_branch: ReverseBuffer,
+    grad_post_attention_norm: ReverseBuffer,
+    grad_attention_projection: ReverseBuffer,
+    grad_attention: ReverseBuffer,
+    grad_attention_ungated: ReverseBuffer,
+    grad_attention_gate_values: ReverseBuffer,
+    grad_attention_gate_pre: ReverseBuffer,
+    grad_attention_gate_input: ReverseBuffer,
+    grad_attention_linear_input: ReverseBuffer,
+    grad_kimi_attention_input: ReverseBuffer,
+    grad_kimi_mlp_input: ReverseBuffer,
+    grad_q: ReverseBuffer,
+    grad_k: ReverseBuffer,
+    grad_v: ReverseBuffer,
+    grad_q_preclip: ReverseBuffer,
+    grad_k_preclip: ReverseBuffer,
+    grad_v_preclip: ReverseBuffer,
+    grad_q_norm: ReverseBuffer,
+    grad_k_norm: ReverseBuffer,
+    grad_v_norm: ReverseBuffer,
+    grad_q_rotary: ReverseBuffer,
+    grad_k_rotary: ReverseBuffer,
+    grad_v_rotary: ReverseBuffer,
+    grad_qkv: ReverseBuffer,
+    grad_qkv_preclip: ReverseBuffer,
+    grad_ln1_q: ReverseBuffer,
+    grad_ln1_k: ReverseBuffer,
+    grad_ln1_v: ReverseBuffer,
+    grad_ln1_qk: ReverseBuffer,
+    grad_ln1: ReverseBuffer,
+    grad_input_attention: ReverseBuffer,
+    grad_input: ReverseBuffer,
 }
 
 impl TransformerLayerTape {
@@ -51726,6 +54631,7 @@ impl TransformerLayerTape {
             post_attention_norm_rstd: GpuBuffer::zeros_f32(device, rows)?,
             kimi_attention_input: GpuBuffer::zeros_f32(device, hd)?,
             residual1: GpuBuffer::zeros_f32(device, hd)?,
+            phi_parallel_residual_sum: GpuBuffer::zeros_f32(device, hd)?,
             kimi_mlp_input: GpuBuffer::zeros_f32(device, hd)?,
             ln2: GpuBuffer::zeros_f32(device, hd)?,
             ln2_mean: GpuBuffer::zeros_f32(device, rows)?,
@@ -51741,51 +54647,51 @@ impl TransformerLayerTape {
             post_mlp_norm_mean: GpuBuffer::zeros_f32(device, rows)?,
             post_mlp_norm_rstd: GpuBuffer::zeros_f32(device, rows)?,
             output: GpuBuffer::zeros_f32(device, hd)?,
-            grad_mlp_activation: GpuBuffer::zeros_f32(device, mlp)?,
-            grad_mlp_activation_pre_dropout: GpuBuffer::zeros_f32(device, mlp)?,
-            grad_mlp_gate_activation: GpuBuffer::zeros_f32(device, mlp)?,
-            grad_mlp_gate_pre: GpuBuffer::zeros_f32(device, mlp)?,
-            grad_mlp_pre: GpuBuffer::zeros_f32(device, mlp)?,
-            grad_ln2_up: GpuBuffer::zeros_f32(device, hd)?,
-            grad_ln2_gate: GpuBuffer::zeros_f32(device, hd)?,
-            grad_ln2: GpuBuffer::zeros_f32(device, hd)?,
-            grad_residual1_mlp: GpuBuffer::zeros_f32(device, hd)?,
-            grad_residual1: GpuBuffer::zeros_f32(device, hd)?,
-            grad_mlp_residual_branch: GpuBuffer::zeros_f32(device, hd)?,
-            grad_post_mlp_norm: GpuBuffer::zeros_f32(device, hd)?,
-            grad_mlp_output: GpuBuffer::zeros_f32(device, hd)?,
-            grad_attention_residual_branch: GpuBuffer::zeros_f32(device, hd)?,
-            grad_post_attention_norm: GpuBuffer::zeros_f32(device, hd)?,
-            grad_attention_projection: GpuBuffer::zeros_f32(device, hd)?,
-            grad_attention: GpuBuffer::zeros_f32(device, attention)?,
-            grad_attention_ungated: GpuBuffer::zeros_f32(device, attention)?,
-            grad_attention_gate_values: GpuBuffer::zeros_f32(device, attention)?,
-            grad_attention_gate_pre: GpuBuffer::zeros_f32(device, attention)?,
-            grad_attention_gate_input: GpuBuffer::zeros_f32(device, hd)?,
-            grad_attention_linear_input: GpuBuffer::zeros_f32(device, hd)?,
-            grad_kimi_attention_input: GpuBuffer::zeros_f32(device, hd)?,
-            grad_kimi_mlp_input: GpuBuffer::zeros_f32(device, hd)?,
-            grad_q: GpuBuffer::zeros_f32(device, q)?,
-            grad_k: GpuBuffer::zeros_f32(device, key)?,
-            grad_v: GpuBuffer::zeros_f32(device, value)?,
-            grad_q_preclip: GpuBuffer::zeros_f32(device, q)?,
-            grad_k_preclip: GpuBuffer::zeros_f32(device, key)?,
-            grad_v_preclip: GpuBuffer::zeros_f32(device, value)?,
-            grad_q_norm: GpuBuffer::zeros_f32(device, q)?,
-            grad_k_norm: GpuBuffer::zeros_f32(device, key)?,
-            grad_v_norm: GpuBuffer::zeros_f32(device, value)?,
-            grad_q_rotary: GpuBuffer::zeros_f32(device, q)?,
-            grad_k_rotary: GpuBuffer::zeros_f32(device, key)?,
-            grad_v_rotary: GpuBuffer::zeros_f32(device, value)?,
-            grad_qkv: GpuBuffer::zeros_f32(device, qkv)?,
-            grad_qkv_preclip: GpuBuffer::zeros_f32(device, qkv)?,
-            grad_ln1_q: GpuBuffer::zeros_f32(device, hd)?,
-            grad_ln1_k: GpuBuffer::zeros_f32(device, hd)?,
-            grad_ln1_v: GpuBuffer::zeros_f32(device, hd)?,
-            grad_ln1_qk: GpuBuffer::zeros_f32(device, hd)?,
-            grad_ln1: GpuBuffer::zeros_f32(device, hd)?,
-            grad_input_attention: GpuBuffer::zeros_f32(device, hd)?,
-            grad_input: GpuBuffer::zeros_f32(device, hd)?,
+            grad_mlp_activation: ReverseBuffer::zeros_f32(device, mlp)?,
+            grad_mlp_activation_pre_dropout: ReverseBuffer::zeros_f32(device, mlp)?,
+            grad_mlp_gate_activation: ReverseBuffer::zeros_f32(device, mlp)?,
+            grad_mlp_gate_pre: ReverseBuffer::zeros_f32(device, mlp)?,
+            grad_mlp_pre: ReverseBuffer::zeros_f32(device, mlp)?,
+            grad_ln2_up: ReverseBuffer::zeros_f32(device, hd)?,
+            grad_ln2_gate: ReverseBuffer::zeros_f32(device, hd)?,
+            grad_ln2: ReverseBuffer::zeros_f32(device, hd)?,
+            grad_residual1_mlp: ReverseBuffer::zeros_f32(device, hd)?,
+            grad_residual1: ReverseBuffer::zeros_f32(device, hd)?,
+            grad_mlp_residual_branch: ReverseBuffer::zeros_f32(device, hd)?,
+            grad_post_mlp_norm: ReverseBuffer::zeros_f32(device, hd)?,
+            grad_mlp_output: ReverseBuffer::zeros_f32(device, hd)?,
+            grad_attention_residual_branch: ReverseBuffer::zeros_f32(device, hd)?,
+            grad_post_attention_norm: ReverseBuffer::zeros_f32(device, hd)?,
+            grad_attention_projection: ReverseBuffer::zeros_f32(device, hd)?,
+            grad_attention: ReverseBuffer::zeros_f32(device, attention)?,
+            grad_attention_ungated: ReverseBuffer::zeros_f32(device, attention)?,
+            grad_attention_gate_values: ReverseBuffer::zeros_f32(device, attention)?,
+            grad_attention_gate_pre: ReverseBuffer::zeros_f32(device, attention)?,
+            grad_attention_gate_input: ReverseBuffer::zeros_f32(device, hd)?,
+            grad_attention_linear_input: ReverseBuffer::zeros_f32(device, hd)?,
+            grad_kimi_attention_input: ReverseBuffer::zeros_f32(device, hd)?,
+            grad_kimi_mlp_input: ReverseBuffer::zeros_f32(device, hd)?,
+            grad_q: ReverseBuffer::zeros_f32(device, q)?,
+            grad_k: ReverseBuffer::zeros_f32(device, key)?,
+            grad_v: ReverseBuffer::zeros_f32(device, value)?,
+            grad_q_preclip: ReverseBuffer::zeros_f32(device, q)?,
+            grad_k_preclip: ReverseBuffer::zeros_f32(device, key)?,
+            grad_v_preclip: ReverseBuffer::zeros_f32(device, value)?,
+            grad_q_norm: ReverseBuffer::zeros_f32(device, q)?,
+            grad_k_norm: ReverseBuffer::zeros_f32(device, key)?,
+            grad_v_norm: ReverseBuffer::zeros_f32(device, value)?,
+            grad_q_rotary: ReverseBuffer::zeros_f32(device, q)?,
+            grad_k_rotary: ReverseBuffer::zeros_f32(device, key)?,
+            grad_v_rotary: ReverseBuffer::zeros_f32(device, value)?,
+            grad_qkv: ReverseBuffer::zeros_f32(device, qkv)?,
+            grad_qkv_preclip: ReverseBuffer::zeros_f32(device, qkv)?,
+            grad_ln1_q: ReverseBuffer::zeros_f32(device, hd)?,
+            grad_ln1_k: ReverseBuffer::zeros_f32(device, hd)?,
+            grad_ln1_v: ReverseBuffer::zeros_f32(device, hd)?,
+            grad_ln1_qk: ReverseBuffer::zeros_f32(device, hd)?,
+            grad_ln1: ReverseBuffer::zeros_f32(device, hd)?,
+            grad_input_attention: ReverseBuffer::zeros_f32(device, hd)?,
+            grad_input: ReverseBuffer::zeros_f32(device, hd)?,
         })
     }
 }
@@ -51891,6 +54797,7 @@ struct VulkanCrossAttention {
     attention_scale: f32,
     attention_softcap: f32,
     pre_norm: bool,
+    android_eager_cross_attention: bool,
     q_proj: VulkanLinear,
     k_proj: VulkanLinear,
     v_proj: VulkanLinear,
@@ -51997,6 +54904,7 @@ impl VulkanCrossAttention {
             attention_scale,
             attention_softcap,
             pre_norm,
+            android_eager_cross_attention: false,
             q_proj: make_linear(hidden, attention_hidden, host.q_proj)?,
             k_proj: make_linear(encoder_hidden_size, key_value_hidden, host.k_proj)?,
             v_proj: make_linear(encoder_hidden_size, key_value_hidden, host.v_proj)?,
@@ -52045,6 +54953,7 @@ impl VulkanCrossAttention {
             attention_scale: self.attention_scale,
             attention_softcap: self.attention_softcap,
             pre_norm: self.pre_norm,
+            android_eager_cross_attention: self.android_eager_cross_attention,
             q_proj: self.q_proj.replicate_shared_base()?,
             k_proj: self.k_proj.replicate_shared_base()?,
             v_proj: self.v_proj.replicate_shared_base()?,
@@ -52207,28 +55116,69 @@ impl VulkanCrossAttention {
             kv_page_table_stride: 1,
             unfused_qk: 0,
         };
-        kernels.attention_forward.record_dispatch(
-            commands,
-            &[
-                q,
-                &self.tape.k,
-                &self.tape.v,
-                query_mask,
-                encoder_mask,
-                alibi_scratch,
-                &self.tape.attention,
-                &self.sink,
-                &self.sink,
-                query_mask,
-                query_mask,
-            ],
-            bytemuck::bytes_of(&push),
-            [
-                query_seq_len as u32,
-                self.num_heads as u32,
-                batch_size as u32,
-            ],
-        )?;
+        #[cfg(target_os = "android")]
+        let push = if kernels.android_seq2seq_attention {
+            android_joint_attention_push(kernels, push)
+        } else {
+            push
+        };
+        let attention_bindings = [
+            q,
+            &self.tape.k,
+            &self.tape.v,
+            query_mask,
+            encoder_mask,
+            alibi_scratch,
+            &self.tape.attention,
+            &self.sink,
+            &self.sink,
+            query_mask,
+            query_mask,
+        ];
+        let mut attention_dispatched = false;
+        if kernels.android_seq2seq_attention && android_joint_attention_supported(&push) {
+            if let Some(kernel) = kernels
+                .android_seq2seq_eager_attention
+                .as_ref()
+                .filter(|_| self.android_eager_cross_attention)
+            {
+                let rows = batch_size as u64 * self.num_heads as u64 * query_seq_len as u64;
+                let groups = ((rows + 63) / 64) as u32;
+                kernel.record_dispatch(
+                    commands,
+                    &attention_bindings,
+                    bytemuck::bytes_of(&push),
+                    [groups, 1, 1],
+                )?;
+                attention_dispatched = true;
+            } else if let Some(kernel) = kernels
+                .rdna3_short_attention
+                .as_ref()
+                .filter(|_| rdna3_short_attention_supported(&push))
+            {
+                let rows = batch_size as u64 * self.num_heads as u64 * query_seq_len as u64;
+                let groups = ((rows + 63) / 64) as u32;
+                kernel.record_dispatch(
+                    commands,
+                    &attention_bindings,
+                    bytemuck::bytes_of(&push),
+                    [groups, 1, 1],
+                )?;
+                attention_dispatched = true;
+            }
+        }
+        if !attention_dispatched {
+            kernels.attention_forward.record_dispatch(
+                commands,
+                &attention_bindings,
+                bytemuck::bytes_of(&push),
+                [
+                    query_seq_len as u32,
+                    self.num_heads as u32,
+                    batch_size as u32,
+                ],
+            )?;
+        }
         record_transformer_linear_forward(
             &self.out_proj,
             commands,
@@ -52399,36 +55349,73 @@ impl VulkanCrossAttention {
             kv_page_table_stride: 1,
             unfused_qk: 0,
         };
-        kernels.attention_backward.record_dispatch(
-            commands,
-            &[
-                if self.query_scale != 1.0 {
-                    &self.tape.q_scaled
-                } else {
-                    &self.tape.q
-                },
-                &self.tape.k,
-                &self.tape.v,
-                query_mask,
-                encoder_mask,
-                alibi_scratch,
-                &self.tape.grad_attention,
-                if self.query_scale != 1.0 {
-                    &self.tape.grad_q_scaled
-                } else {
-                    &self.tape.grad_q
-                },
-                &self.tape.grad_k,
-                &self.tape.grad_v,
-                &self.sink,
-                &self.grad_sink,
-                &self.sink,
-                &self.grad_sink,
-                query_mask,
-            ],
-            bytemuck::bytes_of(&push.as_backward_push(0, 1)),
-            [self.num_heads as u32, batch_size as u32, 1],
-        )?;
+        #[cfg(target_os = "android")]
+        let push = if kernels.android_seq2seq_attention {
+            android_joint_attention_push(kernels, push)
+        } else {
+            push
+        };
+        let backward_bindings = [
+            if self.query_scale != 1.0 {
+                &self.tape.q_scaled
+            } else {
+                &self.tape.q
+            },
+            &self.tape.k,
+            &self.tape.v,
+            query_mask,
+            encoder_mask,
+            alibi_scratch,
+            &self.tape.grad_attention,
+            if self.query_scale != 1.0 {
+                &self.tape.grad_q_scaled
+            } else {
+                &self.tape.grad_q
+            },
+            &self.tape.grad_k,
+            &self.tape.grad_v,
+            &self.sink,
+            &self.grad_sink,
+            &self.sink,
+            &self.grad_sink,
+            query_mask,
+        ];
+        let mut attention_dispatched = false;
+        if kernels.android_seq2seq_attention && android_joint_attention_supported(&push) {
+            if let Some(kernel) = kernels
+                .android_seq2seq_eager_attention_backward
+                .as_ref()
+                .filter(|_| self.android_eager_cross_attention)
+            {
+                kernel.record_dispatch(
+                    commands,
+                    &backward_bindings,
+                    bytemuck::bytes_of(&push.as_backward_push(0, 1)),
+                    [self.num_key_value_heads as u32, 1, 1],
+                )?;
+                attention_dispatched = true;
+            } else if let Some(kernel) = kernels
+                .rdna3_short_attention_backward
+                .as_ref()
+                .filter(|_| rdna3_short_attention_supported(&push))
+            {
+                kernel.record_dispatch(
+                    commands,
+                    &backward_bindings,
+                    bytemuck::bytes_of(&push.as_backward_push(0, 1)),
+                    [self.num_key_value_heads as u32, batch_size as u32, 1],
+                )?;
+                attention_dispatched = true;
+            }
+        }
+        if !attention_dispatched {
+            kernels.attention_backward.record_dispatch(
+                commands,
+                &backward_bindings,
+                bytemuck::bytes_of(&push.as_backward_push(0, 1)),
+                [self.num_heads as u32, batch_size as u32, 1],
+            )?;
+        }
         let attention_query = if self.pre_norm {
             &self.tape.normalized_query
         } else {
@@ -52478,26 +55465,49 @@ impl VulkanCrossAttention {
             &self.tape.grad_encoder_v,
             key_value_rows,
         )?;
+        let residual_rms_association = self.pre_norm
+            && kernels.android_seq2seq_attention
+            && self.norm.rms
+            && !self.norm.pow_rstd
+            && self.norm.dim.is_multiple_of(8)
+            && self.norm.extra_rsqrt_refinement == 3;
         if self.pre_norm {
-            self.norm.record_backward(
+            if residual_rms_association {
+                self.norm.record_backward_with_residual(
+                    commands,
+                    kernels,
+                    query_input,
+                    &self.tape.grad_normalized_query,
+                    &self.tape.norm_mean,
+                    &self.tape.norm_rstd,
+                    grad_residual,
+                    &self.tape.grad_query_attention,
+                    &self.tape.grad_query_input,
+                    query_rows,
+                )?;
+            } else {
+                self.norm.record_backward(
+                    commands,
+                    kernels,
+                    query_input,
+                    &self.tape.grad_normalized_query,
+                    &self.tape.norm_mean,
+                    &self.tape.norm_rstd,
+                    &self.tape.grad_query_attention,
+                    query_rows,
+                )?;
+            }
+        }
+        if !residual_rms_association {
+            record_add(
                 commands,
                 kernels,
-                query_input,
-                &self.tape.grad_normalized_query,
-                &self.tape.norm_mean,
-                &self.tape.norm_rstd,
+                grad_residual,
                 &self.tape.grad_query_attention,
-                query_rows,
+                &self.tape.grad_query_input,
+                query_rows * hidden,
             )?;
         }
-        record_add(
-            commands,
-            kernels,
-            grad_residual,
-            &self.tape.grad_query_attention,
-            &self.tape.grad_query_input,
-            query_rows * hidden,
-        )?;
         record_add(
             commands,
             kernels,
@@ -52656,6 +55666,17 @@ struct VulkanMoe {
     grad_latent_after_norm: Option<GpuBuffer>,
     grad_latent_output: Option<GpuBuffer>,
     grad_latent_hidden: Option<GpuBuffer>,
+    /// Opt-in observational tape for the Android seq2seq debug probe. Never
+    /// read by model arithmetic; `None` on every production graph.
+    debug_tape: Option<VulkanMoeDebugTape>,
+}
+
+struct VulkanMoeDebugTape {
+    expert_up: Vec<GpuBuffer>,
+    expert_activation: Vec<GpuBuffer>,
+    expert_output: Vec<GpuBuffer>,
+    expert_grad_output: Vec<GpuBuffer>,
+    expert_grad_input: Vec<GpuBuffer>,
 }
 
 impl VulkanKimiAttnRes {
@@ -53300,6 +56321,39 @@ impl VulkanKimiAttnResStack {
 }
 
 impl VulkanMoe {
+    /// Allocate bounded per-expert forward observables for the diagnostic probe.
+    /// Existing buffers are copied after each expert; arithmetic is unchanged.
+    fn enable_debug_tape(
+        &mut self,
+        device: &VulkanDevice,
+        rows: usize,
+        intermediate: usize,
+    ) -> Result<()> {
+        if self.debug_tape.is_some() {
+            return Ok(());
+        }
+        let mut expert_up = Vec::with_capacity(self.num_experts);
+        let mut expert_activation = Vec::with_capacity(self.num_experts);
+        let mut expert_output = Vec::with_capacity(self.num_experts);
+        let mut expert_grad_output = Vec::with_capacity(self.num_experts);
+        let mut expert_grad_input = Vec::with_capacity(self.num_experts);
+        for _ in 0..self.num_experts {
+            expert_up.push(GpuBuffer::zeros_f32(device, rows * intermediate)?);
+            expert_activation.push(GpuBuffer::zeros_f32(device, rows * intermediate)?);
+            expert_output.push(GpuBuffer::zeros_f32(device, rows * self.routed_hidden)?);
+            expert_grad_output.push(GpuBuffer::zeros_f32(device, rows * self.routed_hidden)?);
+            expert_grad_input.push(GpuBuffer::zeros_f32(device, rows * self.routed_hidden)?);
+        }
+        self.debug_tape = Some(VulkanMoeDebugTape {
+            expert_up,
+            expert_activation,
+            expert_output,
+            expert_grad_output,
+            expert_grad_input,
+        });
+        Ok(())
+    }
+
     fn record_jittered_input<'a>(
         &'a self,
         commands: &mut vulkan::ComputeBatch,
@@ -53620,6 +56674,7 @@ impl VulkanMoe {
             grad_latent_hidden: has_latent
                 .then(|| GpuBuffer::zeros_f32(device, hidden_len))
                 .transpose()?,
+            debug_tape: None,
         })
     }
 
@@ -53764,6 +56819,7 @@ impl VulkanMoe {
             grad_latent_hidden: has_latent
                 .then(|| GpuBuffer::zeros_f32(device, hidden_len))
                 .transpose()?,
+            debug_tape: None,
         })
     }
 
@@ -54090,8 +57146,14 @@ impl VulkanMoe {
         } else {
             input
         };
-        self.router
-            .record_forward(commands, kernels, input, &self.routing_logits, rows)?;
+        if kernels.switch_reference.is_some() {
+            self.router.record_forward_switch_router_lane4(
+                commands, kernels, input, &self.routing_logits, rows,
+            )?;
+        } else {
+            self.router
+                .record_forward(commands, kernels, input, &self.routing_logits, rows)?;
+        }
         if let Some(tid2eid) = self.hash_router_tid2eid.as_ref() {
             let token_ids = token_ids.context("Hash-MoE forward requires token ids")?;
             let router_push = MoeHashRouterPush {
@@ -54127,16 +57189,59 @@ impl VulkanMoe {
                 capacity_group_size: capacity_group_size as u32,
                 router_logit_softcapping: self.router_logit_softcapping,
             };
-            kernels.moe_router_topk.record_dispatch(
-                commands,
-                &[
-                    &self.routing_logits,
-                    &self.router_correction_bias,
-                    &self.routing_weights,
-                ],
-                bytemuck::bytes_of(&router_push),
-                [div_ceil_u32(rows, 64), 1, 1],
-            )?;
+            if let Some(policy) = &kernels.switch_reference {
+                if !matches!(self.router_score_function, VulkanMoeRouterScoreFunction::Softmax)
+                    || self.top_k != 1
+                    || self.normalize_top_k
+                    || self.router_logit_softcapping != 0.0
+                    || self.router_group_count != 1
+                    || self.router_topk_group != 1
+                {
+                    bail!(
+                        "Android seq2seq Switch reference router requires the Switch top-1 unnormalized softmax contract"
+                    );
+                }
+                let kernel = &policy.router;
+                kernel.record_dispatch(
+                    commands,
+                    &[
+                        &self.routing_logits,
+                        &self.router_correction_bias,
+                        &self.routing_weights,
+                    ],
+                    bytemuck::bytes_of(&router_push),
+                    [div_ceil_u32(rows, 64), 1, 1],
+                )?;
+            } else {
+                let router = &kernels.moe_router_topk;
+                #[cfg(target_os = "android")]
+                let router = kernels
+                    .avx2_pair_router
+                    .as_ref()
+                    .filter(|_| {
+                        reference_policy::android_pair_router_selected(
+                            self.router_score_function,
+                            self.normalize_top_k,
+                            self.top_k,
+                            self.num_experts,
+                            self.router_group_count,
+                            self.router_topk_group,
+                            self.expert_capacity,
+                            self.router_logit_softcapping,
+                        )
+                    })
+                    .unwrap_or(router);
+                router.record_dispatch(
+                    commands,
+                    &[
+                        &self.routing_logits,
+                        &self.router_correction_bias,
+                        &self.routing_weights,
+                    ],
+                    bytemuck::bytes_of(&router_push),
+                    [div_ceil_u32(rows, 64), 1, 1],
+                )?;
+            }
         }
         let (routed_input, routed_output) = if let Some(down_proj) = self.latent_down_proj.as_ref()
         {
@@ -54233,6 +57338,34 @@ impl VulkanMoe {
                 rng_step,
                 rng_seed,
             )?;
+            if let Some(debug) = self.debug_tape.as_ref() {
+                let up_push = ScalePush {
+                    len: (rows * intermediate) as u32,
+                    scale: 1.0,
+                };
+                kernels.scale_copy.record_dispatch(
+                    commands,
+                    &[&self.up_pre, &debug.expert_up[expert_index]],
+                    bytemuck::bytes_of(&up_push),
+                    [div_ceil_u32(rows * intermediate, 256), 1, 1],
+                )?;
+                kernels.scale_copy.record_dispatch(
+                    commands,
+                    &[&self.activation, &debug.expert_activation[expert_index]],
+                    bytemuck::bytes_of(&up_push),
+                    [div_ceil_u32(rows * intermediate, 256), 1, 1],
+                )?;
+                let out_push = ScalePush {
+                    len: (rows * routed_hidden) as u32,
+                    scale: 1.0,
+                };
+                kernels.scale_copy.record_dispatch(
+                    commands,
+                    &[&self.expert_output, &debug.expert_output[expert_index]],
+                    bytemuck::bytes_of(&out_push),
+                    [div_ceil_u32(rows * routed_hidden, 256), 1, 1],
+                )?;
+            }
             let push = MoeWeightedAccumulatePush {
                 rows: rows as u32,
                 dim: routed_hidden as u32,
@@ -54503,15 +57636,14 @@ impl VulkanMoe {
                     experts: self.num_experts as u32,
                     expert: expert_index as u32,
                 };
-                kernels.moe_row_dot.record_dispatch(
+                record_moe_routing_weight_dot(
                     commands,
-                    &[
-                        routed_grad_output,
-                        &self.expert_output,
-                        &self.grad_routing_weights,
-                    ],
-                    bytemuck::bytes_of(&expert_push),
-                    [div_ceil_u32(rows, 64), 1, 1],
+                    kernels,
+                    routed_grad_output,
+                    &self.expert_output,
+                    &self.grad_routing_weights,
+                    &expert_push,
+                    rows,
                 )?;
                 kernels.moe_row_scale.record_dispatch(
                     commands,
@@ -54590,15 +57722,14 @@ impl VulkanMoe {
                 experts: self.num_experts as u32,
                 expert: expert_index as u32,
             };
-            kernels.moe_row_dot.record_dispatch(
+            record_moe_routing_weight_dot(
                 commands,
-                &[
-                    routed_grad_output,
-                    &self.expert_output,
-                    &self.grad_routing_weights,
-                ],
-                bytemuck::bytes_of(&expert_push),
-                [div_ceil_u32(rows, 64), 1, 1],
+                kernels,
+                routed_grad_output,
+                &self.expert_output,
+                &self.grad_routing_weights,
+                &expert_push,
+                rows,
             )?;
             kernels.moe_row_scale.record_dispatch(
                 commands,
@@ -54615,13 +57746,16 @@ impl VulkanMoe {
             } else {
                 &self.activation
             };
-            down.record_backward(
+            down.record_backward_with_moe_routing(
                 commands,
                 kernels,
                 down_input,
                 &self.grad_expert_output,
                 &self.grad_product,
                 rows,
+                &self.expert_counts,
+                expert_index,
+                self.num_experts,
             )?;
             if gate.is_none() {
                 // Switch experts are ordinary DenseActDense blocks. Backprop
@@ -54661,13 +57795,16 @@ impl VulkanMoe {
                     bytemuck::bytes_of(&activation_push),
                     [div_ceil_u32(rows * intermediate, 256), 1, 1],
                 )?;
-                up.record_backward(
+                up.record_backward_with_moe_routing(
                     commands,
                     kernels,
                     routed_input,
                     &self.grad_up_pre,
                     &self.grad_expert_input,
                     rows,
+                    &self.expert_counts,
+                    expert_index,
+                    self.num_experts,
                 )?;
             } else if activation_function == "gpt_oss_swiglu" {
                 kernels.gpt_oss_swiglu_backward.record_dispatch(
@@ -54758,7 +57895,67 @@ impl VulkanMoe {
                     [div_ceil_u32(rows * intermediate, 256), 1, 1],
                 )?;
             }
-            if let Some(gate) = gate {
+            let fused_gate_up = if let Some(gate_linear) = gate {
+                let wmma_active = |linear: &VulkanLinear| {
+                    linear.wmma_allowed
+                        && kernels.wmma_mode.requested()
+                        && crate::wmma::wmma_shape_profitable(
+                            rows,
+                            linear.output_dim,
+                            linear.input_dim,
+                        )
+                };
+                kernels
+                    .android_moe_fused_gate_up()
+                    .filter(|_| {
+                        !gate_linear.has_bias
+                            && !up.has_bias
+                            && gate_linear.lora.is_none()
+                            && up.lora.is_none()
+                            && gate_linear.weight.tiered_source().is_none()
+                            && up.weight.tiered_source().is_none()
+                            && !wmma_active(gate_linear)
+                            && !wmma_active(up)
+                    })
+                    .map(|kernels_pair| (gate_linear, kernels_pair))
+            } else {
+                None
+            };
+            if let Some((gate_linear, (weight_kernel, input_kernel))) = fused_gate_up {
+                gate_linear.record_weight_grad_with_kernel(
+                    commands,
+                    kernels,
+                    weight_kernel,
+                    routed_input,
+                    &self.grad_gate_pre,
+                    rows,
+                )?;
+                up.record_weight_grad_with_kernel(
+                    commands,
+                    kernels,
+                    weight_kernel,
+                    routed_input,
+                    &self.grad_up_pre,
+                    rows,
+                )?;
+                let push = LinearPush {
+                    rows: rows as u32,
+                    input_dim: routed_hidden as u32,
+                    output_dim: intermediate as u32,
+                };
+                input_kernel.record_dispatch(
+                    commands,
+                    &[
+                        &self.grad_gate_pre,
+                        &self.grad_up_pre,
+                        &gate_linear.weight.values,
+                        &up.weight.values,
+                        &self.grad_expert_input,
+                    ],
+                    bytemuck::bytes_of(&push),
+                    [div_ceil_u32(routed_hidden, 16), div_ceil_u32(rows, 16), 1],
+                )?;
+            } else if let Some(gate) = gate {
                 gate.record_backward(
                     commands,
                     kernels,
@@ -54782,6 +57979,27 @@ impl VulkanMoe {
                     &self.grad_input_up,
                     &self.grad_expert_input,
                     rows * routed_hidden,
+                )?;
+            }
+            if let Some(debug) = self.debug_tape.as_ref() {
+                // Snapshot the per-expert routing-weighted output gradient and
+                // the authoritative expert input gradient before the next
+                // expert iteration overwrites the shared scratch buffers.
+                let debug_push = ScalePush {
+                    len: (rows * routed_hidden) as u32,
+                    scale: 1.0,
+                };
+                kernels.scale_copy.record_dispatch(
+                    commands,
+                    &[&self.grad_expert_output, &debug.expert_grad_output[expert_index]],
+                    bytemuck::bytes_of(&debug_push),
+                    [div_ceil_u32(rows * routed_hidden, 256), 1, 1],
+                )?;
+                kernels.scale_copy.record_dispatch(
+                    commands,
+                    &[&self.grad_expert_input, &debug.expert_grad_input[expert_index]],
+                    bytemuck::bytes_of(&debug_push),
+                    [div_ceil_u32(rows * routed_hidden, 256), 1, 1],
                 )?;
             }
             if expert_index == 0 {
@@ -54823,18 +58041,66 @@ impl VulkanMoe {
             routed_scaling_factor: self.routed_scaling_factor,
             router_logit_softcapping: self.router_logit_softcapping,
         };
-        kernels.moe_router_backward.record_dispatch(
-            commands,
-            &[
-                &self.routing_weights,
-                &self.grad_routing_weights,
-                &self.routing_logits,
-                &self.grad_router_logits,
-            ],
-            bytemuck::bytes_of(&router_push),
-            [div_ceil_u32(rows, 64), 1, 1],
-        )?;
-        self.router.record_backward(
+        if let Some(policy) = &kernels.switch_reference {
+            if !matches!(
+                self.router_score_function,
+                VulkanMoeRouterScoreFunction::Softmax
+            ) || self.top_k != 1
+                || self.normalize_top_k
+                || self.router_logit_softcapping != 0.0
+                || self.router_group_count != 1
+                || self.router_topk_group != 1
+            {
+                bail!(
+                    "Android seq2seq Switch reference router backward requires the Switch top-1 unnormalized softmax contract"
+                );
+            }
+            let kernel = &policy.router_backward;
+            kernel.record_dispatch(
+                commands,
+                &[
+                    &self.routing_weights,
+                    &self.grad_routing_weights,
+                    &self.routing_logits,
+                    &self.grad_router_logits,
+                ],
+                bytemuck::bytes_of(&router_push),
+                [div_ceil_u32(rows, 64), 1, 1],
+            )?;
+        } else if let Some(kernel) = kernels.android_moe_router_backward_for(
+            self.router_score_function,
+            self.normalize_top_k,
+            self.top_k,
+            self.routed_scaling_factor,
+            self.router_logit_softcapping,
+            self.router_group_count,
+            self.router_topk_group,
+        ) {
+            kernel.record_dispatch(
+                commands,
+                &[
+                    &self.routing_weights,
+                    &self.grad_routing_weights,
+                    &self.routing_logits,
+                    &self.grad_router_logits,
+                ],
+                bytemuck::bytes_of(&router_push),
+                [div_ceil_u32(rows, 64), 1, 1],
+            )?;
+        } else {
+            kernels.moe_router_backward.record_dispatch(
+                commands,
+                &[
+                    &self.routing_weights,
+                    &self.grad_routing_weights,
+                    &self.routing_logits,
+                    &self.grad_router_logits,
+                ],
+                bytemuck::bytes_of(&router_push),
+                [div_ceil_u32(rows, 64), 1, 1],
+            )?;
+        }
+        self.router.record_backward_with_switch_router_reference(
             commands,
             kernels,
             input,
@@ -54900,16 +58166,20 @@ impl VulkanMoe {
                     experts: 1,
                     expert: 0,
                 };
-                kernels.moe_row_dot.record_dispatch(
-                    commands,
-                    &[
-                        effective_grad_output,
-                        &self.expert_output,
-                        &self.grad_shared_gate_values,
-                    ],
-                    bytemuck::bytes_of(&shared_gate_push),
-                    [div_ceil_u32(rows, 64), 1, 1],
-                )?;
+                kernels
+                    .android_moe_row_dot
+                    .as_ref()
+                    .unwrap_or(&kernels.moe_row_dot)
+                    .record_dispatch(
+                        commands,
+                        &[
+                            effective_grad_output,
+                            &self.expert_output,
+                            &self.grad_shared_gate_values,
+                        ],
+                        bytemuck::bytes_of(&shared_gate_push),
+                        [div_ceil_u32(rows, 64), 1, 1],
+                    )?;
                 let gate_push = LenPush { len: rows as u32 };
                 kernels.sigmoid_backward.record_dispatch(
                     commands,
@@ -58727,6 +61997,11 @@ struct VulkanMiniMaxM3IndexerTape {
     k_rotary: GpuBuffer,
     index_scores: GpuBuffer,
     sparse_mask: GpuBuffer,
+    /// Block scores for the portable two-pass selector. `None` when the fused
+    /// single-pass module is admitted on this device.
+    block_scores: Option<GpuBuffer>,
+    /// Entries in `block_scores`; zero when the portable path is unused.
+    block_score_capacity: usize,
 }
 
 struct VulkanMiniMaxM3Indexer {
@@ -58771,6 +62046,15 @@ impl VulkanMiniMaxM3Indexer {
             .checked_mul(seq_len)
             .and_then(|value| value.checked_mul(host.num_heads))
             .context("MiniMax-M3 indexer score tape overflow")?;
+        // The portable two-pass selector needs one score per
+        // (row, head, block). The tape is sized for the planned sequence, so a
+        // shorter query or key span is always covered.
+        let num_blocks = seq_len.div_ceil(host.block_size);
+        let block_len = rows
+            .checked_mul(host.num_heads)
+            .and_then(|value| value.checked_mul(num_blocks))
+            .context("MiniMax-M3 indexer block score tape overflow")?;
+        let portable = !minimax_m3_fused_block_mask_admitted(device);
         Ok(Self {
             q_proj: VulkanLinear::new_no_bias(device, hidden, q_width, &host.q_proj.weight)?,
             k_proj: VulkanLinear::new_no_bias(device, hidden, host.head_dim, &host.k_proj.weight)?,
@@ -58808,6 +62092,10 @@ impl VulkanMiniMaxM3Indexer {
                 k_rotary: GpuBuffer::zeros_f32(device, rows * host.head_dim)?,
                 index_scores: GpuBuffer::zeros_f32(device, score_len)?,
                 sparse_mask: GpuBuffer::zeros_f32(device, score_len)?,
+                block_scores: portable
+                    .then(|| GpuBuffer::zeros_f32(device, block_len))
+                    .transpose()?,
+                block_score_capacity: if portable { block_len } else { 0 },
             },
         })
     }
@@ -58955,16 +62243,66 @@ impl VulkanMiniMaxM3Indexer {
             query_position_offset: query_position_offset as u32,
             causal: u32::from(causal),
         };
-        kernels.minimax_m3_block_mask.record_dispatch(
-            commands,
-            &[&self.tape.index_scores, key_mask, &self.tape.sparse_mask],
-            bytemuck::bytes_of(&block_push),
-            [
-                div_ceil_u32(key_value_seq_len, 8),
-                div_ceil_u32(seq_len, 8),
-                (batch_size * self.num_heads) as u32,
-            ],
-        )?;
+        match (&kernels.minimax_m3_block_mask, &self.tape.block_scores) {
+            (Some(fused), None) => {
+                fused.record_dispatch(
+                    commands,
+                    &[&self.tape.index_scores, key_mask, &self.tape.sparse_mask],
+                    bytemuck::bytes_of(&block_push),
+                    [
+                        div_ceil_u32(key_value_seq_len, 8),
+                        div_ceil_u32(seq_len, 8),
+                        (batch_size * self.num_heads) as u32,
+                    ],
+                )?;
+            }
+            (None, Some(block_scores)) => {
+                let scores_kernel = kernels
+                    .minimax_m3_block_scores
+                    .as_ref()
+                    .context("MiniMax-M3 block score kernel is missing")?;
+                let select_kernel = kernels
+                    .minimax_m3_block_select
+                    .as_ref()
+                    .context("MiniMax-M3 block select kernel is missing")?;
+                if self.block_size == 0 {
+                    bail!("MiniMax-M3 indexer block size is zero");
+                }
+                let num_blocks = key_value_seq_len.div_ceil(self.block_size);
+                let required = batch_size
+                    .checked_mul(self.num_heads)
+                    .and_then(|value| value.checked_mul(seq_len))
+                    .and_then(|value| value.checked_mul(num_blocks))
+                    .context("MiniMax-M3 block score tape overflow")?;
+                if required > self.tape.block_score_capacity {
+                    bail!(
+                        "MiniMax-M3 block score tape {} is smaller than the {required} entries this shape needs",
+                        self.tape.block_score_capacity
+                    );
+                }
+                scores_kernel.record_dispatch(
+                    commands,
+                    &[&self.tape.index_scores, block_scores],
+                    bytemuck::bytes_of(&block_push),
+                    [
+                        div_ceil_u32(num_blocks, 8),
+                        div_ceil_u32(seq_len, 8),
+                        (batch_size * self.num_heads) as u32,
+                    ],
+                )?;
+                select_kernel.record_dispatch(
+                    commands,
+                    &[block_scores, &self.tape.sparse_mask],
+                    bytemuck::bytes_of(&block_push),
+                    [
+                        div_ceil_u32(key_value_seq_len, 8),
+                        div_ceil_u32(seq_len, 8),
+                        (batch_size * self.num_heads) as u32,
+                    ],
+                )?;
+            }
+            _ => bail!("MiniMax-M3 block mask kernels and tape disagree"),
+        }
         Ok(&self.tape.sparse_mask)
     }
 }
@@ -59261,6 +62599,8 @@ struct VulkanQwenGatedDeltaNet {
     beta_scale: f32,
     norm_epsilon: f32,
     safe_gate_lower_bound: Option<f32>,
+    kimi_conv_rank_two: bool,
+    kimi_a_log_rank_one: bool,
     train_base: bool,
     packed_qkv: GpuBuffer,
     convolved_qkv: GpuBuffer,
@@ -59297,6 +62637,102 @@ struct VulkanQwenGatedDeltaNet {
 }
 
 impl VulkanQwenGatedDeltaNet {
+    // Share the exact production dispatches and scratch buffers with the
+    // bounded Android diagnostic. Backward replays the entire prefix from zero.
+    fn record_recurrence(
+        &self, commands: &mut vulkan::ComputeBatch, kernels: &TransformerKernels,
+        batch_size: usize, seq_len: usize, initial: Option<&GpuBuffer>,
+    ) -> Result<()> {
+        let recurrent_push = GatedDeltaRecurrentPackedPush {
+            batch_size: batch_size as u32,
+            seq_len: seq_len as u32,
+            num_key_heads: self.num_key_heads as u32,
+            num_value_heads: self.num_value_heads as u32,
+            key_head_dim: self.key_head_dim as u32,
+            value_head_dim: self.value_head_dim as u32,
+            has_initial_state: u32::from(initial.is_some()),
+            l2_epsilon: 1.0e-6,
+        };
+        let recurrent_kernel = if self.uses_vector_decay_kda() {
+            &kernels.glm5_kda_recurrent_packed
+        } else {
+            &kernels.gated_delta_recurrent_packed
+        };
+        recurrent_kernel.record_dispatch(
+            commands,
+            &[
+                &self.convolved_qkv,
+                &self.decay,
+                &self.beta,
+                initial.unwrap_or(&self.no_initial_state),
+                &self.recurrent_output,
+                &self.final_state,
+            ],
+            bytemuck::bytes_of(&recurrent_push),
+            [
+                div_ceil_u32(batch_size * self.num_value_heads * self.value_head_dim, 64),
+                1,
+                1,
+            ],
+        )
+    }
+
+    fn record_recurrence_backward(
+        &self, commands: &mut vulkan::ComputeBatch, kernels: &TransformerKernels,
+        batch_size: usize, seq_len: usize,
+    ) -> Result<()> {
+        let rows = batch_size * seq_len;
+        let recurrent_push = GatedDeltaRecurrentPackedPush {
+            batch_size: batch_size as u32,
+            seq_len: seq_len as u32,
+            num_key_heads: self.num_key_heads as u32,
+            num_value_heads: self.num_value_heads as u32,
+            key_head_dim: self.key_head_dim as u32,
+            value_head_dim: self.value_head_dim as u32,
+            has_initial_state: 0,
+            l2_epsilon: 1.0e-6,
+        };
+        commands.copy_f32(
+            &self.final_state,
+            &self.replay_state,
+            batch_size * self.num_value_heads * self.key_head_dim * self.value_head_dim,
+        )?;
+        let recurrent_backward_kernel = if self.uses_vector_decay_kda() {
+            &kernels.glm5_kda_recurrent_packed_backward
+        } else {
+            &kernels.gated_delta_recurrent_packed_backward
+        };
+        recurrent_backward_kernel.record_dispatch(
+            commands,
+            &[
+                &self.convolved_qkv,
+                &self.decay,
+                &self.beta,
+                &self.replay_state,
+                &self.grad_recurrent_output,
+                &self.grad_convolved_qkv,
+                &self.grad_q_expanded,
+                &self.grad_k_expanded,
+                &self.grad_decay,
+                &self.grad_beta,
+                &self.grad_state,
+            ],
+            bytemuck::bytes_of(&recurrent_push),
+            [div_ceil_u32(batch_size * self.num_value_heads, 64), 1, 1],
+        )?;
+        kernels.gated_delta_qk_norm_backward.record_dispatch(
+            commands,
+            &[
+                &self.convolved_qkv,
+                &self.grad_q_expanded,
+                &self.grad_k_expanded,
+                &self.grad_convolved_qkv,
+            ],
+            bytemuck::bytes_of(&recurrent_push),
+            [div_ceil_u32(rows * self.num_key_heads, 64), 1, 1],
+        )
+    }
+
     fn new(
         device: &VulkanDevice,
         rows: usize,
@@ -59465,6 +62901,8 @@ impl VulkanQwenGatedDeltaNet {
             beta_scale: host.beta_scale,
             norm_epsilon: host.norm_epsilon,
             safe_gate_lower_bound: host.safe_gate_lower_bound,
+            kimi_conv_rank_two: host.kimi_conv_rank_two,
+            kimi_a_log_rank_one: host.kimi_a_log_rank_one,
             train_base: true,
             packed_qkv: GpuBuffer::zeros_f32(device, rows * conv_dim)?,
             convolved_qkv: GpuBuffer::zeros_f32(device, rows * conv_dim)?,
@@ -59602,6 +63040,20 @@ impl VulkanQwenGatedDeltaNet {
                 gate_b,
                 ..
             } => {
+                // Kimi-Linear keeps the forget stage on `self_attn` directly;
+                // GLM-5.3 wraps it in `forget_gate`. The operator is the same.
+                let (forget_a_name, forget_b_name) =
+                    if architecture == VulkanTransformerArchitecture::KimiLinear {
+                        (
+                            format!("{p}.f_a_proj.weight"),
+                            format!("{p}.f_b_proj.weight"),
+                        )
+                    } else {
+                        (
+                            format!("{p}.forget_gate.f_a_proj.weight"),
+                            format!("{p}.forget_gate.f_b_proj.weight"),
+                        )
+                    };
                 values.insert(
                     format!("{p}.q_proj.weight"),
                     (vec![key_dim, hidden_size], q.weight.read()?),
@@ -59615,14 +63067,14 @@ impl VulkanQwenGatedDeltaNet {
                     (vec![value_dim, hidden_size], v.weight.read()?),
                 );
                 values.insert(
-                    format!("{p}.forget_gate.f_a_proj.weight"),
+                    forget_a_name,
                     (
                         vec![self.key_head_dim, hidden_size],
                         forget_a.weight.read()?,
                     ),
                 );
                 values.insert(
-                    format!("{p}.forget_gate.f_b_proj.weight"),
+                    forget_b_name,
                     (vec![key_dim, self.key_head_dim], forget_b.weight.read()?),
                 );
                 values.insert(
@@ -59692,26 +63144,30 @@ impl VulkanQwenGatedDeltaNet {
             if conv_weight.len() != q_len + k_len + v_len {
                 bail!("Kimi KDA packed convolution tensor has an unexpected length");
             }
+            // The maintained Kimi-K3 fixtures use the channel-major
+            // [channels, kernel] convolution layout and a rank-one [heads]
+            // A_log, while published Kimi-Linear checkpoints use
+            // [channels, 1, kernel] and [1, 1, heads, 1]. Export preserves the
+            // layout that the loaded checkpoint used so trained checkpoints
+            // keep the reference parameter shapes the contracts compare.
+            let conv_shape = |channels: usize| {
+                if self.kimi_conv_rank_two {
+                    vec![channels, self.conv_kernel_size]
+                } else {
+                    vec![channels, 1, self.conv_kernel_size]
+                }
+            };
             values.insert(
                 format!("{p}.q_conv1d.weight"),
-                (
-                    vec![key_dim, self.conv_kernel_size],
-                    conv_weight[..q_len].to_vec(),
-                ),
+                (conv_shape(key_dim), conv_weight[..q_len].to_vec()),
             );
             values.insert(
                 format!("{p}.k_conv1d.weight"),
-                (
-                    vec![key_dim, self.conv_kernel_size],
-                    conv_weight[q_len..q_len + k_len].to_vec(),
-                ),
+                (conv_shape(key_dim), conv_weight[q_len..q_len + k_len].to_vec()),
             );
             values.insert(
                 format!("{p}.v_conv1d.weight"),
-                (
-                    vec![value_dim, self.conv_kernel_size],
-                    conv_weight[q_len + k_len..].to_vec(),
-                ),
+                (conv_shape(value_dim), conv_weight[q_len + k_len..].to_vec()),
             );
         } else {
             values.insert(
@@ -59740,7 +63196,16 @@ impl VulkanQwenGatedDeltaNet {
             } else {
                 format!("{p}.A_log")
             },
-            (vec![self.num_value_heads], self.a_log.read()?),
+            (
+                if architecture == VulkanTransformerArchitecture::KimiLinear
+                    && !self.kimi_a_log_rank_one
+                {
+                    vec![1, 1, self.num_value_heads, 1]
+                } else {
+                    vec![self.num_value_heads]
+                },
+                self.a_log.read()?,
+            ),
         );
         values.insert(
             if matches!(
@@ -60440,38 +63905,7 @@ impl VulkanQwenGatedDeltaNet {
             [div_ceil_u32(rows * self.conv_dim(), 256), 1, 1],
         )?;
 
-        let recurrent_push = GatedDeltaRecurrentPackedPush {
-            batch_size: batch_size as u32,
-            seq_len: seq_len as u32,
-            num_key_heads: self.num_key_heads as u32,
-            num_value_heads: self.num_value_heads as u32,
-            key_head_dim: self.key_head_dim as u32,
-            value_head_dim: self.value_head_dim as u32,
-            has_initial_state: 0,
-            l2_epsilon: 1.0e-6,
-        };
-        let recurrent_kernel = if self.uses_vector_decay_kda() {
-            &kernels.glm5_kda_recurrent_packed
-        } else {
-            &kernels.gated_delta_recurrent_packed
-        };
-        recurrent_kernel.record_dispatch(
-            commands,
-            &[
-                &self.convolved_qkv,
-                &self.decay,
-                &self.beta,
-                &self.no_initial_state,
-                &self.recurrent_output,
-                &self.final_state,
-            ],
-            bytemuck::bytes_of(&recurrent_push),
-            [
-                div_ceil_u32(batch_size * self.num_value_heads * self.value_head_dim, 64),
-                1,
-                1,
-            ],
-        )?;
+        self.record_recurrence(commands, kernels, batch_size, seq_len, None)?;
 
         let norm_push = QwenGdnGateNormPush {
             rows: rows as u32,
@@ -60569,55 +64003,7 @@ impl VulkanQwenGatedDeltaNet {
             self.norm_weight.record_grad_accumulate(commands, kernels)?;
         }
 
-        let recurrent_push = GatedDeltaRecurrentPackedPush {
-            batch_size: batch_size as u32,
-            seq_len: seq_len as u32,
-            num_key_heads: self.num_key_heads as u32,
-            num_value_heads: self.num_value_heads as u32,
-            key_head_dim: self.key_head_dim as u32,
-            value_head_dim: self.value_head_dim as u32,
-            has_initial_state: 0,
-            l2_epsilon: 1.0e-6,
-        };
-        commands.copy_f32(
-            &self.final_state,
-            &self.replay_state,
-            batch_size * self.num_value_heads * self.key_head_dim * self.value_head_dim,
-        )?;
-        let recurrent_backward_kernel = if self.uses_vector_decay_kda() {
-            &kernels.glm5_kda_recurrent_packed_backward
-        } else {
-            &kernels.gated_delta_recurrent_packed_backward
-        };
-        recurrent_backward_kernel.record_dispatch(
-            commands,
-            &[
-                &self.convolved_qkv,
-                &self.decay,
-                &self.beta,
-                &self.replay_state,
-                &self.grad_recurrent_output,
-                &self.grad_convolved_qkv,
-                &self.grad_q_expanded,
-                &self.grad_k_expanded,
-                &self.grad_decay,
-                &self.grad_beta,
-                &self.grad_state,
-            ],
-            bytemuck::bytes_of(&recurrent_push),
-            [div_ceil_u32(batch_size * self.num_value_heads, 64), 1, 1],
-        )?;
-        kernels.gated_delta_qk_norm_backward.record_dispatch(
-            commands,
-            &[
-                &self.convolved_qkv,
-                &self.grad_q_expanded,
-                &self.grad_k_expanded,
-                &self.grad_convolved_qkv,
-            ],
-            bytemuck::bytes_of(&recurrent_push),
-            [div_ceil_u32(rows * self.num_key_heads, 64), 1, 1],
-        )?;
+        self.record_recurrence_backward(commands, kernels, batch_size, seq_len)?;
 
         let conv_push = DepthwiseCausalConv1dPush {
             batch_size: batch_size as u32,
@@ -62203,7 +65589,24 @@ impl VulkanTransformerLayer {
                 .transpose()?,
             falcon_h1: None,
             qwen_gated_delta: host_qwen_gated_delta
-                .map(|host| VulkanQwenGatedDeltaNet::new(device, rows, seq_len, d, host))
+                .map(|host| {
+                    let delta = VulkanQwenGatedDeltaNet::new(device, rows, seq_len, d, host)?;
+                    #[cfg(target_os = "android")]
+                    let delta = {
+                        let mut delta = delta;
+                        // The raw Kimi A_log is rank four [1,1,H,1]. Its
+                        // flattened storage must not inherit vector no-decay.
+                        if config.architecture == VulkanTransformerArchitecture::KimiLinear
+                            && device.android_vector_math()
+                            && VulkanTransformerConfig::android_small_training(
+                                config.architecture.model_type(), rows, config.vocab_size)
+                        {
+                            delta.a_log.decay = true;
+                        }
+                        delta
+                    };
+                    Ok::<_, anyhow::Error>(delta)
+                })
                 .transpose()?,
             deepseek_v4_attention: host_deepseek_v4_attention
                 .map(|host| {
@@ -62232,12 +65635,22 @@ impl VulkanTransformerLayer {
             deepseek_v4_grad_hyper_input,
             mla_attention: host_mla
                 .map(|host| {
+                    // KimiLinearRMSNorm keeps its class default (1e-6) for the
+                    // MLA latent norms; rms_norm_eps only reaches the layers that
+                    // pass it explicitly.
+                    let mla_norm_eps = if config.architecture
+                        == VulkanTransformerArchitecture::KimiLinear
+                    {
+                        1.0e-6
+                    } else {
+                        sublayer_norm_eps
+                    };
                     VulkanMlaAttention::new(
                         device,
                         rows,
                         d,
                         config.num_heads,
-                        sublayer_norm_eps,
+                        mla_norm_eps,
                         host,
                     )
                 })
@@ -62926,7 +66339,7 @@ impl VulkanTransformerLayer {
             );
         }
         let pre_norm = !config.uses_post_residual_norm();
-        self.cross_attention = Some(VulkanCrossAttention::new(
+        let mut cross = VulkanCrossAttention::new(
             device,
             config.hidden_size,
             config.num_heads,
@@ -62945,7 +66358,14 @@ impl VulkanTransformerLayer {
             key_value_rows,
             self.layer_index as usize,
             host,
-        )?);
+        )?;
+        // T5 cross-attention dispatches to the CPU flash-SDPA kernel in the
+        // reference, while Switch cross-attention stays on eager arithmetic.
+        cross.android_eager_cross_attention = matches!(
+            config.architecture,
+            VulkanTransformerArchitecture::SwitchTransformers
+        );
+        self.cross_attention = Some(cross);
         Ok(())
     }
 
@@ -63096,6 +66516,8 @@ impl VulkanTransformerLayer {
     fn generation_attention_value_source(&self) -> &GpuBuffer {
         if self.rope_scaling.rotate_values {
             &self.tape.v_rotary
+        } else if self.v_norm.is_some() {
+            &self.tape.v_norm
         } else {
             &self.tape.v
         }
@@ -63478,6 +66900,7 @@ impl VulkanTransformerLayer {
                                 | VulkanTransformerArchitecture::Qwen35
                                 | VulkanTransformerArchitecture::Qwen35Moe
                                 | VulkanTransformerArchitecture::Qwen4Exp
+                                | VulkanTransformerArchitecture::KimiLinear
                         ) && seq_len > 1
                         {
                             Some(attention_mask)
@@ -63753,6 +67176,7 @@ impl VulkanTransformerLayer {
                     q_before_rope
                 };
                 let (q_after_rope, k_after_rope) = if self.use_rotary_attention {
+                    let _forward_rope_op = crate::profile::OpGuard::enter("forward.rope");
                     let rope_factors = if self.rope_scaling.scaling_type
                         == VulkanRopeScalingType::LongRope
                         && position_offset.saturating_add(seq_len)
@@ -64077,6 +67501,11 @@ impl VulkanTransformerLayer {
                         // reciprocal the same comparison is bit-exact (0/64).
                         VulkanTransformerArchitecture::Llama
                         | VulkanTransformerArchitecture::Qwen2 => 9,
+                        // GPT-OSS eager attention materializes the tiny CPU
+                        // QK/P@V BMM products and runs the same SLEEF softmax
+                        // with an FP32 reciprocal as Llama/Qwen2; the attention
+                        // sink participates as an extra logit in that softmax.
+                        VulkanTransformerArchitecture::GptOss => 9,
                         // MiniMax-M2 shares the same tiny CPU oracle, but only
                         // for the forward pass: its saved-module adjoints were
                         // qualified separately on backward mode 2 (see the
@@ -64089,6 +67518,10 @@ impl VulkanTransformerLayer {
                         _ => 0,
                     },
                 };
+                #[cfg(target_os = "android")]
+                let attention_push = android_image_flash_push(kernels, attention_push);
+                #[cfg(target_os = "android")]
+                let attention_push = android_joint_attention_push(kernels, attention_push);
                 let relative_attention_values = relative_attention_bias
                     .map(|parameter| &parameter.values)
                     .unwrap_or(&self.attention_sink.values);
@@ -64579,6 +68012,8 @@ impl VulkanTransformerLayer {
                         mamba.mlp_gate,
                     )?;
                 }
+                let _forward_activation_op =
+                    crate::profile::OpGuard::enter("forward.activation");
                 if config.activation_function == "gpt_oss_swiglu" {
                     // MiniMax-M3 dense MLPs use the same clipped SwiGLU-OAI
                     // pointwise function as GPT-OSS experts. It is not
@@ -64651,6 +68086,8 @@ impl VulkanTransformerLayer {
                 }
                 &self.tape.mlp_product
             } else {
+                let _forward_activation_op =
+                    crate::profile::OpGuard::enter("forward.activation");
                 if config.activation_function == "xielu" {
                     self.xielu
                         .as_ref()
@@ -64888,15 +68325,45 @@ impl VulkanTransformerLayer {
         } else {
             residual_after_attention
         };
-        record_scaled_add(
-            commands,
-            kernels,
-            mlp_residual_input,
-            mlp_residual_delta,
-            &self.tape.output,
-            rows * d,
+        if kernels.phi_policy.parallel_residual_association(
+            config.parallel_residual,
+            self.shared_pre_norm,
+            config.residual_connection_post_layernorm,
+            post_mlp_output_norm,
+            post_sublayer_norm,
+            post_residual_norm,
             config.residual_multiplier,
-        )?;
+        ) {
+            // Phi's parallel decoder graph forms residual + (attention + mlp).
+            // Materialize the branch sum first so the final association matches
+            // the reference without changing other pre-norm architectures.
+            record_add(
+                commands,
+                kernels,
+                attention_residual_delta,
+                mlp_residual_delta,
+                &self.tape.phi_parallel_residual_sum,
+                rows * d,
+            )?;
+            record_add(
+                commands,
+                kernels,
+                input,
+                &self.tape.phi_parallel_residual_sum,
+                &self.tape.output,
+                rows * d,
+            )?;
+        } else {
+            record_scaled_add(
+                commands,
+                kernels,
+                mlp_residual_input,
+                mlp_residual_delta,
+                &self.tape.output,
+                rows * d,
+                config.residual_multiplier,
+            )?;
+        }
         crate::activation_trace::tap(
             commands,
             &self.tape.output,
@@ -64964,10 +68431,7 @@ impl VulkanTransformerLayer {
             AttentionBackwardRoute::Scalar { reason } => {
                 report_two_pass_decision(
                     push,
-                    kernels
-                        .rdna3_two_pass_attention_backward
-                        .get()
-                        .is_some_and(TwoPassAttentionBackward::is_available),
+                    two_pass_kernels_available(kernels),
                     key_blocks,
                     "scalar",
                     false,
@@ -65053,6 +68517,7 @@ impl VulkanTransformerLayer {
         kimi_attn_res: Option<&VulkanKimiAttnResStack>,
         shared_dsa_sparse_mask: Option<&GpuBuffer>,
     ) -> Result<()> {
+        let _layer_backward_op = crate::profile::OpGuard::enter("backward.layer");
         let rows = batch_size * seq_len;
         let d = config.hidden_size;
         let i = config.layer_intermediate_size(self.layer_index as usize);
@@ -65400,6 +68865,8 @@ impl VulkanTransformerLayer {
                     [div_ceil_u32(rows * i, 256), 1, 1],
                 )?;
             } else {
+                let _activation_backward_op =
+                    crate::profile::OpGuard::enter("backward.activation");
                 kernels.elementwise_mul_backward.record_dispatch(
                     commands,
                     &[
@@ -65413,7 +68880,7 @@ impl VulkanTransformerLayer {
                     [div_ceil_u32(rows * i, 256), 1, 1],
                 )?;
                 if config.activation_function == "silu" {
-                    kernels.silu_backward.record_dispatch(
+                    kernels.mlp_silu_backward(rows * i).record_dispatch(
                         commands,
                         &[
                             &self.tape.grad_mlp_gate_activation,
@@ -65480,6 +68947,14 @@ impl VulkanTransformerLayer {
                             | VulkanTransformerArchitecture::Gemma4
                     ),
                 )?;
+                        let phi3_fused_gate_up = kernels.android_image_rotary
+                && config.architecture == VulkanTransformerArchitecture::Phi3
+                && kernels.android_phi3_gate_up_input_grad.is_some()
+                && self
+                    .c_gate
+                    .as_ref()
+                    .is_some_and(|gate| gate.lora.is_none())
+                && self.c_fc.lora.is_none();
             let gemma_gate_lora = self
                 .c_gate
                 .as_ref()
@@ -65487,11 +68962,36 @@ impl VulkanTransformerLayer {
                 .filter(|lora| {
                     matches!(
                         config.architecture,
-                        VulkanTransformerArchitecture::Gemma3
-                            | VulkanTransformerArchitecture::Gemma4
+                        VulkanTransformerArchitecture::Gemma3 | VulkanTransformerArchitecture::Gemma4
                     ) && lora.dora.is_none()
                 });
-            if let Some(lora) = gemma_gate_lora {
+            if phi3_fused_gate_up {
+                let gate = self
+                    .c_gate
+                    .as_ref()
+                    .context("Phi-3 layer is missing gate_proj")?;
+                let push = LinearPush {
+                    rows: rows as u32,
+                    input_dim: d as u32,
+                    output_dim: i as u32,
+                };
+                kernels
+                    .android_phi3_gate_up_input_grad
+                    .as_ref()
+                    .expect("checked Phi-3 gate_up input gradient kernel")
+                    .record_dispatch(
+                        commands,
+                        &[
+                            &self.tape.grad_mlp_gate_pre,
+                            &self.tape.grad_mlp_pre,
+                            &gate.weight.values,
+                            &self.c_fc.weight.values,
+                            &self.tape.grad_ln2,
+                        ],
+                        bytemuck::bytes_of(&push),
+                        [div_ceil_u32(d, 16), div_ceil_u32(rows, 16), 1],
+                    )?;
+            } else if let Some(lora) = gemma_gate_lora {
                 // Eager PEFT autograd visits the up projection first, then
                 // adds the gate's LoRA and base paths independently. Folding
                 // gate_base + gate_lora before this join changes FP32 rounding.
@@ -65559,11 +69059,25 @@ impl VulkanTransformerLayer {
                         rows * i,
                     )?;
             } else {
-                let activation_backward = match config.effective_activation_function() {
-                    "gelu" => &kernels.gelu_erf_backward,
-                    "relu" => &kernels.relu_backward,
-                    "relu2" => &kernels.relu2_backward,
-                    _ => &kernels.gelu_tanh_backward,
+                let activation = config.effective_activation_function();
+                // NewGELU uses the branch-ordered compound backward unless the
+                // active kernel slot already holds a dedicated branch-ordered
+                // kernel (the shared image-text GPT-2 path).
+                let activation_backward = if kernels
+                    .phi_policy
+                    .compound_gelu_new_backward_required(
+                        activation,
+                        kernels.gelu_new_backward_in_tanh_slot,
+                    )
+                {
+                    &kernels.gelu_new_backward
+                } else {
+                    match activation {
+                        "gelu" => &kernels.gelu_erf_backward,
+                        "relu" => &kernels.relu_backward,
+                        "relu2" => &kernels.relu2_backward,
+                        _ => &kernels.gelu_tanh_backward,
+                    }
                 };
                 activation_backward.record_dispatch(
                     commands,
@@ -65877,7 +69391,16 @@ impl VulkanTransformerLayer {
             } else {
                 grad_mlp_linear_input
             };
-            let residual_rms_association = ((self.base_frozen_for_peft
+            let seq2seq_residual_rms = kernels.android_seq2seq_attention
+                && self.ln2.rms
+                && !self.ln2.pow_rstd
+                && self.ln2.dim.is_multiple_of(8)
+                && self.ln2.extra_rsqrt_refinement == 3;
+            let residual_rms_association = (kernels.android_image_rotary
+                || seq2seq_residual_rms
+                || self.ln2.android_pow_residual()
+                || self.ln2.android_non_pow_residual()
+                || (self.base_frozen_for_peft
                 && matches!(
                     config.architecture,
                     VulkanTransformerArchitecture::MiniMaxM2
@@ -65892,7 +69415,7 @@ impl VulkanTransformerLayer {
                     && config.architecture == VulkanTransformerArchitecture::Gemma3))
                 && !config.parallel_residual
                 && !self.shared_pre_norm
-                && !cross_attention_active
+                && (!cross_attention_active || kernels.android_seq2seq_attention)
                 && !config.residual_connection_post_layernorm;
             if residual_rms_association {
                 self.ln2.record_backward_with_residual(
@@ -66227,6 +69750,7 @@ impl VulkanTransformerLayer {
                             | VulkanTransformerArchitecture::Qwen35
                             | VulkanTransformerArchitecture::Qwen35Moe
                             | VulkanTransformerArchitecture::Qwen4Exp
+                            | VulkanTransformerArchitecture::KimiLinear
                     ) && seq_len > 1
                     {
                         Some(attention_mask)
@@ -66315,10 +69839,15 @@ impl VulkanTransformerLayer {
                         // families share that oracle (see the forward match
                         // arm above).
                         VulkanTransformerArchitecture::Llama
-                        | VulkanTransformerArchitecture::Qwen2 => 9,
+                        | VulkanTransformerArchitecture::Qwen2
+                        | VulkanTransformerArchitecture::GptOss => 9,
                         _ => 0,
                     },
                 };
+                #[cfg(target_os = "android")]
+                let attention_push = android_image_flash_push(kernels, attention_push);
+                #[cfg(target_os = "android")]
+                let attention_push = android_joint_attention_push(kernels, attention_push);
                 let has_qk_norm = self.q_norm.is_some();
                 let post_rope_qk_norm = config.architecture.uses_post_rope_qk_norm();
                 let (attention_q, attention_k, grad_attention_q, grad_attention_k) =
@@ -66444,7 +69973,26 @@ impl VulkanTransformerLayer {
                 // The two-pass pair is opt-in and geometry-gated: pass 1 owns one
                 // query row per lane, pass 2 owns one key per lane, and every
                 // geometry either pass cannot reproduce keeps the scalar kernel.
-                let two_pass_scratch = if self.select_two_pass_attention_backward(
+                // On Android the shared-image GPT-2 path installs the portable
+                // short backward whose SLEEF probability seed matches its
+                // forward attention. Keep the desktop route unchanged.
+                let prefer_android_short_attention = cfg!(target_os = "android")
+                    && kernels.rdna3_short_attention_backward.is_some()
+                    && key_blocks == 1
+                    && rdna3_short_attention_supported(&attention_push);
+                #[cfg(target_os = "android")]
+                let prefer_serial_adjoint = kernels.android_avx2_oracle
+                    && kernels.android_avx2_short_attention_serial_value.is_some()
+                    && kernels.android_avx2_exact_attention_backward.is_some()
+                    && android_serial_value_adjoint_supported(&attention_push, key_blocks);
+                #[cfg(not(target_os = "android"))]
+                let prefer_serial_adjoint = false;
+                {
+                let _attention_backward_op =
+                    crate::profile::OpGuard::enter("backward.attention_core");
+                let two_pass_scratch = if prefer_android_short_attention || prefer_serial_adjoint {
+                    None
+                } else if self.select_two_pass_attention_backward(
                     commands,
                     kernels,
                     &attention_push,
@@ -66466,6 +70014,24 @@ impl VulkanTransformerLayer {
                         .map(|passes| (pair, passes, scratch)),
                     _ => None,
                 };
+                crate::profile::record_shape(crate::profile::ShapeDescriptor {
+                    kernel_route: if two_pass.is_some() {
+                        "two_pass_query_key"
+                    } else {
+                        "scalar_or_specialized"
+                    },
+                    dtype: "f32",
+                    batch: attention_push.batch_size,
+                    seq: attention_push.query_seq_len,
+                    kv_seq: attention_push.key_value_seq_len,
+                    head_dim: attention_push
+                        .query_hidden_size
+                        .checked_div(attention_push.num_heads)
+                        .unwrap_or(0),
+                    q_heads: attention_push.num_heads,
+                    kv_heads: attention_push.num_key_value_heads,
+                    ..crate::profile::ShapeDescriptor::default()
+                });
                 if let Some((two_pass_pair, _two_pass_kernels, two_pass_scratch)) = two_pass {
                     record_two_pass_attention_backward_dispatch(
                         kernels,
@@ -66564,6 +70130,17 @@ impl VulkanTransformerLayer {
                         [num_key_value_heads as u32, batch_size as u32, 1],
                     )?;
                 } else if let Some(kernel) = kernels
+                    .android_seq2seq_eager_attention_backward
+                    .as_ref()
+                    .filter(|_| key_blocks == 1 && android_joint_attention_supported(&attention_push))
+                {
+                    kernel.record_dispatch(
+                        commands,
+                        &backward_bindings,
+                        bytemuck::bytes_of(&attention_push.as_backward_push(0, 1)),
+                        [num_key_value_heads as u32, 1, 1],
+                    )?;
+                } else if let Some(kernel) = kernels
                     .rdna3_short_attention_backward
                     .as_ref()
                     .filter(|_| key_blocks == 1 && rdna3_short_attention_supported(&attention_push))
@@ -66574,21 +70151,68 @@ impl VulkanTransformerLayer {
                         bytemuck::bytes_of(&attention_push.as_backward_push(0, 1)),
                         [num_key_value_heads as u32, batch_rows, 1],
                     )?;
+                } else if let Some(kernel) = kernels
+                    .android_phi_attention_backward
+                    .as_ref()
+                    .filter(|_| key_blocks == 1 && kernels.phi_policy.phi_attention_supported(&attention_push))
+                {
+                    kernel.record_dispatch(
+                        commands,
+                        &backward_bindings,
+                        bytemuck::bytes_of(&attention_push.as_backward_push(0, 1)),
+                        [num_key_value_heads as u32, batch_size as u32, 1],
+                    )?;
+                    record_attention_backward_dispatch(AttentionBackwardDispatch::Scalar);
                 } else {
-                    for key_block in 0..key_blocks {
-                        kernels.attention_backward.record_dispatch(
+                    #[cfg(target_os = "android")]
+                    let android_exact_kernel = kernels
+                        .android_avx2_exact_attention_backward
+                        .as_ref()
+                        .filter(|_| {
+                            kernels.android_avx2_oracle
+                                && key_blocks == 1
+                                && (prefer_serial_adjoint
+                                    || (kernels.android_avx2_exact_attention_forward.is_some()
+                                        && android_avx2_exact_attention_supported(&attention_push)))
+                        });
+                    #[cfg(not(target_os = "android"))]
+                    let android_exact_kernel: Option<&vulkan::ComputeKernel> = None;
+                    #[cfg(target_os = "android")]
+                    let android_short_kernel = kernels
+                        .android_avx2_short_attention_backward
+                        .as_ref()
+                        .filter(|_| {
+                            kernels.android_avx2_oracle
+                                && key_blocks == 1
+                                && android_avx2_short_attention_backward_supported(&attention_push)
+                        });
+                    #[cfg(not(target_os = "android"))]
+                    let android_short_kernel: Option<&vulkan::ComputeKernel> = None;
+                    if let Some(kernel) = android_exact_kernel.or(android_short_kernel) {
+                        kernel.record_dispatch(
                             commands,
                             &backward_bindings,
-                            bytemuck::bytes_of(
-                                &attention_push.as_backward_push(key_block, key_blocks),
-                            ),
+                            bytemuck::bytes_of(&attention_push.as_backward_push(0, 1)),
                             [num_key_value_heads as u32, batch_rows, 1],
                         )?;
                         record_attention_backward_dispatch(AttentionBackwardDispatch::Scalar);
-                        if key_block + 1 < key_blocks {
-                            commands.submit_and_restart()?;
+                    } else {
+                        for key_block in 0..key_blocks {
+                            kernels.attention_backward.record_dispatch(
+                                commands,
+                                &backward_bindings,
+                                bytemuck::bytes_of(
+                                    &attention_push.as_backward_push(key_block, key_blocks),
+                                ),
+                                [num_key_value_heads as u32, batch_rows, 1],
+                            )?;
+                            record_attention_backward_dispatch(AttentionBackwardDispatch::Scalar);
+                            if key_block + 1 < key_blocks {
+                                commands.submit_and_restart()?;
+                            }
                         }
                     }
+                }
                 }
                 if post_rope_qk_norm {
                     if let (Some(q_norm), Some(k_norm)) =
@@ -66667,6 +70291,8 @@ impl VulkanTransformerLayer {
                         position_offset: 0,
                         position_stride: 1,
                     };
+                    let _rope_backward_op =
+                        crate::profile::OpGuard::enter("backward.rope");
                     kernels.rope_backward.record_dispatch(
                         commands,
                         &[
@@ -66910,8 +70536,15 @@ impl VulkanTransformerLayer {
                             rows,
                             config.architecture == VulkanTransformerArchitecture::Gemma4,
                         )?;
-                    if ((kernels.cpu_wide_row_gemm || kernels.rdna3_avx512_wide)
-                        && config.architecture == VulkanTransformerArchitecture::Llama)
+                    // Separate Q/K/V projections join in V, K, Q order.
+                    if kernels.android_image_rotary
+                        || kernels.android_seq2seq_attention
+                        || reference_policy::android_eager_qkv_join_in_vkq_order(
+                            kernels.android_avx2_oracle,
+                            config.architecture,
+                        )
+                        || ((kernels.cpu_wide_row_gemm || kernels.rdna3_avx512_wide)
+                            && config.architecture == VulkanTransformerArchitecture::Llama)
                         || matches!(
                             config.architecture,
                             VulkanTransformerArchitecture::Gemma3
@@ -67042,6 +70675,8 @@ impl VulkanTransformerLayer {
                         query_hidden_size: q as u32,
                         kv_hidden_size: key_hidden as u32,
                     };
+                    let _qkv_concat_backward_op =
+                        crate::profile::OpGuard::enter("backward.qkv_concat");
                     kernels.qkv_concat.record_dispatch(
                         commands,
                         &[
@@ -67322,14 +70957,50 @@ impl VulkanTransformerLayer {
             );
         }
         let grad_shared_norm = if self.shared_pre_norm {
-            record_add(
-                commands,
-                kernels,
-                grad_attention_linear_input,
-                &self.tape.grad_ln2,
-                &self.tape.grad_ln1_qk,
-                rows * d,
-            )?;
+            let phi_reverse_accumulation = kernels.phi_policy.reverse_shared_norm_accumulation(
+                self.attention_gate.is_none(),
+                self.q_proj.is_some(),
+                self.k_proj.is_some(),
+                self.v_proj.is_some(),
+            );
+            if phi_reverse_accumulation {
+                // HF Phi eager autograd selects the MLP branch first and then
+                // accumulates the separate projections in reverse order:
+                // (((fc1_input + V_input) + K_input) + Q_input).
+                record_add(
+                    commands,
+                    kernels,
+                    &self.tape.grad_ln2,
+                    &self.tape.grad_ln1_v,
+                    &self.tape.grad_ln1_qk,
+                    rows * d,
+                )?;
+                record_add(
+                    commands,
+                    kernels,
+                    &self.tape.grad_ln1_qk,
+                    &self.tape.grad_ln1_k,
+                    &self.tape.grad_ln1_qk,
+                    rows * d,
+                )?;
+                record_add(
+                    commands,
+                    kernels,
+                    &self.tape.grad_ln1_qk,
+                    &self.tape.grad_ln1_q,
+                    &self.tape.grad_ln1_qk,
+                    rows * d,
+                )?;
+            } else {
+                record_add(
+                    commands,
+                    kernels,
+                    grad_attention_linear_input,
+                    &self.tape.grad_ln2,
+                    &self.tape.grad_ln1_qk,
+                    rows * d,
+                )?;
+            }
             &self.tape.grad_ln1_qk
         } else {
             grad_attention_linear_input
@@ -67344,7 +71015,16 @@ impl VulkanTransformerLayer {
                 rows * d,
             );
         }
-        if ((self.base_frozen_for_peft
+        let seq2seq_ln1_residual_rms = kernels.android_seq2seq_attention
+            && self.ln1.rms
+            && !self.ln1.pow_rstd
+            && self.ln1.dim.is_multiple_of(8)
+            && self.ln1.extra_rsqrt_refinement == 3;
+        if (kernels.android_image_rotary
+            || seq2seq_ln1_residual_rms
+            || self.ln1.android_pow_residual()
+            || self.ln1.android_non_pow_residual()
+            || (self.base_frozen_for_peft
             && matches!(
                 config.architecture,
                 VulkanTransformerArchitecture::MiniMaxM2
@@ -67359,7 +71039,7 @@ impl VulkanTransformerLayer {
                 && config.architecture == VulkanTransformerArchitecture::Gemma3))
             && !self.shared_pre_norm
             && !config.parallel_residual
-            && !cross_attention_active
+            && (!cross_attention_active || kernels.android_seq2seq_attention)
         {
             return self.ln1.record_backward_with_residual(
                 commands,
@@ -69040,6 +72720,7 @@ fn record_transformer_linear_forward(
     rng_step: u32,
     rng_seed: u32,
 ) -> Result<()> {
+    let _forward_projection_op = crate::profile::OpGuard::enter("forward.projection");
     if training {
         linear.record_forward_training(commands, kernels, input, output, rows, rng_step, rng_seed)
     } else {
@@ -69059,6 +72740,7 @@ fn record_transformer_linear_forward_lora_a_lane8_muladd(
     rng_step: u32,
     rng_seed: u32,
 ) -> Result<()> {
+    let _forward_projection_op = crate::profile::OpGuard::enter("forward.projection");
     linear.record_forward_mode(
         commands, kernels, input, output, rows, training, rng_step, rng_seed, true,
     )
@@ -69075,6 +72757,38 @@ fn record_transformer_linear_forward_lora_a_lane8_muladd(
 /// does a missing `routing`: shared experts are evaluated over every row by the
 /// reference as well.
 #[allow(clippy::too_many_arguments)]
+fn record_moe_routing_weight_dot(
+    commands: &mut vulkan::ComputeBatch,
+    kernels: &TransformerKernels,
+    grad_output: &GpuBuffer,
+    expert_output: &GpuBuffer,
+    grad_weights: &GpuBuffer,
+    push: &MoeExpertPush,
+    rows: usize,
+) -> Result<()> {
+    let groups = [div_ceil_u32(rows, 64), 1, 1];
+    let push_bytes = bytemuck::bytes_of(push);
+    if let Some(policy) = &kernels.switch_reference {
+        let kernel = &policy.row_dot;
+        return kernel.record_dispatch(
+            commands,
+            &[grad_output, expert_output, grad_weights],
+            push_bytes,
+            groups,
+        );
+    }
+    kernels
+        .android_moe_row_dot
+        .as_ref()
+        .unwrap_or(&kernels.moe_row_dot)
+        .record_dispatch(
+            commands,
+            &[grad_output, expert_output, grad_weights],
+            push_bytes,
+            groups,
+        )
+}
+
 fn record_transformer_moe_expert_projection(
     linear: &VulkanLinear,
     commands: &mut vulkan::ComputeBatch,
@@ -69114,6 +72828,23 @@ fn record_transformer_moe_expert_projection(
                 div_ceil_u32(rows, 16),
                 1,
             ];
+            // The Android shared seq2seq Switch reference policy resolves the
+            // PyTorch CPU row-count GEMM topology (M <= 3 four-lane
+            // materialized products, otherwise serial FMA) in one scoped
+            // module; other MoE families keep the shared pair unchanged.
+            if let Some(kernel) = kernels
+                .switch_reference
+                .as_ref()
+                .map(|policy| &policy.expert_forward)
+                .filter(|_| linear.weight.tiered_source().is_none())
+            {
+                return kernel.record_dispatch(
+                    commands,
+                    &[input, &linear.weight.values, output, expert_counts],
+                    bytemuck::bytes_of(&push),
+                    groups,
+                );
+            }
             // Split across two modules by topology: a NoContraction multiply
             // anywhere in a module makes the Gen9 driver split that module's FMA
             // ext-instructions, so the products-materialized `routed == 2`
@@ -69147,12 +72878,42 @@ fn record_add(
     output: &GpuBuffer,
     len: usize,
 ) -> Result<()> {
+    let residual_add_label = if crate::profile::active_phase_is("step.backward") {
+        "backward.residual_add"
+    } else {
+        "forward.residual_add"
+    };
+    let _residual_add_op = crate::profile::OpGuard::enter(residual_add_label);
     let push = LenPush { len: len as u32 };
+    let groups = [div_ceil_u32(len, 256), 1, 1];
+    let output_id = output.allocation_id();
+    if output_id == left.allocation_id() && output_id != right.allocation_id() {
+        // Explicit in-place accumulator: output and left are the same
+        // allocation. The dedicated two-binding shader reads and writes the
+        // same element per invocation, preserving left + right order.
+        return kernels.vector_add_in_place.record_dispatch(
+            commands,
+            &[left, right],
+            bytemuck::bytes_of(&push),
+            groups,
+        );
+    }
+    if output_id == right.allocation_id() && output_id != left.allocation_id() {
+        // IEEE round-to-nearest FP32 addition is commutative for finite
+        // values; bind the accumulator first so the in-place shader still
+        // computes the same per-index sum without descriptor aliasing.
+        return kernels.vector_add_in_place.record_dispatch(
+            commands,
+            &[right, left],
+            bytemuck::bytes_of(&push),
+            groups,
+        );
+    }
     kernels.vector_add.record_dispatch(
         commands,
         &[left, right, output],
         bytemuck::bytes_of(&push),
-        [div_ceil_u32(len, 256), 1, 1],
+        groups,
     )
 }
 
@@ -69229,6 +72990,10 @@ pub struct VulkanTransformer {
     encoder_rows: usize,
     encoder_hidden_size: usize,
     step: u32,
+    /// Bumped when a full-parameter step or restore mutates the nominally
+    /// frozen base. The frozen-base fingerprint cache key includes it so a
+    /// same-graph full-training mutation can never reuse an older digest.
+    base_mutation_epoch: u64,
     dropout_seed: u32,
     layerdrop: f32,
     lora_configs: BTreeMap<String, VulkanTransformerLoraConfig>,
@@ -69335,6 +73100,18 @@ pub struct VulkanTransformer {
 }
 
 impl VulkanTransformer {
+    /// Allocate the opt-in MoE diagnostic tape on every routed layer. Called
+    /// only by the bounded Android seq2seq debug composition before forward.
+    fn enable_moe_debug_tape(&mut self, rows: usize, intermediate: usize) -> Result<()> {
+        let device = self.device.clone();
+        for layer in &mut self.layers {
+            if let Some(moe) = layer.moe.as_mut() {
+                moe.enable_debug_tape(&device, rows, intermediate)?;
+            }
+        }
+        Ok(())
+    }
+
     /// Return the nearest preceding full DSA indexer's routing mask for a GLM
     /// shared-indexer layer. DeepSeek-V3.2 layers all own their indexer, so
     /// they never enter this path.
@@ -70015,6 +73792,7 @@ impl VulkanTransformer {
             None,
             cross_attentions,
             None,
+            resolved_attention_forward_policy(),
         )
     }
 
@@ -70047,7 +73825,14 @@ impl VulkanTransformer {
         let model_dir = model_dir.as_ref();
         let config = VulkanTransformerConfig::from_hf_config(model_dir.join("config.json"))?;
         Self::from_hf_package_with_head_policy(
-            device, model_dir, config, batch_size, seq_len, seq_len, true,
+            device,
+            model_dir,
+            config,
+            batch_size,
+            seq_len,
+            seq_len,
+            true,
+            resolved_attention_forward_policy(),
         )
     }
 
@@ -70066,16 +73851,37 @@ impl VulkanTransformer {
     ) -> Result<Self> {
         let directory = model_dir.as_ref();
         if streamed_load::supports(directory, &config)? {
-            return streamed_load::build(device, directory, config, batch_size, seq_len);
+            let _phase = crate::profile::PhaseGuard::enter("graph.open.stream");
+            return streamed_load::build(
+                device,
+                directory,
+                config,
+                batch_size,
+                seq_len,
+                resolved_attention_forward_policy(),
+            );
         }
         let mut graph = Self::from_hf_package_with_head_policy(
-            device, directory, config, batch_size, seq_len, seq_len, true,
+            device,
+            directory,
+            config,
+            batch_size,
+            seq_len,
+            seq_len,
+            true,
+            resolved_attention_forward_policy(),
         )?;
+        let _stream_phase = crate::profile::PhaseGuard::enter("graph.open.stream");
         let before = graph.device.memory_stats()?.live_buffer_bytes;
         graph.stream_linear_parameters_from_package(directory)?;
         graph.streaming_retired_parameter_bytes =
             before.saturating_sub(graph.device.memory_stats()?.live_buffer_bytes);
         Ok(graph)
+    }
+
+    /// Typed attention-forward policy stored with this graph's kernel set.
+    pub fn attention_forward_policy(&self) -> AttentionForwardPolicy {
+        self.kernels.attention_forward_policy
     }
 
     /// Number of ordinary frozen projections served directly from the package.
@@ -70369,6 +74175,7 @@ impl VulkanTransformer {
             None,
             None,
             relative_attention_bias,
+            resolved_attention_forward_policy(),
         )
     }
 
@@ -70410,6 +74217,28 @@ impl VulkanTransformer {
         )
     }
 
+    /// Build a graph with an explicit typed attention-forward policy. The
+    /// policy resolves at this graph boundary and is stored with the kernels.
+    pub fn from_hf_package_with_config_and_attention_policy(
+        device: VulkanDevice,
+        model_dir: impl AsRef<Path>,
+        config: VulkanTransformerConfig,
+        batch_size: usize,
+        seq_len: usize,
+        attention_forward_policy: AttentionForwardPolicy,
+    ) -> Result<Self> {
+        Self::from_hf_package_with_head_policy(
+            device,
+            model_dir.as_ref(),
+            config,
+            batch_size,
+            seq_len,
+            seq_len,
+            false,
+            attention_forward_policy,
+        )
+    }
+
     /// Variant of `from_hf_package_with_config` that also fixes the encoder
     /// context geometry for cross-attention decoder packages.
     pub fn from_hf_package_with_config_and_encoder_seq_len(
@@ -70428,6 +74257,7 @@ impl VulkanTransformer {
             seq_len,
             encoder_seq_len,
             false,
+            resolved_attention_forward_policy(),
         )
     }
 
@@ -70439,7 +74269,55 @@ impl VulkanTransformer {
         seq_len: usize,
         encoder_seq_len: usize,
         stream_lm_head: bool,
+        attention_forward_policy: AttentionForwardPolicy,
     ) -> Result<Self> {
+        // Model construction uploads every parameter through GpuBuffer::from_f32.
+        // On Android that upload joins one compute session so a package costs
+        // one submission instead of one per parameter.
+        //
+        // Desktop keeps the direct mapped-write path (the v0.2.8 behaviour).
+        // The session stages the whole weight copy through 4 MiB host-visible
+        // arena chunks whose backing blocks stay committed after upload:
+        // measured on RDNA3 at +108 MiB working set / +594 MiB commit for
+        // inference and +97 MiB working set for LoRA and full training, with
+        // +2-4% load latency. See LXXXIV Phase 15.
+        #[cfg(target_os = "android")]
+        let session = device.begin_compute_session()?;
+        let outcome = {
+            let _phase = crate::profile::PhaseGuard::enter("graph.open.build");
+            Self::from_hf_package_with_head_policy_inner(
+                device.clone(),
+                model_dir,
+                config,
+                batch_size,
+                seq_len,
+                encoder_seq_len,
+                stream_lm_head,
+                attention_forward_policy,
+            )
+        };
+        #[cfg(target_os = "android")]
+        {
+            let _upload_phase = crate::profile::PhaseGuard::enter("graph.open.uploads");
+            session.finish(outcome)
+        }
+        #[cfg(not(target_os = "android"))]
+        {
+            outcome
+        }
+    }
+
+    fn from_hf_package_with_head_policy_inner(
+        device: VulkanDevice,
+        model_dir: &Path,
+        config: VulkanTransformerConfig,
+        batch_size: usize,
+        seq_len: usize,
+        encoder_seq_len: usize,
+        stream_lm_head: bool,
+        attention_forward_policy: AttentionForwardPolicy,
+    ) -> Result<Self> {
+        let _source_phase = crate::profile::PhaseGuard::enter("graph.open.source");
         validate_kimi_linear_package_quantization(model_dir, &config)?;
         let albert_topology = if config.architecture == VulkanTransformerArchitecture::Albert {
             let topology = AlbertTopology::from_package(model_dir)?;
@@ -70636,6 +74514,7 @@ impl VulkanTransformer {
         } else {
             None
         };
+        let _weights_phase = crate::profile::PhaseGuard::enter("graph.open.weights");
         let host = match config.architecture {
             VulkanTransformerArchitecture::FalconH1 => {
                 load_llama_weights_with_head_policy(model_dir, &config, stream_lm_head)?
@@ -70884,7 +74763,10 @@ impl VulkanTransformer {
             }
             _ => None,
         };
+        drop(_weights_phase);
         let source_model_type = transformer_package_model_type(model_dir)?;
+        drop(_source_phase);
+        let _construct_phase = crate::profile::PhaseGuard::enter("graph.open.construct");
         let mut model = Self::new(
             device,
             config,
@@ -70919,7 +74801,13 @@ impl VulkanTransformer {
             host_qwen4_hyper_connections,
             cross_attentions,
             relative_attention_bias,
+            attention_forward_policy,
         )?;
+        drop(_construct_phase);
+        // Post-load model-specific attachments (PLE, Kimi AttnRes, Falcon-H1);
+        // LoRA adapter attachment is attributed under `adapter.attach` inside
+        // `enable_lora` / `load_lora_adapter` instead of here.
+        let _attach_phase = crate::profile::PhaseGuard::enter("graph.open.model_attach");
         if let Some(host_qwen4_ple_layers) = host_qwen4_ple_layers {
             model.attach_qwen4_ple_layers(host_qwen4_ple_layers)?;
         }
@@ -70991,7 +74879,9 @@ impl VulkanTransformer {
         )>,
         cross_attentions: Option<Vec<HostCrossAttention>>,
         relative_attention_bias: Option<HostRelativeAttentionBias>,
+        attention_forward_policy: AttentionForwardPolicy,
     ) -> Result<Self> {
+        let _layout_phase = crate::profile::PhaseGuard::enter("graph.open.layout");
         config.validate()?;
         if rotary_layers.len() != config.num_layers {
             bail!(
@@ -71462,6 +75352,8 @@ impl VulkanTransformer {
                 ),
                 None => (None, None, None, None),
             };
+        drop(_layout_phase);
+        let _parameters_phase = crate::profile::PhaseGuard::enter("graph.open.parameters");
         let mut layers: Vec<VulkanTransformerLayer> = Vec::with_capacity(config.num_layers);
         let mut albert_first_logical = if let Some(topology) = albert_topology.as_ref() {
             Some(vec![None::<usize>; topology.physical_layer_count()?])
@@ -71889,49 +75781,442 @@ impl VulkanTransformer {
         } else {
             LAYER_NORM_FORWARD_SPV
         };
-        let mut kernels = Box::new(TransformerKernels::new_with_layer_norm(
-            &device,
-            layer_norm_spv,
-        )?);
+        drop(_parameters_phase);
+        let _kernels_phase = crate::profile::PhaseGuard::enter("graph.open.kernels");
+        let mut kernels = Box::new(
+            TransformerKernels::new_with_layer_norm_and_attention_policy(
+                &device,
+                layer_norm_spv,
+                attention_forward_policy,
+            )?,
+        );
+        let android_vector_math = {
+            #[cfg(target_os = "android")]
+            {
+                device.android_vector_math()
+            }
+            #[cfg(not(target_os = "android"))]
+            {
+                false
+            }
+        };
+        kernels.phi_policy = phi_execution_policy::PhiExecutionPolicy::for_model(
+            config.architecture,
+            config.hidden_size,
+            rows,
+            config.vocab_size,
+            android_vector_math,
+        );
+        // Only a bounded Android package can opt a device clone into this
+        // FP32 policy. The desktop selector and shared modules remain intact.
+        #[cfg(target_os = "android")]
+        if device.android_vector_math()
+            && reference_policy::android_bounded_projected_geometry(rows, config.vocab_size)
+        {
+            let make = |bytes: &'static [u8], bindings, push| {
+                vulkan::ComputeKernel::new(&device, bytes, bindings, push)
+            };
+            if matches!(config.architecture,
+                VulkanTransformerArchitecture::Qwen2 | VulkanTransformerArchitecture::Gemma2
+                | VulkanTransformerArchitecture::Llama | VulkanTransformerArchitecture::Mistral) {
+                kernels.android_attention = Some(attention_forward_kernel(
+                    &device,
+                    include_bytes!("../shaders/android_attention_forward.spv"),
+                )?);
+            }
+                        if device.android_avx2_oracle() {
+                kernels.android_avx2_short_attention = Some(attention_forward_kernel(
+                    &device,
+                    include_bytes!("../shaders/transformer_attention_forward_android_avx2_short.spv"),
+                )?);
+                if config.architecture == VulkanTransformerArchitecture::Gpt2
+                    && config.hidden_size == 64
+                {
+                    kernels.android_avx2_short_attention_serial_value = Some(
+                        attention_forward_kernel(
+                            &device,
+                            include_bytes!(
+                                "../shaders/transformer_attention_forward_android_avx2_serial_value.spv"
+                            ),
+                        )?,
+                    );
+                }
+                kernels.rope_forward = rope_kernel(
+                    &device,
+                    include_bytes!("../shaders/transformer_rope_forward_android_avx2_short.spv"),
+                )?;
+                kernels.rope_backward = rope_kernel(
+                    &device,
+                    include_bytes!("../shaders/transformer_rope_backward_android_avx2_short.spv"),
+                )?;
+            }
+            if device.android_avx2_oracle() {
+                kernels.android_avx2_short_attention_backward = Some(attention_backward_kernel(
+                    &device,
+                    include_bytes!("../shaders/transformer_attention_backward_android_avx2_short.spv"),
+                )?);
+            }
+            kernels.android_bias = Some(make(include_bytes!("../shaders/android_linear_bias.spv"), 4, 12)?);
+            if config.hidden_size == 64 {
+                if cpu_welford {
+                    kernels.layer_norm_forward = make(include_bytes!("../shaders/android_welford64.spv"), 6, 12)?;
+                } else {
+                    kernels.android_rms64 = Some(make(include_bytes!("../shaders/android_rms64.spv"), 5, 32)?);
+                }
+            }
+            if cpu_welford {
+                // The vision Welford forward already matches ATen exactly at
+                // the bounded width-16 geometry. Keep the independently
+                // qualified width-64 kernel for the wide GPT-2 profile.
+                if config.hidden_size != 64 {
+                    kernels.layer_norm_forward = make(include_bytes!(
+                        "../shaders/vision_layer_norm_welford_forward.spv"), 6, 12)?;
+                }
+                // GPT-2's Welford-moment forward feeds the ATen raw-x adjoint
+                // and parameter reduction. The generic xhat formula is one ulp
+                // off at width 16, and that gradient seed reaches the composed
+                // image update even though every forward stage is in tolerance.
+                kernels.layer_norm_input_grad = make(include_bytes!(
+                    "../shaders/vision_layer_norm_input_grad_cpu_avx2.spv"), 6, 8)?;
+                kernels.layer_norm_param_grad = make(include_bytes!(
+                    "../shaders/vision_layer_norm_param_grad_cpu_avx2.spv"), 6, 8)?;
+            }
+            install_android_exact_linear_input_grad(&mut kernels, &device)?;
+            // The two-row ATen AVX2 SGEMM tail belongs to the pinned
+            // projected-training oracle contract only; shared-image and
+            // full-training jobs keep the serial FMA reduction.
+            kernels.linear_weight_grad =
+                if reference_policy::android_linear_weight_grad_uses_avx2_tail(
+                    kernels.android_avx2_oracle,
+                ) {
+                make(include_bytes!("../shaders/android_linear_weight_grad_avx2.spv"), 3, 12)?
+            } else {
+                make(include_bytes!("../shaders/android_linear_weight_grad.spv"), 3, 12)?
+            };
+            if kernels.phi_policy.seq4_attention_assets_enabled() {
+                kernels.android_phi_attention_forward = Some(attention_forward_kernel(
+                    &device,
+                    include_bytes!("../shaders/transformer_attention_forward_phi.spv"),
+                )?);
+                kernels.android_phi_attention_backward = Some(attention_backward_kernel(
+                    &device,
+                    include_bytes!("../shaders/transformer_attention_backward_phi.spv"),
+                )?);
+                kernels.rope_forward = rope_kernel(
+                    &device,
+                    include_bytes!("../shaders/transformer_rope_forward_android_avx2_short.spv"),
+                )?;
+                kernels.rope_backward = rope_kernel(
+                    &device,
+                    include_bytes!("../shaders/transformer_rope_backward_phi.spv"),
+                )?;
+                kernels.android_phi_narrow_bias = Some(make(
+                    include_bytes!("../shaders/android_linear_bias_phi_lane4.spv"),
+                    4,
+                    12,
+                )?);
+                if kernels.phi_policy.exact_layernorm_assets_enabled() {
+                    kernels.layer_norm_forward = make(
+                        include_bytes!("../shaders/vision_layer_norm_welford_forward.spv"),
+                        6,
+                        12,
+                    )?;
+                    kernels.layer_norm_input_grad = make(
+                        include_bytes!("../shaders/vision_layer_norm_input_grad_cpu_avx2.spv"),
+                        6,
+                        8,
+                    )?;
+                    kernels.layer_norm_param_grad = make(
+                        include_bytes!("../shaders/vision_layer_norm_param_grad_cpu_avx2.spv"),
+                        6,
+                        8,
+                    )?;
+                }
+            }
+        }
+        // Projected CPU-AVX2 oracle clones outside the vector-math selector
+        // still need the exact serial FMA matmul policy for bounded shapes.
+        #[cfg(target_os = "android")]
+        if device.android_avx2_oracle()
+            && !device.android_vector_math()
+            && reference_policy::android_bounded_projected_geometry(rows, config.vocab_size)
+            && !matches!(config.architecture, VulkanTransformerArchitecture::Bert)
+        {
+            let make = |bytes: &'static [u8], bindings, push| {
+                vulkan::ComputeKernel::new(&device, bytes, bindings, push)
+            };
+            kernels.android_linear = Some(make(
+                include_bytes!("../shaders/android_linear.spv"), 3, 12)?);
+            kernels.android_bias = Some(make(
+                include_bytes!("../shaders/android_linear_bias.spv"), 4, 12)?);
+            install_android_exact_linear_input_grad(&mut kernels, &device)?;
+            kernels.linear_weight_grad = make(
+                include_bytes!("../shaders/android_linear_weight_grad_avx2.spv"), 3, 12)?;
+            kernels.rope_forward = rope_kernel(
+                &device,
+                include_bytes!("../shaders/transformer_rope_forward_android_avx2_short.spv"),
+            )?;
+            kernels.rope_backward = rope_kernel(
+                &device,
+                include_bytes!("../shaders/transformer_rope_backward_android_avx2_short.spv"),
+            )?;
+        }
+        #[cfg(target_os = "android")]
+        if device.android_avx2_oracle() {
+            let make = |bytes: &'static [u8], bindings, push| {
+                vulkan::ComputeKernel::new(&device, bytes, bindings, push)
+            };
+            // The clipped 1.702-SwiGLU pointwise transform matches the
+            // GPT-OSS expert graph. MiniMax-M3 dense MLPs use a distinct
+            // eager composition and retain the baseline shader pair.
+            let oracle = device.android_avx2_oracle();
+            if reference_policy::gpt_oss_swiglu_selected(
+                oracle,
+                config.architecture,
+                &config.activation_function,
+            ) {
+                kernels.gpt_oss_swiglu_forward = make(
+                    include_bytes!("../shaders/android_gpt_oss_swiglu_forward.spv"), 3, 4)?;
+                kernels.gpt_oss_swiglu_backward = make(
+                    include_bytes!("../shaders/android_gpt_oss_swiglu_backward.spv"), 5, 4)?;
+            }
+            if let Some(router_kernel) =
+                reference_policy::moe_router_kernel(oracle, config.architecture)
+            {
+                kernels.avx2_pair_router = Some(make(
+                    router_kernel.shader(),
+                    3,
+                    std::mem::size_of::<MoeRouterTopKPush>() as u32,
+                )?);
+            }
+            if reference_policy::qwen4_ple_selected(oracle, config.architecture) {
+                let bytes = std::mem::size_of::<Qwen4HyperPush>() as u32;
+                kernels.qwen4_ple_gate = make(
+                    include_bytes!("../shaders/android_qwen4_ple_gate.spv"), 4, bytes)?;
+                kernels.qwen4_ple_gate_backward = make(
+                    include_bytes!("../shaders/android_qwen4_ple_gate_backward.spv"), 7, bytes)?;
+            }
+            if reference_policy::minimax_m2_fused_moe_selected(
+                oracle,
+                config.architecture,
+                config.intermediate_size.saturating_mul(2),
+                config.hidden_size,
+            ) {
+                kernels.android_moe_serial_weight_grad = Some(make(
+                    include_bytes!("../shaders/android_linear_weight_grad.spv"), 3, 12)?,
+                );
+                // The fused gate_up input-gradient operation is the same
+                // two-half sequential FMA reduction already shipped for the
+                // Phi-3 fused projection; reuse its SPIR-V artifact instead of
+                // embedding a byte-identical duplicate.
+                kernels.android_moe_gate_up_input_grad = Some(make(
+                    include_bytes!("../shaders/android_phi3_gate_up_input_grad.spv"),
+                    5,
+                    12,
+                )?);
+            }
+            if reference_policy::minimax_m2_router_backward_selected(
+                oracle,
+                config.architecture,
+            ) {
+                kernels.android_moe_router_backward_sigmoid = Some(make(
+                    include_bytes!("../shaders/android_moe_router_backward_sigmoid.spv"),
+                    4,
+                    std::mem::size_of::<MoeRouterBackwardPush>() as u32,
+                )?);
+            }
+            if reference_policy::minimax_m2_row_dot_selected(
+                oracle,
+                config.architecture,
+                config.hidden_size,
+            ) {
+                kernels.android_moe_row_dot = Some(make(
+                    include_bytes!("../shaders/android_transformer_moe_row_dot_reference.spv"),
+                    3,
+                    16,
+                )?);
+            }
+        }
+        // Exact attention specialization for bounded projected AVX2 oracle
+        // clones, including clones outside the vector-math selector.
+        #[cfg(target_os = "android")]
+        if reference_policy::android_avx2_bounded_projected_geometry(
+            device.android_avx2_oracle(),
+            rows,
+            config.vocab_size,
+        ) && (!gpt2_attention_reciprocal(config.architecture)
+            || kernels.android_avx2_short_attention_serial_value.is_some())
+        {
+            if !gpt2_attention_reciprocal(config.architecture) {
+                kernels.android_avx2_exact_attention_forward = Some(attention_forward_kernel(
+                    &device,
+                    include_bytes!("../shaders/transformer_attention_forward_exact.spv"),
+                )?);
+            }
+            kernels.android_avx2_exact_attention_backward = Some(attention_backward_kernel(
+                &device,
+                include_bytes!("../shaders/transformer_attention_backward_exact.spv"),
+            )?);
+        }
+        #[cfg(target_os = "android")]
+        if reference_policy::android_avx2_bounded_projected_geometry(
+            device.android_avx2_oracle(),
+            rows,
+            config.vocab_size,
+        ) && config.final_logit_softcapping.is_some()
+            && config.logits_multiplier == 1.0
+        {
+            kernels.android_softcap_divide = Some(vulkan::ComputeKernel::new(
+                &device,
+                include_bytes!("../shaders/transformer_softcap_divide.spv"),
+                2,
+                std::mem::size_of::<ScalePush>() as u32,
+            )?);
+        }
+        #[cfg(target_os = "android")]
+        if reference_policy::android_avx2_bounded_projected_geometry(
+            device.android_avx2_oracle(),
+            rows,
+            config.vocab_size,
+        ) {
+            kernels.android_silu_backward_exact = Some(vulkan::ComputeKernel::new(
+                &device,
+                include_bytes!("../shaders/android_silu_backward_cpu_avx2.spv"),
+                3,
+                4,
+            )?);
+        }
+        // The bounded cross-entropy contract does not depend on the vector-math
+        // clone.  Keep the two policies separate so a profile can take the
+        // ATen-compatible loss without also changing its attention, norm or
+        // linear arithmetic.
+        #[cfg(target_os = "android")]
+        if VulkanTransformerConfig::android_aten_cross_entropy(rows, config.vocab_size) {
+            kernels.cross_entropy = if device.android_avx2_oracle() {
+                vulkan::ComputeKernel::new(
+                    &device,
+                    include_bytes!("../shaders/android_cross_entropy_avx2.spv"),
+                    5,
+                    8,
+                )?
+            } else {
+                vulkan::ComputeKernel::new(
+                    &device,
+                    include_bytes!("../shaders/android_cross_entropy.spv"),
+                    5,
+                    8,
+                )?
+            };
+        }
+        #[cfg(target_os = "android")]
+        if VulkanTransformerConfig::android_parallel_cross_entropy(rows, config.vocab_size) {
+            kernels.cross_entropy_parallel = Some(vulkan::ComputeKernel::new(
+                &device,
+                CROSS_ENTROPY_PARALLEL_SPV,
+                5,
+                8,
+            )?);
+            kernels.falcon_cross_entropy_parallel = Some(vulkan::ComputeKernel::new(
+                &device,
+                FALCON_CROSS_ENTROPY_PARALLEL_SPV,
+                5,
+                8,
+            )?);
+            kernels.falcon_cross_entropy_parallel_lanes16 = Some(vulkan::ComputeKernel::new(
+                &device,
+                FALCON_CROSS_ENTROPY_PARALLEL_LANES16_SPV,
+                5,
+                8,
+            )?);
+        }
         if cpu_welford
             && small_welford_is_qualified(device.decision_device_name(), config.hidden_size)
         {
             kernels.layer_norm_rows_per_workgroup = 8;
         }
         if gpt2_attention_reciprocal(config.architecture) {
-            kernels.attention_forward = vulkan::ComputeKernel::new(
+            kernels.attention_forward = attention_forward_kernel(
                 &device,
                 include_bytes!("../shaders/transformer_attention_forward_cpu_reciprocal.spv"),
-                11,
-                std::mem::size_of::<AttentionPush>() as u32,
             )?;
-            kernels.attention_backward = vulkan::ComputeKernel::new(
+            kernels.attention_backward = attention_backward_kernel(
                 &device,
                 include_bytes!("../shaders/transformer_attention_backward_cpu_reciprocal.spv"),
-                15,
-                std::mem::size_of::<AttentionBackwardPush>() as u32,
             )?;
+            // The bounded Android GPT-2 profile shares the maintained AVX2
+            // short-SDPA contract: below eight keys CPU SDPA forms E@V before
+            // normalization and uses scalar exponential tails. Qualify that
+            // existing artifact on the bounded small-profile route.
+            #[cfg(target_os = "android")]
+            if reference_policy::android_bounded_projected_geometry(rows, config.vocab_size) {
+                kernels.attention_forward = attention_forward_kernel(
+                    &device,
+                    include_bytes!(
+                        "../shaders/transformer_attention_gpt2_avx2_forward_amd_rdna3.spv"
+                    ),
+                )?;
+                // Mirror the maintained GPT-2 closure's high-accuracy tanh
+                // GELU contract on the same bounded Android profile.
+                kernels.gelu_tanh_forward = vulkan::ComputeKernel::new(
+                    &device,
+                    include_bytes!("../shaders/transformer_gelu_tanh_ha_forward.spv"),
+                    2,
+                    4,
+                )?;
+                kernels.gelu_tanh_backward = vulkan::ComputeKernel::new(
+                    &device,
+                    include_bytes!("../shaders/transformer_gelu_tanh_ha_backward.spv"),
+                    3,
+                    4,
+                )?;
+                // Wide GPT-2 keeps generic Welford LayerNorm, the Android
+                // biasless head, and the CPU-addmm bias-after-dot association
+                // for the 64x64 attention output projection. No other
+                // projection geometry takes android_bias. On the projected
+                // AVX2 oracle contract the remaining bounded biased
+                // projections use serial exact-FMA accumulation
+                // (android_serial_bias), matching CPU addmm.
+                if config.hidden_size == 64 {
+                    kernels.android_linear = Some(vulkan::ComputeKernel::new(
+                        &device,
+                        include_bytes!("../shaders/android_linear.spv"),
+                        3,
+                        12,
+                    )?);
+                    kernels.android_bias = Some(vulkan::ComputeKernel::new(
+                        &device,
+                        include_bytes!("../shaders/android_linear_bias.spv"),
+                        4,
+                        12,
+                    )?);
+                    if device.android_avx2_oracle() {
+                        kernels.android_serial_bias = Some(vulkan::ComputeKernel::new(
+                            &device,
+                            include_bytes!("../shaders/android_linear_bias_serial_fma.spv"),
+                            4,
+                            12,
+                        )?);
+                    }
+                    kernels.android_bias_projection_only = true;
+                }
+            }
         }
         if repaired_gpt2 {
             // The Gen9 reciprocal modules intentionally retain their own recipe.
             // Frozen AVX2 SDPA uses scalar exp tails and normalizes E@V below
             // eight keys. Keep that contract in separate RDNA3 artifacts.
             if gpt2_avx2_attention_enabled(&device) {
-                kernels.attention_forward = vulkan::ComputeKernel::new(
+                kernels.attention_forward = attention_forward_kernel(
                     &device,
                     include_bytes!(
                         "../shaders/transformer_attention_gpt2_avx2_forward_amd_rdna3.spv"
                     ),
-                    11,
-                    std::mem::size_of::<AttentionPush>() as u32,
                 )?;
-                kernels.attention_backward = vulkan::ComputeKernel::new(
+                kernels.attention_backward = attention_backward_kernel(
                     &device,
                     include_bytes!(
                         "../shaders/transformer_attention_gpt2_avx2_backward_amd_rdna3.spv"
                     ),
-                    15,
-                    std::mem::size_of::<AttentionBackwardPush>() as u32,
                 )?;
             }
             // PyTorch's FP32 tanh dispatches through MKL VML in the CPU oracle.
@@ -71956,6 +76241,8 @@ impl VulkanTransformer {
                 12,
             )?);
         }
+        drop(_kernels_phase);
+        let _buffers_phase = crate::profile::PhaseGuard::enter("graph.open.buffers");
         Ok(Self {
             token_ids: GpuBuffer::zeros_u32(&device, rows)?,
             token_type_ids: GpuBuffer::zeros_u32(&device, rows)?,
@@ -72032,7 +76319,20 @@ impl VulkanTransformer {
             },
             grad_logits: GpuBuffer::zeros_f32(&device, logits_len)?,
             row_loss: GpuBuffer::zeros_f32(&device, rows)?,
-            loss_sum_reducer: VulkanOrderedF32SumReducer::new(&device)?,
+            loss_sum_reducer: {
+                #[cfg(target_os = "android")]
+                let reducer = if device.android_vector_math()
+                    && VulkanTransformerConfig::android_small_training(
+                        config.architecture.model_type(), rows, config.vocab_size)
+                {
+                    VulkanOrderedF32SumReducer::android_small_nll(&device)?
+                } else {
+                    VulkanOrderedF32SumReducer::new(&device)?
+                };
+                #[cfg(not(target_os = "android"))]
+                let reducer = VulkanOrderedF32SumReducer::new(&device)?;
+                reducer
+            },
             lm_weight_grad: GpuBuffer::zeros_f32(
                 &device,
                 if package_head.is_some() {
@@ -72059,6 +76359,7 @@ impl VulkanTransformer {
             encoder_rows,
             encoder_hidden_size,
             step: 0,
+            base_mutation_epoch: 0,
             dropout_seed: DEFAULT_TRANSFORMER_DROPOUT_SEED,
             layerdrop,
             lora_configs: BTreeMap::new(),
@@ -72192,6 +76493,13 @@ impl VulkanTransformer {
     pub fn step(&self) -> u32 {
         self.step
     }
+    /// Monotone count of operations that changed the nominally frozen base
+    /// weights (full-parameter optimizer steps and full-training restores).
+    /// The resident training session owner refuses to reuse a fresh-job graph
+    /// after a base mutation.
+    pub fn base_mutation_epoch(&self) -> u64 {
+        self.base_mutation_epoch
+    }
     pub fn dropout_seed(&self) -> u32 {
         self.dropout_seed
     }
@@ -72287,6 +76595,59 @@ impl VulkanTransformer {
             .grad_encoder_scratch
             .as_ref()
             .context("cross-attention graph is missing encoder gradient scratch storage")?;
+        let len = self
+            .encoder_rows
+            .checked_mul(self.encoder_hidden_size)
+            .context("Transformer encoder gradient size overflow")?;
+        if self.kernels.android_seq2seq_attention {
+            if active_encoder_seq_len == 0 {
+                commands.fill_zero_f32(total, len)?;
+                return Ok(());
+            }
+            let copy_push = ScalePush {
+                len: len as u32,
+                scale: 1.0,
+            };
+            // HF eager autograd accumulates the encoder-hidden input gradient in
+            // reverse layer order, and each cross-attention linear in V, K
+            // order. Joining each layer's K/V first and then the layers changes
+            // FP32 rounding at the encoder boundary.
+            let mut terms: Vec<&GpuBuffer> = Vec::new();
+            for layer in self.layers.iter().rev() {
+                if let Some(cross) = layer.cross_attention.as_ref() {
+                    terms.push(&cross.tape.grad_encoder_v);
+                    terms.push(&cross.tape.grad_encoder_k);
+                }
+            }
+            let mut terms = terms.into_iter();
+            let first = terms
+                .next()
+                .context("cross-attention graph has no encoder gradient producers")?;
+            self.kernels.scale_copy.record_dispatch(
+                commands,
+                &[first, total],
+                bytemuck::bytes_of(&copy_push),
+                [div_ceil_u32(len, 256), 1, 1],
+            )?;
+            let mut current_is_total = true;
+            for gradient in terms {
+                if current_is_total {
+                    record_add(commands, &self.kernels, total, gradient, scratch, len)?;
+                } else {
+                    record_add(commands, &self.kernels, scratch, gradient, total, len)?;
+                }
+                current_is_total = !current_is_total;
+            }
+            if !current_is_total {
+                self.kernels.scale_copy.record_dispatch(
+                    commands,
+                    &[scratch, total],
+                    bytemuck::bytes_of(&copy_push),
+                    [div_ceil_u32(len, 256), 1, 1],
+                )?;
+            }
+            return Ok(());
+        }
         let mut layer_gradients = self
             .layers
             .iter()
@@ -72294,10 +76655,6 @@ impl VulkanTransformer {
         let first = layer_gradients
             .next()
             .context("cross-attention graph has no encoder gradient producers")?;
-        let len = self
-            .encoder_rows
-            .checked_mul(self.encoder_hidden_size)
-            .context("Transformer encoder gradient size overflow")?;
         if active_encoder_seq_len == 0 {
             commands.fill_zero_f32(total, len)?;
             return Ok(());
@@ -73971,7 +78328,27 @@ impl VulkanTransformer {
     ) -> Result<usize> {
         self.validate_new_adapter_compatibility(adapter_name, &config)?;
         self.apply_peft_layer_replication(&config, false)?;
-        self.configure_lora(adapter_name, config, seed, None)
+        // Record every fresh adapter parameter upload into one compute
+        // session on Android so the initial LoRA state costs one submission
+        // instead of one synchronous upload and wait per parameter buffer.
+        // Desktop keeps the direct mapped-write path (LXXXIV Phase 15).
+        #[cfg(target_os = "android")]
+        let session = {
+            let device = self.device.clone();
+            device.begin_compute_session()?
+        };
+        let outcome = {
+            let _attach_phase = crate::profile::PhaseGuard::enter("adapter.attach");
+            self.configure_lora(adapter_name, config, seed, None)
+        };
+        #[cfg(target_os = "android")]
+        {
+            session.finish(outcome)
+        }
+        #[cfg(not(target_os = "android"))]
+        {
+            outcome
+        }
     }
 
     pub fn load_lora_adapter(&mut self, adapter_dir: impl AsRef<Path>) -> Result<usize> {
@@ -74026,12 +78403,33 @@ impl VulkanTransformer {
         let tensors = SafeTensors::deserialize(&bytes)
             .with_context(|| format!("decoding {}", weights_path.display()))?;
         let target_count = self.count_lora_target_modules(&config)?;
-        self.configure_lora(
-            adapter_name,
-            config,
-            0,
-            Some((&weights_path, &tensors, target_count == 1)),
-        )
+        // One compute session carries every restored adapter weight upload on
+        // Android. The session only changes submission granularity: each
+        // upload keeps its ordered staging copy and the session retires once
+        // before the caller observes the graph. Desktop keeps the direct
+        // mapped-write path (LXXXIV Phase 15).
+        #[cfg(target_os = "android")]
+        let session = {
+            let device = self.device.clone();
+            device.begin_compute_session()?
+        };
+        let outcome = {
+            let _attach_phase = crate::profile::PhaseGuard::enter("adapter.attach");
+            self.configure_lora(
+                adapter_name,
+                config,
+                0,
+                Some((&weights_path, &tensors, target_count == 1)),
+            )
+        };
+        #[cfg(target_os = "android")]
+        {
+            session.finish(outcome)
+        }
+        #[cfg(not(target_os = "android"))]
+        {
+            outcome
+        }
     }
 
     fn peft_decoder_layer_prefix(&self, index: usize) -> String {
@@ -74107,6 +78505,16 @@ impl VulkanTransformer {
                                 for name in [
                                     "q_proj", "k_proj", "v_proj", "f_a_proj", "f_b_proj", "b_proj",
                                     "g_proj", "o_proj",
+                                ] {
+                                    available.push(format!("{p}.self_attn.{name}"));
+                                }
+                            }
+                            VulkanQwenGatedDeltaProjection::Glm5 { .. } => {
+                                // The factorized Kimi gate reuses the GLM-5 KDA
+                                // operator but keeps the Kimi tensor names.
+                                for name in [
+                                    "q_proj", "k_proj", "v_proj", "f_a_proj", "f_b_proj", "b_proj",
+                                    "g_a_proj", "g_b_proj", "o_proj",
                                 ] {
                                     available.push(format!("{p}.self_attn.{name}"));
                                 }
@@ -78981,6 +83389,86 @@ impl VulkanTransformer {
         )?;
 
         let mut owned = BTreeMap::<String, (Vec<usize>, Vec<u8>)>::new();
+        // Batch the trainable LoRA tensor reads used by the canonical export
+        // loop below into one host readback. Per-parameter `read()` remains
+        // the fallback for tensors not prefetched here (saved modules, packed
+        // MoE exports, streamed parameters, or diagnostic plane captures).
+        let prefetched_lora = {
+            const MAX_PREFETCHED_LORA_BYTES: usize = 32 * 1024 * 1024;
+            let mut values = HashMap::<usize, Vec<f32>>::new();
+            let planes_active = {
+                #[cfg(all(target_os = "android", debug_assertions))]
+                {
+                    gpt2_trace::PLANE.with(|plane| plane.get().is_some())
+                }
+                #[cfg(not(all(target_os = "android", debug_assertions)))]
+                {
+                    false
+                }
+            };
+            if !planes_active {
+                let mut requests = Vec::<(&GpuBuffer, usize)>::new();
+                let mut seen = BTreeSet::new();
+                let mut total_bytes = 0usize;
+                let mut within_bound = true;
+                for index in 0..self.layers.len() {
+                    if !within_bound {
+                        break;
+                    }
+                    for (_, linear) in self.peft_layer_linears(index)? {
+                        if !within_bound {
+                            break;
+                        }
+                        let Some(lora) = linear.lora.as_ref() else {
+                            continue;
+                        };
+                        let mut parameters = vec![&lora.a, &lora.b];
+                        if let Some(bias) = lora.b_bias.as_ref() {
+                            parameters.push(bias);
+                        }
+                        if let Some(dora) = lora.dora.as_ref() {
+                            parameters.push(&dora.magnitude);
+                        }
+                        for parameter in parameters {
+                            if parameter.tiered.is_some() {
+                                continue;
+                            }
+                            let identity = parameter.values.allocation_identity();
+                            if !seen.insert(identity) {
+                                continue;
+                            }
+                            let bytes = parameter
+                                .len
+                                .checked_mul(4)
+                                .context("LoRA prefetch size overflow")?;
+                            if bytes > MAX_PREFETCHED_LORA_BYTES.saturating_sub(total_bytes) {
+                                within_bound = false;
+                                break;
+                            }
+                            total_bytes += bytes;
+                            requests.push((&parameter.values, parameter.len));
+                        }
+                    }
+                }
+                if within_bound && !requests.is_empty() {
+                    let reads = GpuBuffer::read_many_f32(&requests)?;
+                    for ((buffer, _), read) in requests.into_iter().zip(reads) {
+                        values.insert(buffer.allocation_identity(), read);
+                    }
+                }
+            }
+            values
+        };
+        let read_lora_parameter = |parameter: &TrainableParameter| -> Result<Vec<f32>> {
+            if parameter.tiered.is_none() {
+                if let Some(values) =
+                    prefetched_lora.get(&parameter.values.allocation_identity())
+                {
+                    return Ok(values.clone());
+                }
+            }
+            parameter.read()
+        };
         for (index, layer) in self.layers.iter().enumerate() {
             let modules = self.peft_layer_linears(index)?;
             for (module, linear) in modules {
@@ -79063,8 +83551,8 @@ impl VulkanTransformer {
                 {
                     continue;
                 }
-                let a = lora.a.read()?;
-                let b = lora.b.read()?;
+                let a = read_lora_parameter(&lora.a)?;
+                let b = read_lora_parameter(&lora.b)?;
                 let b = if let Some(layout) = output_layout {
                     lora_output_layout_from_contiguous(layout, &b, lora.rank)?
                 } else {
@@ -79079,7 +83567,7 @@ impl VulkanTransformer {
                     (vec![linear.output_dim, lora.rank], f32_le_bytes(&b)),
                 );
                 if let Some(b_bias) = lora.b_bias.as_ref() {
-                    let bias = b_bias.read()?;
+                    let bias = read_lora_parameter(b_bias)?;
                     let bias = if let Some(layout) = output_layout {
                         lora_output_layout_from_contiguous(layout, &bias, 1)?
                     } else {
@@ -79091,7 +83579,7 @@ impl VulkanTransformer {
                     );
                 }
                 if let Some(dora) = lora.dora.as_ref() {
-                    let magnitude = dora.magnitude.read()?;
+                    let magnitude = read_lora_parameter(&dora.magnitude)?;
                     let magnitude = if let Some(layout) = output_layout {
                         lora_output_layout_from_contiguous(layout, &magnitude, 1)?
                     } else {
@@ -80391,6 +84879,12 @@ impl VulkanTransformer {
                 shared_dsa_sparse_mask,
             )?;
             self.record_longcat_pair_forward_merge(&mut commands, layer_index, self.rows)?;
+            // Inference prefill covers the full padded capacity in one forward.
+            // Retire an optional phase boundary after each layer so Android's
+            // deferred-wait slicing can keep every GPU submission well below
+            // the Adreno watchdog interval. Without slicing enabled this is a
+            // no-op; the ordering barrier preserves FP evaluation order.
+            commands.optional_phase_checkpoint()?;
         }
         if self.kimi_attn_res.is_some() && active_layer_count != self.layers.len() {
             bail!("Kimi AttnRes requires execution of the complete decoder stack");
@@ -80584,11 +85078,13 @@ impl VulkanTransformer {
                 .as_ref()
                 .context("logit soft-capping requires scratch storage")?;
             let len = self.rows * eval_config.vocab_size;
+            let (input_kernel, scale) = self.kernels
+                .softcap_input(eval_config.logits_multiplier, cap);
             let scale_into_tanh = ScalePush {
                 len: len as u32,
-                scale: eval_config.logits_multiplier / cap,
+                scale,
             };
-            self.kernels.scale_copy.record_dispatch(
+            input_kernel.record_dispatch(
                 &mut commands,
                 &[raw_logits, scratch],
                 bytemuck::bytes_of(&scale_into_tanh),
@@ -82858,8 +87354,18 @@ impl VulkanTransformer {
         ))
     }
 
+    /// Graph eligibility only. A generation request may still opt out.
+    #[cfg(target_os = "android")]
+    pub fn generation_cache_eligible(&self) -> bool {
+        self.supports_generation_kv_cache()
+    }
+
     fn supports_generation_kv_cache(&self) -> bool {
-        self.config.architecture.supports_generation_kv_cache()
+        // The debug Android ladder exercises the existing per-layer rotary
+        // flags through actual prefill and one-query GQA decode.
+        (self.config.architecture.supports_generation_kv_cache()
+            || (cfg!(all(target_os = "android", debug_assertions))
+                && self.config.architecture == VulkanTransformerArchitecture::SmolLm3))
             && self.batch_size == 1
             && self.token_type_embedding.is_none()
             && self.auxiliary_embedding.is_none()
@@ -83713,21 +88219,33 @@ impl VulkanTransformer {
                 1,
             )?;
         } else {
-            let lm_push = LinearPush {
-                rows: 1,
-                input_dim: eval_config.hidden_size as u32,
-                output_dim: eval_config.vocab_size as u32,
-            };
-            self.kernels.linear_forward.record_dispatch(
-                &mut commands,
-                &[
-                    terminal_hidden,
-                    self.shared_embedding.weight_buffer()?,
-                    projection_logits,
-                ],
-                bytemuck::bytes_of(&lm_push),
-                [div_ceil_u32(eval_config.vocab_size, 16), 1, 1],
-            )?;
+            #[cfg(target_os = "android")]
+            let vector_head = self.kernels.android_linear.is_some();
+            #[cfg(not(target_os = "android"))]
+            let vector_head = false;
+            if vector_head && eval_config.hidden_size <= 256 && eval_config.vocab_size <= 256 {
+                record_linear_projection(
+                    &mut commands, &self.kernels, terminal_hidden,
+                    self.shared_embedding.weight_buffer()?, None, projection_logits,
+                    1, eval_config.hidden_size, eval_config.vocab_size, false, false,
+                )?;
+            } else {
+                let lm_push = LinearPush {
+                    rows: 1,
+                    input_dim: eval_config.hidden_size as u32,
+                    output_dim: eval_config.vocab_size as u32,
+                };
+                self.kernels.linear_forward.record_dispatch(
+                    &mut commands,
+                    &[
+                        terminal_hidden,
+                        self.shared_embedding.weight_buffer()?,
+                        projection_logits,
+                    ],
+                    bytemuck::bytes_of(&lm_push),
+                    [div_ceil_u32(eval_config.vocab_size, 16), 1, 1],
+                )?;
+            }
             if let Some(lm_head_bias) = self.lm_head_bias.as_ref() {
                 let bias_push = BiasPush {
                     rows: 1,
@@ -83750,11 +88268,13 @@ impl VulkanTransformer {
                 .logit_postprocess_scratch
                 .as_ref()
                 .context("logit soft-capping requires scratch storage")?;
+            let (input_kernel, scale) = self.kernels
+                .softcap_input(eval_config.logits_multiplier, cap);
             let scale_into_tanh = ScalePush {
                 len: eval_config.vocab_size as u32,
-                scale: eval_config.logits_multiplier / cap,
+                scale,
             };
-            self.kernels.scale_copy.record_dispatch(
+            input_kernel.record_dispatch(
                 &mut commands,
                 &[raw_logits, scratch],
                 bytemuck::bytes_of(&scale_into_tanh),
@@ -87137,6 +91657,11 @@ impl VulkanTransformer {
         modality_rows: Option<ModalityEmbeddingInput<'_>>,
         options: ComposedTrainingOptions<'_>,
     ) -> Result<DeviceMultimodalStepResult> {
+        if self.device.forward_only() {
+            bail!(
+                "inference-only Vulkan graph rejects training; open a training-capable graph instead"
+            );
+        }
         if self.loss_scaler_state()?.is_some() && (!self.supports_loss_scaler()?
             || (modality_rows.is_some() && !options.defer_amp_step)
             || encoder_hidden_states.is_some() || options.forward_only
@@ -87345,6 +91870,12 @@ impl VulkanTransformer {
             .zip(loss_weights)
             .filter(|(target, weight)| **target != u32::MAX && **weight > 0.0)
             .count();
+        let loss_weight_total: f32 = targets
+            .iter()
+            .zip(loss_weights)
+            .filter(|(target, weight)| **target != u32::MAX && **weight > 0.0)
+            .map(|(_, &weight)| weight)
+            .sum();
         let next_step = self
             .step
             .checked_add(1)
@@ -87363,6 +91894,8 @@ impl VulkanTransformer {
             .collect::<Result<Vec<_>>>()?;
         let embedding_size = self.config.effective_embedding_size();
 
+        let mut _step_phase =
+            Some(crate::profile::PhaseGuard::enter("step.forward_loss"));
         let mut commands = vulkan::ComputeBatch::new(&self.device)?;
         commands.enable_watchdog_submission_slicing();
         commands.upload_u32(&self.token_ids, input_ids)?;
@@ -88102,7 +92635,7 @@ impl VulkanTransformer {
                         [div_ceil_u32(self.rows * output_width, 256), 1, 1],
                     )?;
                 }
-                commands.force_watchdog_checkpoint()?;
+                commands.optional_phase_checkpoint()?;
             }
         }
         let final_prefix = self
@@ -88213,6 +92746,10 @@ impl VulkanTransformer {
                 &self.grad_final_norm_input
             };
             commands.copy_f32(gradient, destination, self.rows * self.config.hidden_size)?;
+            // A caller-supplied terminal gradient skips the loss block; the
+            // following head/layer backward work still belongs to this phase.
+            _step_phase = None;
+            _step_phase = Some(crate::profile::PhaseGuard::enter("step.backward"));
         } else {
             let decoder_output = if let Some(output_project) = self.output_project.as_ref() {
                 output_project.record_forward(
@@ -88309,11 +92846,13 @@ impl VulkanTransformer {
                     .as_ref()
                     .context("logit soft-capping requires scratch storage")?;
                 let len = self.rows * self.config.vocab_size;
+                let (input_kernel, scale) = self.kernels
+                    .softcap_input(self.config.logits_multiplier, cap);
                 let scale_into_tanh = ScalePush {
                     len: len as u32,
-                    scale: self.config.logits_multiplier / cap,
+                    scale,
                 };
-                self.kernels.scale_copy.record_dispatch(
+                input_kernel.record_dispatch(
                     &mut commands,
                     &[raw_logits, scratch],
                     bytemuck::bytes_of(&scale_into_tanh),
@@ -88348,208 +92887,92 @@ impl VulkanTransformer {
                     [div_ceil_u32(self.rows * self.config.vocab_size, 256), 1, 1],
                 )?;
             }
-            let ce_push = CrossEntropyPush {
-                rows: self.rows as u32,
-                vocab_size: self.config.vocab_size as u32,
-            };
-            // PEFT and modality bridges expose actual input gradients. Preserve
-            // PyTorch's materialized log-softmax adjoint for both: collapsing it to
-            // (softmax - one_hot) changes rounding before the embedding/tower VJP
-            // and compounds across composed full-parameter optimizer steps.
-            let ce_kernel = if self.lora_config.is_some()
-                || modality_rows.is_some()
-                || self.config.architecture == VulkanTransformerArchitecture::FalconH1
-            {
-                self.kernels.falcon_cross_entropy()
+            #[cfg(all(target_os = "android", debug_assertions))]
+            let seed = options.logits_adjoint;
+            #[cfg(not(all(target_os = "android", debug_assertions)))]
+            let seed: Option<&[f32]> = None;
+            if let Some(values) = seed {
+                commands.upload_f32(&self.grad_logits, values)?;
             } else {
-                &self.kernels.cross_entropy
-            };
-            ce_kernel.record_dispatch(
-                &mut commands,
-                &[
-                    &self.logits,
-                    &self.targets,
-                    &self.loss_weights,
-                    &self.grad_logits,
-                    &self.row_loss,
-                ],
-                bytemuck::bytes_of(&ce_push),
-                [
-                    if self.kernels.rdna3_avx512_cross_entropy.is_some() {
-                        div_ceil_u32(self.rows, 64)
-                    } else {
-                        self.rows as u32
-                    },
-                    1,
-                    1,
-                ],
-            )?;
-
-            self.kernels.amp_scale_seed(&mut commands, &self.grad_logits,
-                self.rows * self.config.vocab_size)?;
-            self.kernels.amp_watch_finite(&self.row_loss,self.rows)?;
-            let grad_lm_logits = if let Some(cap) = self.config.final_logit_softcapping {
-                let raw_logits = self
-                    .raw_logits
-                    .as_ref()
-                    .context("logit soft-capping requires raw-logit storage")?;
-                let scratch = self
-                    .logit_postprocess_scratch
-                    .as_ref()
-                    .context("logit soft-capping requires scratch storage")?;
-                let grad_raw_logits = self
-                    .grad_raw_logits
-                    .as_ref()
-                    .context("logit soft-capping requires raw-logit gradient storage")?;
-                let len = self.rows * self.config.vocab_size;
-                let output_scale = ScalePush {
-                    len: len as u32,
-                    scale: cap,
+                let ce_push = CrossEntropyPush {
+                    rows: self.rows as u32,
+                    vocab_size: self.config.vocab_size as u32,
                 };
-                self.kernels.scale_copy.record_dispatch(
-                    &mut commands,
-                    &[&self.grad_logits, grad_raw_logits],
-                    bytemuck::bytes_of(&output_scale),
-                    [div_ceil_u32(len, 256), 1, 1],
-                )?;
-                let tanh_push = LenPush { len: len as u32 };
-                self.kernels.tanh_backward.record_dispatch(
-                    &mut commands,
-                    &[grad_raw_logits, scratch, raw_logits],
-                    bytemuck::bytes_of(&tanh_push),
-                    [div_ceil_u32(len, 256), 1, 1],
-                )?;
-                let input_scale = ScalePush {
-                    len: len as u32,
-                    scale: self.config.logits_multiplier / cap,
-                };
-                self.kernels.scale_copy.record_dispatch(
-                    &mut commands,
-                    &[raw_logits, grad_raw_logits],
-                    bytemuck::bytes_of(&input_scale),
-                    [div_ceil_u32(len, 256), 1, 1],
-                )?;
-                grad_raw_logits
-            } else if let Some(grad_raw_logits) = self.grad_raw_logits.as_ref() {
-                let push = ScalePush {
-                    len: (self.rows * self.config.vocab_size) as u32,
-                    scale: self.config.logits_multiplier,
-                };
-                self.kernels.scale_copy.record_dispatch(
-                    &mut commands,
-                    &[&self.grad_logits, grad_raw_logits],
-                    bytemuck::bytes_of(&push),
-                    [div_ceil_u32(self.rows * self.config.vocab_size, 256), 1, 1],
-                )?;
-                grad_raw_logits
-            } else {
-                &self.grad_logits
-            };
-            let terminal_mixer_active = self.deepseek_v4_hyper_head.is_some()
-                || self.qwen4_final_mixer.is_some()
-                || self.kimi_attn_res.is_some()
-                || self.config.uses_final_norm();
-            let grad_projection_input = if let Some(prediction_head) = self.prediction_head.as_ref()
-            {
-                &prediction_head.grad_output
-            } else if self.output_project.is_some() {
-                &self.grad_output_project_output
-            } else if terminal_mixer_active {
-                &self.grad_final_norm_output
-            } else {
-                &self.grad_final_norm_input
-            };
-
-            if let Some(lm_head) = self.lm_head.as_ref() {
-                lm_head.record_backward(
-                    &mut commands,
-                    &self.kernels,
-                    projection_input,
-                    grad_lm_logits,
-                    grad_projection_input,
-                    self.rows,
-                )?;
-            } else if let Some(head) = self.tiered_tied_head.as_ref() {
-                head.record_input_gradient(
-                    &mut commands,
-                    grad_lm_logits,
-                    grad_projection_input,
-                    self.rows,
-                )?;
-            } else {
-                if train_lm_head_bias && (!peft_mode || peft_bias_all) {
-                    if let Some(lm_head_bias) = self.lm_head_bias.as_ref() {
-                        let bias_push = BiasPush {
-                            rows: self.rows as u32,
-                            dim: self.config.vocab_size as u32,
-                        };
-                        self.kernels.bias_grad.record_dispatch(
-                            &mut commands,
-                            &[grad_lm_logits, lm_head_bias.grad_buffer()?],
-                            bytemuck::bytes_of(&bias_push),
-                            [div_ceil_u32(self.config.vocab_size, 256), 1, 1],
-                        )?;
-                    }
-                }
-                if !peft_mode
-                    || peft_trainable_tokens_active
-                    || peft_ties_saved_embedding_to_lm_head
+                // PEFT and modality bridges expose actual input gradients. Preserve
+                // PyTorch's materialized log-softmax adjoint for both: collapsing it to
+                // (softmax - one_hot) changes rounding before the embedding/tower VJP
+                // and compounds across composed full-parameter optimizer steps.
+                let ce_kernel = if self.lora_config.is_some()
+                    || modality_rows.is_some()
+                    || self.config.architecture == VulkanTransformerArchitecture::FalconH1
                 {
-                    self.kernels.linear_weight_grad.record_dispatch(
-                        &mut commands,
-                        &[projection_input, grad_lm_logits, &self.lm_weight_grad],
-                        bytemuck::bytes_of(&lm_push),
-                        [
-                            div_ceil_u32(lm_input_dim, 16),
-                            div_ceil_u32(self.config.vocab_size, 16),
-                            1,
-                        ],
-                    )?;
-                    self.shared_embedding
-                        .record_accumulate_gradient(&mut commands, &self.lm_weight_grad)?;
-                }
-                self.kernels.linear_input_grad.record_dispatch(
+                    #[cfg(target_os = "android")]
+                    {
+                        match self.kernels.parallel_falcon_cross_entropy() {
+                            Some(kernel) => kernel,
+                            None => self.kernels.falcon_cross_entropy(),
+                        }
+                    }
+                    #[cfg(not(target_os = "android"))]
+                    self.kernels.falcon_cross_entropy()
+                } else {
+                    #[cfg(target_os = "android")]
+                    {
+                        match self.kernels.cross_entropy_parallel.as_ref() {
+                            Some(kernel) => kernel,
+                            None => &self.kernels.cross_entropy,
+                        }
+                    }
+                    #[cfg(not(target_os = "android"))]
+                    &self.kernels.cross_entropy
+                };
+                #[cfg(target_os = "android")]
+                let ce_kernel = if self.kernels.android_bias.is_some()
+                    || ((modality_rows.is_some()
+                        || self.config.architecture == VulkanTransformerArchitecture::Gpt2)
+                        && VulkanTransformerConfig::android_aten_cross_entropy(
+                            self.rows,
+                            self.config.vocab_size,
+                        ))
+                {
+                    &self.kernels.cross_entropy
+                } else { ce_kernel };
+                let _loss_backward_op =
+                    crate::profile::OpGuard::enter("loss.cross_entropy");
+                ce_kernel.record_dispatch(
                     &mut commands,
                     &[
-                        grad_lm_logits,
-                        self.shared_embedding.weight_buffer()?,
-                        grad_projection_input,
+                        &self.logits,
+                        &self.targets,
+                        &self.loss_weights,
+                        &self.grad_logits,
+                        &self.row_loss,
                     ],
-                    bytemuck::bytes_of(&lm_push),
+                    bytemuck::bytes_of(&ce_push),
                     [
-                        div_ceil_u32(lm_input_dim, 16),
-                        div_ceil_u32(self.rows, 16),
+                        if self.kernels.rdna3_avx512_cross_entropy.is_some() {
+                            div_ceil_u32(self.rows, 64)
+                        } else {
+                            self.rows as u32
+                        },
+                        1,
                         1,
                     ],
                 )?;
+
+                self.kernels.amp_scale_seed(&mut commands, &self.grad_logits,
+                    self.rows * self.config.vocab_size)?;
+                self.kernels.amp_watch_finite(&self.row_loss,self.rows)?;
             }
-            if let Some(prediction_head) = self.prediction_head.as_ref() {
-                prediction_head.record_backward(
-                    &mut commands,
-                    &self.kernels,
-                    decoder_output,
-                    if terminal_mixer_active {
-                        &self.grad_final_norm_output
-                    } else {
-                        &self.grad_final_norm_input
-                    },
-                    self.rows,
-                )?;
-            }
-            if let Some(output_project) = self.output_project.as_ref() {
-                output_project.record_backward(
-                    &mut commands,
-                    &self.kernels,
-                    terminal_hidden,
-                    &self.grad_output_project_output,
-                    if terminal_mixer_active {
-                        &self.grad_final_norm_output
-                    } else {
-                        &self.grad_final_norm_input
-                    },
-                    self.rows,
-                )?;
-            }
+            _step_phase = None;
+            _step_phase = Some(crate::profile::PhaseGuard::enter("step.backward"));
+            let _output_head_backward_op =
+                crate::profile::OpGuard::enter("backward.output_head");
+            self.record_backward_from_grad_logits(
+                &mut commands, projection_input, decoder_output, terminal_hidden, lm_push,
+                train_lm_head_bias, peft_bias_all, peft_trainable_tokens_active,
+                peft_ties_saved_embedding_to_lm_head,
+            )?;
         }
         if let Some(head) = self.deepseek_v4_hyper_head.as_ref() {
             let head_grad_output = if self.config.uses_final_norm() {
@@ -88741,7 +93164,7 @@ impl VulkanTransformer {
                     )?;
                 }
             }
-            commands.force_watchdog_checkpoint()?;
+            commands.optional_phase_checkpoint()?;
         }
         self.record_encoder_hidden_gradient_sum(&mut commands, encoder_seq_len)?;
         let layer0_backward_grad = if let Some(hc_mult) = self
@@ -89263,7 +93686,19 @@ impl VulkanTransformer {
                         token_embedding_grad,
                     )?;
             }
+            // First optimizer dispatch follows immediately. Only a disposable
+            // full-parameter graph can request this return, after all scatters.
+            #[cfg(all(target_os = "android", debug_assertions))]
+            if options.logits_adjoint.is_some() {
+                commands.submit()?;
+                return Ok(DeviceMultimodalStepResult {
+                    text: VulkanTransformerStepResult { loss: 0., step: self.step, supervised_tokens: 0 },
+                    gradient: None,
+                });
+            }
             if !peft_mode {
+                let _embedding_optimizer_phase =
+                    crate::profile::PhaseGuard::enter("step.optimizer");
                 if let Some(position_embedding) = self
                     .position_embedding
                     .as_ref()
@@ -89414,11 +93849,14 @@ impl VulkanTransformer {
                 embedding_project.record_step(&mut commands, &self.kernels, next_step, hyper)?;
             }
         }
+        _step_phase = None;
+        _step_phase = Some(crate::profile::PhaseGuard::enter("step.optimizer"));
+        let _optimizer_op = crate::profile::OpGuard::enter("optimizer.adamw");
         for (layer, active) in self.layers.iter().zip(&active_layers) {
             if *active {
                 layer.record_step(&mut commands, &self.kernels, next_step, hyper)?;
             }
-            commands.force_watchdog_checkpoint()?;
+            commands.optional_phase_checkpoint()?;
         }
         if let Some(stack) = self.kimi_attn_res.as_ref() {
             stack.record_step(&mut commands, &self.kernels, next_step, hyper)?;
@@ -89534,15 +93972,75 @@ impl VulkanTransformer {
         }
         let did_step = !options.defer_amp_step && self.kernels.amp_finish(next_step)?;
         if did_step { self.step = next_step; }
+        if did_step && !peft_mode {
+            self.base_mutation_epoch = self.base_mutation_epoch.wrapping_add(1);
+        }
         // The submitted optimizer step replaced every FP32 master, so the FP16
         // mirrors converted for this step's forward/backward are now stale.
         // Publish a new version before any between-step evaluation or image
         // backward pass. Never reuse an epoch derived from optimizer counters.
         if did_step { self.kernels.bump_wmma_epoch(); }
+        #[cfg(target_os = "android")]
+        let android_weighted_unscaled = self.kernels.android_bias.is_some()
+            || VulkanTransformerConfig::android_aten_cross_entropy(
+                self.rows,
+                self.config.vocab_size,
+            );
+        #[cfg(not(target_os = "android"))]
+        let android_weighted_unscaled = false;
+        _step_phase = None;
+        _step_phase = Some(crate::profile::PhaseGuard::enter("step.loss_readback"));
         let loss = if options.terminal_gradient.is_some() {
             0.
+        } else if android_weighted_unscaled
+            && (modality_rows.is_some() || options.encoder_hidden_device.is_some())
+            && self.rows <= 16
+        {
+            // Reference weighted loss (projected modality and encoder/decoder
+            // seq2seq decoders both reduce this way):
+            //   (row_loss * loss_weights).sum() / loss_weights.sum()
+            // The reference PyTorch 2.15.0+cpu CPU oracle reduces both the
+            // already-weighted row losses and the weight denominator with
+            // ATen's bounded float32 sum: an eight-lane vector accumulator
+            // over full eight-element chunks, the scalar tail accumulated
+            // first, then a sequential lane fold. This topology is the same
+            // for the projected AVX2 matrix oracle and the AVX-512 image
+            // oracle (verified for every supported row count and all eight
+            // recovered joint-image profiles). The previous 16-lane
+            // horizontal tree matched neither oracle for the weighted
+            // modality loss and is removed rather than kept as a fallback.
+            let rows = self.row_loss.read_f32(self.rows)?;
+            let sum = VulkanTransformerConfig::aten_avx2_row_sum(&rows);
+            let total = VulkanTransformerConfig::aten_avx2_row_sum(loss_weights);
+            if total > 0.0 {
+                sum / total
+            } else {
+                sum
+            }
+        } else if android_weighted_unscaled
+            && modality_rows.is_none()
+            && options.encoder_hidden_device.is_none()
+            && self.rows <= 16
+        {
+            // Default F.cross_entropy mean: ATen's LossNLL cascade reduction
+            // over the weighted row losses. This matches the full-training
+            // oracles (android_small_nll already encoded the <=16-row cascade)
+            // and fixes the PEFT Llama loss whose mean differs by one ULP from
+            // the scalar left-to-right sum.
+            let rows = self.row_loss.read_f32(self.rows)?;
+            VulkanTransformerConfig::aten_nll_cascade_mean(
+                &rows,
+                targets,
+                loss_weights,
+                self.config.vocab_size,
+            )
         } else {
-            self.loss_sum_reducer.read_sum()?
+            let sum = self.loss_sum_reducer.read_sum()?;
+            if android_weighted_unscaled && loss_weight_total > 0.0 {
+                sum / loss_weight_total
+            } else {
+                sum
+            }
         };
         if self.loss_scaler_state()?.is_some() && !loss.is_finite() {
             bail!("nonfinite forward loss in the precision-scaled training graph; the optimizer transaction is not qualified to continue");
@@ -89557,6 +94055,185 @@ impl VulkanTransformer {
                 .as_ref()
                 .and_then(PreparedModalityRows::device_gradient),
         })
+    }
+
+
+    // The output projection consumes the same tape whether CE or a diagnostic
+    // supplied grad_logits. The remaining layers stay in the common transaction.
+    #[allow(clippy::too_many_arguments)]
+    fn record_backward_from_grad_logits(
+        &self, commands: &mut vulkan::ComputeBatch, projection_input: &GpuBuffer,
+        decoder_output: &GpuBuffer, terminal_hidden: &GpuBuffer, lm_push: LinearPush,
+        train_lm_head_bias: bool, peft_bias_all: bool, peft_trainable_tokens_active: bool,
+        peft_ties_saved_embedding_to_lm_head: bool,
+    ) -> Result<()> {
+        let peft_mode = self.lora_config.is_some();
+        let lm_input_dim = lm_push.input_dim as usize;
+        let grad_lm_logits = if let Some(cap) = self.config.final_logit_softcapping {
+            let raw_logits = self
+                .raw_logits
+                .as_ref()
+                .context("logit soft-capping requires raw-logit storage")?;
+            let scratch = self
+                .logit_postprocess_scratch
+                .as_ref()
+                .context("logit soft-capping requires scratch storage")?;
+            let grad_raw_logits = self
+                .grad_raw_logits
+                .as_ref()
+                .context("logit soft-capping requires raw-logit gradient storage")?;
+            let len = self.rows * self.config.vocab_size;
+            let output_scale = ScalePush {
+                len: len as u32,
+                scale: cap,
+            };
+            self.kernels.scale_copy.record_dispatch(
+                commands,
+                &[&self.grad_logits, grad_raw_logits],
+                bytemuck::bytes_of(&output_scale),
+                [div_ceil_u32(len, 256), 1, 1],
+            )?;
+            let tanh_push = LenPush { len: len as u32 };
+            self.kernels.tanh_backward.record_dispatch(
+                commands,
+                &[grad_raw_logits, scratch, raw_logits],
+                bytemuck::bytes_of(&tanh_push),
+                [div_ceil_u32(len, 256), 1, 1],
+            )?;
+            let (input_kernel, scale) = self.kernels
+                .softcap_input(self.config.logits_multiplier, cap);
+            let input_scale = ScalePush {
+                len: len as u32,
+                scale,
+            };
+            input_kernel.record_dispatch(
+                commands,
+                &[raw_logits, grad_raw_logits],
+                bytemuck::bytes_of(&input_scale),
+                [div_ceil_u32(len, 256), 1, 1],
+            )?;
+            grad_raw_logits
+        } else if let Some(grad_raw_logits) = self.grad_raw_logits.as_ref() {
+            let push = ScalePush {
+                len: (self.rows * self.config.vocab_size) as u32,
+                scale: self.config.logits_multiplier,
+            };
+            self.kernels.scale_copy.record_dispatch(
+                commands,
+                &[&self.grad_logits, grad_raw_logits],
+                bytemuck::bytes_of(&push),
+                [div_ceil_u32(self.rows * self.config.vocab_size, 256), 1, 1],
+            )?;
+            grad_raw_logits
+        } else {
+            &self.grad_logits
+        };
+        let terminal_mixer_active = self.deepseek_v4_hyper_head.is_some()
+            || self.qwen4_final_mixer.is_some()
+            || self.kimi_attn_res.is_some()
+            || self.config.uses_final_norm();
+        let grad_projection_input = if let Some(prediction_head) = self.prediction_head.as_ref()
+        {
+            &prediction_head.grad_output
+        } else if self.output_project.is_some() {
+            &self.grad_output_project_output
+        } else if terminal_mixer_active {
+            &self.grad_final_norm_output
+        } else {
+            &self.grad_final_norm_input
+        };
+
+        if let Some(lm_head) = self.lm_head.as_ref() {
+            lm_head.record_backward(
+                commands,
+                &self.kernels,
+                projection_input,
+                grad_lm_logits,
+                grad_projection_input,
+                self.rows,
+            )?;
+        } else if let Some(head) = self.tiered_tied_head.as_ref() {
+            head.record_input_gradient(
+                commands,
+                grad_lm_logits,
+                grad_projection_input,
+                self.rows,
+            )?;
+        } else {
+            if train_lm_head_bias && (!peft_mode || peft_bias_all) {
+                if let Some(lm_head_bias) = self.lm_head_bias.as_ref() {
+                    let bias_push = BiasPush {
+                        rows: self.rows as u32,
+                        dim: self.config.vocab_size as u32,
+                    };
+                    self.kernels.bias_grad.record_dispatch(
+                        commands,
+                        &[grad_lm_logits, lm_head_bias.grad_buffer()?],
+                        bytemuck::bytes_of(&bias_push),
+                        [div_ceil_u32(self.config.vocab_size, 256), 1, 1],
+                    )?;
+                }
+            }
+            if !peft_mode
+                || peft_trainable_tokens_active
+                || peft_ties_saved_embedding_to_lm_head
+            {
+                self.kernels.linear_weight_grad.record_dispatch(
+                    commands,
+                    &[projection_input, grad_lm_logits, &self.lm_weight_grad],
+                    bytemuck::bytes_of(&lm_push),
+                    [
+                        div_ceil_u32(lm_input_dim, 16),
+                        div_ceil_u32(self.config.vocab_size, 16),
+                        1,
+                    ],
+                )?;
+                self.shared_embedding
+                    .record_accumulate_gradient(commands, &self.lm_weight_grad)?;
+            }
+            self.kernels.linear_input_grad.record_dispatch(
+                commands,
+                &[
+                    grad_lm_logits,
+                    self.shared_embedding.weight_buffer()?,
+                    grad_projection_input,
+                ],
+                bytemuck::bytes_of(&lm_push),
+                [
+                    div_ceil_u32(lm_input_dim, 16),
+                    div_ceil_u32(self.rows, 16),
+                    1,
+                ],
+            )?;
+        }
+        if let Some(prediction_head) = self.prediction_head.as_ref() {
+            prediction_head.record_backward(
+                commands,
+                &self.kernels,
+                decoder_output,
+                if terminal_mixer_active {
+                    &self.grad_final_norm_output
+                } else {
+                    &self.grad_final_norm_input
+                },
+                self.rows,
+            )?;
+        }
+        if let Some(output_project) = self.output_project.as_ref() {
+            output_project.record_backward(
+                commands,
+                &self.kernels,
+                terminal_hidden,
+                &self.grad_output_project_output,
+                if terminal_mixer_active {
+                    &self.grad_final_norm_output
+                } else {
+                    &self.grad_final_norm_input
+                },
+                self.rows,
+            )?;
+        }
+        Ok(())
     }
 
     fn openai_gpt_parameter_tensors(&self) -> Result<BTreeMap<String, (Vec<usize>, Vec<f32>)>> {
@@ -91305,59 +95982,67 @@ impl VulkanTransformer {
             "transformer.wte.weight".to_owned(),
             (vec![self.config.vocab_size, d], token_embedding.clone()),
         );
-        values.insert(
-            "transformer.wpe.weight".to_owned(),
+        // All resident GPT-2 weights are known before any host read. Gather
+        // them into one device-to-host submission; streamed heads still take
+        // their existing bounded materialization path inside the helper.
+        let mut pending = Vec::<
             (
-                vec![self.config.max_position_embeddings, d],
-                self.position_embedding
-                    .as_ref()
-                    .context("GPT-2 graph is missing its learned position embedding")?
-                    .read()?,
+                String,
+                Vec<usize>,
+                &TrainableParameter,
+                Option<(usize, usize)>,
             ),
-        );
+        >::new();
+        pending.push((
+            "transformer.wpe.weight".to_owned(),
+            vec![self.config.max_position_embeddings, d],
+            self.position_embedding
+                .as_ref()
+                .context("GPT-2 graph is missing its learned position embedding")?,
+            None,
+        ));
         for (index, layer) in self.layers.iter().enumerate() {
             let p = format!("transformer.h.{index}");
-            values.insert(
+            pending.push((
                 format!("{p}.ln_1.weight"),
-                (vec![d], layer.ln1.weight.read()?),
-            );
-            values.insert(format!("{p}.ln_1.bias"), (vec![d], layer.ln1.bias.read()?));
-            values.insert(
+                vec![d],
+                &layer.ln1.weight,
+                None,
+            ));
+            pending.push((
+                format!("{p}.ln_1.bias"),
+                vec![d],
+                &layer.ln1.bias,
+                None,
+            ));
+            let c_attn = layer
+                .c_attn
+                .as_ref()
+                .context("GPT-2 layer is missing c_attn")?;
+            pending.push((
                 format!("{p}.attn.c_attn.weight"),
-                (
-                    vec![d, 3 * d],
-                    transpose(
-                        &layer
-                            .c_attn
-                            .as_ref()
-                            .context("GPT-2 layer is missing c_attn")?
-                            .weight
-                            .read()?,
-                        3 * d,
-                        d,
-                    ),
-                ),
-            );
-            values.insert(
+                vec![d, 3 * d],
+                &c_attn.weight,
+                Some((3 * d, d)),
+            ));
+            pending.push((
                 format!("{p}.attn.c_attn.bias"),
-                (
-                    vec![3 * d],
-                    layer
-                        .c_attn
-                        .as_ref()
-                        .context("GPT-2 layer is missing c_attn")?
-                        .bias
-                        .read()?,
-                ),
-            );
-            values.insert(
+                vec![3 * d],
+                &c_attn.bias,
+                None,
+            ));
+            pending.push((
                 format!("{p}.attn.c_proj.weight"),
-                (vec![d, d], transpose(&layer.c_proj.weight.read()?, d, d)),
-            );
-            values.insert(
+                vec![d, d],
+                &layer.c_proj.weight,
+                Some((d, d)),
+            ));
+            pending.push((
                 format!("{p}.attn.c_proj.bias"),
-                (vec![d], layer.c_proj.bias.read()?),
-            );
+                vec![d],
+                &layer.c_proj.bias,
+                None,
+            ));
             if let Some(cross_attention) = layer.cross_attention.as_ref() {
                 if !cross_attention.q_proj.has_bias
                     || !cross_attention.k_proj.has_bias
@@ -91412,51 +96097,81 @@ impl VulkanTransformer {
                     (vec![d], cross_attention.out_proj.bias.read()?),
                 );
             }
-            values.insert(
+            pending.push((
                 format!("{p}.ln_2.weight"),
-                (vec![d], layer.ln2.weight.read()?),
-            );
-            values.insert(format!("{p}.ln_2.bias"), (vec![d], layer.ln2.bias.read()?));
-            values.insert(
+                vec![d],
+                &layer.ln2.weight,
+                None,
+            ));
+            pending.push((
+                format!("{p}.ln_2.bias"),
+                vec![d],
+                &layer.ln2.bias,
+                None,
+            ));
+            pending.push((
                 format!("{p}.mlp.c_fc.weight"),
-                (vec![d, i], transpose(&layer.c_fc.weight.read()?, i, d)),
-            );
-            values.insert(
+                vec![d, i],
+                &layer.c_fc.weight,
+                Some((i, d)),
+            ));
+            pending.push((
                 format!("{p}.mlp.c_fc.bias"),
-                (vec![i], layer.c_fc.bias.read()?),
-            );
-            values.insert(
+                vec![i],
+                &layer.c_fc.bias,
+                None,
+            ));
+            pending.push((
                 format!("{p}.mlp.c_proj.weight"),
-                (
-                    vec![i, d],
-                    transpose(&layer.c_mlp_proj.weight.read()?, d, i),
-                ),
-            );
-            values.insert(
+                vec![i, d],
+                &layer.c_mlp_proj.weight,
+                Some((d, i)),
+            ));
+            pending.push((
                 format!("{p}.mlp.c_proj.bias"),
-                (vec![d], layer.c_mlp_proj.bias.read()?),
-            );
+                vec![d],
+                &layer.c_mlp_proj.bias,
+                None,
+            ));
         }
-        values.insert(
+        pending.push((
             "transformer.ln_f.weight".to_owned(),
-            (vec![d], self.final_norm.weight.read()?),
-        );
-        values.insert(
+            vec![d],
+            &self.final_norm.weight,
+            None,
+        ));
+        pending.push((
             "transformer.ln_f.bias".to_owned(),
-            (vec![d], self.final_norm.bias.read()?),
-        );
-        if let Some(lm_head) = self.lm_head.as_ref() {
-            values.insert(
-                "lm_head.weight".to_owned(),
-                (
+            vec![d],
+            &self.final_norm.bias,
+            None,
+        ));
+        if include_vocabulary {
+            if let Some(lm_head) = self.lm_head.as_ref() {
+                pending.push((
+                    "lm_head.weight".to_owned(),
                     vec![self.config.vocab_size, d],
-                    if include_vocabulary {
-                        lm_head.weight.read()?
-                    } else {
-                        Vec::new()
-                    },
-                ),
-            );
+                    &lm_head.weight,
+                    None,
+                ));
+            }
+        }
+        let parameters = pending.iter().map(|entry| entry.2).collect::<Vec<_>>();
+        let raw_values = read_parameter_values_batched(&parameters)?;
+        for ((name, shape, _, transpose_dims), raw) in pending.into_iter().zip(raw_values) {
+            let exported = match transpose_dims {
+                Some((rows, cols)) => transpose(&raw, rows, cols),
+                None => raw,
+            };
+            values.insert(name, (shape, exported));
+        }
+        if self.lm_head.is_some() {
+            if !include_vocabulary {
+                values.insert(
+                    "lm_head.weight".to_owned(),
+                    (vec![self.config.vocab_size, d], Vec::new()),
+                );
+            }
         } else if self.source_has_lm_head_alias {
             values.insert(
                 "lm_head.weight".to_owned(),
@@ -94512,6 +99227,20 @@ impl VulkanTransformer {
         values.remove("model.norm.weight");
         values.remove("model.norm.bias");
 
+        // A gradient or moment plane must not try to read the frozen QSA
+        // selector: the discrete top-k has no differentiable path, so those
+        // three tensors never own optimizer state. The checkpoint export below
+        // still carries their resident values when no plane is active.
+        let training_planes = {
+            #[cfg(all(target_os = "android", debug_assertions))]
+            {
+                gpt2_trace::PLANE.get().is_some()
+            }
+            #[cfg(not(all(target_os = "android", debug_assertions)))]
+            {
+                false
+            }
+        };
         for (index, layer) in self.layers.iter().enumerate() {
             let layer_prefix = format!("model.layers.{index}");
             // Qwen4's learned attention/MLP hyper-connections replace the
@@ -94522,32 +99251,34 @@ impl VulkanTransformer {
             values.remove(&format!("{layer_prefix}.input_layernorm.bias"));
             values.remove(&format!("{layer_prefix}.post_attention_layernorm.weight"));
             values.remove(&format!("{layer_prefix}.post_attention_layernorm.bias"));
-            if let Some(indexer) = layer.qwen4_qsa_indexer.as_ref() {
-                let prefix = format!("{layer_prefix}.self_attn.indexer");
-                values.insert(
-                    format!("{prefix}.index_qk_proj.weight"),
-                    (
-                        vec![
-                            indexer.index_qk_proj.output_dim,
-                            indexer.index_qk_proj.input_dim,
-                        ],
-                        indexer.index_qk_proj.weight.read()?,
-                    ),
-                );
-                values.insert(
-                    format!("{prefix}.q_layernorm.weight"),
-                    (
-                        vec![indexer.head_dim],
-                        indexer.q_norm_weight.read_f32(indexer.head_dim)?,
-                    ),
-                );
-                values.insert(
-                    format!("{prefix}.k_layernorm.weight"),
-                    (
-                        vec![indexer.head_dim],
-                        indexer.k_norm_weight.read_f32(indexer.head_dim)?,
-                    ),
-                );
+            if !training_planes {
+                if let Some(indexer) = layer.qwen4_qsa_indexer.as_ref() {
+                    let prefix = format!("{layer_prefix}.self_attn.indexer");
+                    values.insert(
+                        format!("{prefix}.index_qk_proj.weight"),
+                        (
+                            vec![
+                                indexer.index_qk_proj.output_dim,
+                                indexer.index_qk_proj.input_dim,
+                            ],
+                            indexer.index_qk_proj.weight.read()?,
+                        ),
+                    );
+                    values.insert(
+                        format!("{prefix}.q_layernorm.weight"),
+                        (
+                            vec![indexer.head_dim],
+                            indexer.q_norm_weight.read_f32(indexer.head_dim)?,
+                        ),
+                    );
+                    values.insert(
+                        format!("{prefix}.k_layernorm.weight"),
+                        (
+                            vec![indexer.head_dim],
+                            indexer.k_norm_weight.read_f32(indexer.head_dim)?,
+                        ),
+                    );
+                }
             }
             if let Some(residual) = layer.qwen4_attn_hyper_connection.as_ref() {
                 Self::append_qwen4_gated_residual_parameter_tensors(
@@ -95335,6 +100066,7 @@ impl VulkanTransformer {
                     ),
                 );
             }
+            let dense_mlp_prefix = self.kimi_dense_mlp_prefix();
             if matches!(
                 self.config.architecture,
                 VulkanTransformerArchitecture::Glm
@@ -95354,12 +100086,12 @@ impl VulkanTransformer {
             } else {
                 if let Some(gate) = layer.c_gate.as_ref() {
                     values.insert(
-                        format!("{p}.mlp.gate_proj.weight"),
+                        format!("{p}.{dense_mlp_prefix}.gate_proj.weight"),
                         (vec![i, d], gate.weight.read()?),
                     );
                     if gate.has_bias {
                         values.insert(
-                            format!("{p}.mlp.gate_proj.bias"),
+                            format!("{p}.{dense_mlp_prefix}.gate_proj.bias"),
                             (vec![i], gate.bias.read()?),
                         );
                     }
@@ -95368,13 +100100,13 @@ impl VulkanTransformer {
                     if self.config.architecture == VulkanTransformerArchitecture::NanoChat {
                         format!("{p}.mlp.fc1.weight")
                     } else {
-                        format!("{p}.mlp.up_proj.weight")
+                        format!("{p}.{dense_mlp_prefix}.up_proj.weight")
                     },
                     (vec![i, d], layer.c_fc.weight.read()?),
                 );
                 if layer.c_fc.has_bias {
                     values.insert(
-                        format!("{p}.mlp.up_proj.bias"),
+                        format!("{p}.{dense_mlp_prefix}.up_proj.bias"),
                         (vec![i], layer.c_fc.bias.read()?),
                     );
                 }
@@ -95383,13 +100115,13 @@ impl VulkanTransformer {
                 if self.config.architecture == VulkanTransformerArchitecture::NanoChat {
                     format!("{p}.mlp.fc2.weight")
                 } else {
-                    format!("{p}.mlp.down_proj.weight")
+                    format!("{p}.{dense_mlp_prefix}.down_proj.weight")
                 },
                 (vec![d, i], layer.c_mlp_proj.weight.read()?),
             );
             if layer.c_mlp_proj.has_bias {
                 values.insert(
-                    format!("{p}.mlp.down_proj.bias"),
+                    format!("{p}.{dense_mlp_prefix}.down_proj.bias"),
                     (vec![d], layer.c_mlp_proj.bias.read()?),
                 );
             }
@@ -96896,6 +101628,25 @@ impl VulkanTransformer {
         Ok(values)
     }
 
+    fn kimi_dense_mlp_prefix(&self) -> &'static str {
+        // The genuine Kimi-Linear raw checkpoint keeps the dense layer's MLP
+        // beside the sparse experts in the block_sparse_moe namespace, while
+        // the Kimi-K3 fixtures use the canonical mlp namespace. The loader
+        // admits both; the loaded KDA layout identifies which family was
+        // opened, so export and placeholder removal use the matching prefix.
+        if self.config.architecture == VulkanTransformerArchitecture::KimiLinear
+            && self
+                .layers
+                .iter()
+                .filter_map(|layer| layer.qwen_gated_delta.as_ref())
+                .any(|gated| !gated.kimi_conv_rank_two)
+        {
+            "block_sparse_moe"
+        } else {
+            "mlp"
+        }
+    }
+
     fn kimi_linear_parameter_tensors(&self) -> Result<BTreeMap<String, (Vec<usize>, Vec<f32>)>> {
         if self.config.architecture != VulkanTransformerArchitecture::KimiLinear {
             bail!("Kimi-Linear parameter export requires a KimiLinear graph");
@@ -96927,6 +101678,7 @@ impl VulkanTransformer {
             // llama_parameter_tensors() temporarily serializes the physical
             // layer's dense MLP slots. Sparse Kimi layers instead own their
             // routed experts under block_sparse_moe, so remove those aliases.
+            let dense_prefix = self.kimi_dense_mlp_prefix();
             for name in [
                 "gate_proj.weight",
                 "up_proj.weight",
@@ -96935,7 +101687,7 @@ impl VulkanTransformer {
                 "up_proj.bias",
                 "down_proj.bias",
             ] {
-                values.remove(&format!("{p}.mlp.{name}"));
+                values.remove(&format!("{p}.{dense_prefix}.{name}"));
             }
 
             let moe = layer
@@ -97289,6 +102041,62 @@ impl VulkanTransformer {
             .collect())
     }
 
+    /// Qwen4's resident expert ABI is packed, while the serialized
+    /// checkpoint stores one gate/up/down tensor per routed expert. Return the
+    /// exact slices a source package expects, or None for every other tensor.
+    fn qwen4_packed_expert_parts(
+        name: &str,
+        shape: &[usize],
+        values: &[f32],
+    ) -> Option<Vec<(String, Vec<usize>, Vec<f32>)>> {
+        if shape.len() != 3 {
+            return None;
+        }
+        if name.ends_with(".mlp.experts.gate_up_proj") {
+            let stem = name.strip_suffix(".gate_up_proj").unwrap();
+            let (experts, two_i, hidden) = (shape[0], shape[1], shape[2]);
+            if two_i % 2 != 0 || values.len() != experts * two_i * hidden {
+                return None;
+            }
+            let intermediate = two_i / 2;
+            let mut parts = Vec::with_capacity(experts * 2);
+            for expert in 0..experts {
+                let base = expert * two_i * hidden;
+                parts.push((
+                    format!("{stem}.{expert}.gate_proj.weight"),
+                    vec![intermediate, hidden],
+                    values[base..base + intermediate * hidden].to_vec(),
+                ));
+                parts.push((
+                    format!("{stem}.{expert}.up_proj.weight"),
+                    vec![intermediate, hidden],
+                    values[base + intermediate * hidden..base + two_i * hidden].to_vec(),
+                ));
+            }
+            return Some(parts);
+        }
+        if name.ends_with(".mlp.experts.down_proj") {
+            let stem = name.strip_suffix(".down_proj").unwrap();
+            let (experts, hidden, intermediate) = (shape[0], shape[1], shape[2]);
+            if values.len() != experts * hidden * intermediate {
+                return None;
+            }
+            let width = hidden * intermediate;
+            return Some(
+                (0..experts)
+                    .map(|expert| {
+                        (
+                            format!("{stem}.{expert}.down_proj.weight"),
+                            vec![hidden, intermediate],
+                            values[expert * width..(expert + 1) * width].to_vec(),
+                        )
+                    })
+                    .collect(),
+            );
+        }
+        None
+    }
+
     fn export_qwen4_hf_package(
         &self,
         source_dir: &Path,
@@ -97304,6 +102112,29 @@ impl VulkanTransformer {
         }
 
         for (name, (shape, values)) in resident {
+            // A split checkpoint has no packed expert tensor. Patch each
+            // per-expert slice into the copied source shard instead. The
+            // packed plane remains the optimizer identity above.
+            if !source_store.tensors.contains_key(&name) {
+                if let Some(parts) = Self::qwen4_packed_expert_parts(&name, &shape, &values) {
+                    for (part_name, part_shape, part_values) in parts {
+                        let source = source_store.tensors.get(&part_name).with_context(|| {
+                            format!("Qwen4 source checkpoint is missing resident tensor {part_name:?}")
+                        })?;
+                        if source.shape != part_shape {
+                            bail!(
+                                "Qwen4 replacement tensor {part_name:?} has shape {part_shape:?}; source shape is {:?}",
+                                source.shape
+                            );
+                        }
+                        let output_path =
+                            transformer_export_output_path(source_dir, output_dir, &source.path)?;
+                        patch_transformer_float_source(&output_path, source, &part_values)
+                            .with_context(|| format!("patching Qwen4 tensor {part_name:?}"))?;
+                    }
+                    continue;
+                }
+            }
             let Some(source) = source_store.tensors.get(&name) else {
                 if self.config.tie_word_embeddings && name == "lm_head.weight" {
                     // Safe serialization may omit one side of a tied alias.
@@ -97488,6 +102319,7 @@ fn div_ceil_u32(value: usize, divisor: usize) -> u32 {
 mod tests {
     use super::*;
     include!("transformer/parameter_streaming_tests.rs");
+    include!("transformer/training_checkpoint_tests.rs");
 
     fn tiny_gpt2_config() -> serde_json::Value {
         serde_json::json!({
@@ -97648,6 +102480,7 @@ mod tests {
             None,
             cross_attentions,
             None,
+            AttentionForwardPolicy::Automatic,
         )
     }
 
@@ -97802,6 +102635,7 @@ mod tests {
             None,
             cross_attentions,
             None,
+            AttentionForwardPolicy::Automatic,
         )
     }
 
@@ -97910,6 +102744,7 @@ mod tests {
             None,
             None,
             None,
+            AttentionForwardPolicy::Automatic,
         )
     }
 
@@ -98280,6 +103115,7 @@ mod tests {
             None,
             None,
             None,
+            AttentionForwardPolicy::Automatic,
         )
     }
 
@@ -98383,6 +103219,7 @@ mod tests {
             None,
             None,
             None,
+            AttentionForwardPolicy::Automatic,
         )
     }
 
@@ -98507,6 +103344,7 @@ mod tests {
             None,
             None,
             None,
+            AttentionForwardPolicy::Automatic,
         )
     }
 
@@ -98631,6 +103469,7 @@ mod tests {
             None,
             None,
             None,
+            AttentionForwardPolicy::Automatic,
         )
     }
 
@@ -98739,6 +103578,7 @@ mod tests {
             None,
             None,
             None,
+            AttentionForwardPolicy::Automatic,
         )
     }
 
@@ -98870,6 +103710,7 @@ mod tests {
             None,
             None,
             None,
+            AttentionForwardPolicy::Automatic,
         )
     }
 
@@ -99027,6 +103868,7 @@ mod tests {
             None,
             None,
             None,
+            AttentionForwardPolicy::Automatic,
         )
     }
 
@@ -99125,6 +103967,8 @@ mod tests {
             beta_scale: 1.0,
             safe_gate_lower_bound: None,
             norm_epsilon: 1.0e-6,
+            kimi_conv_rank_two: false,
+            kimi_a_log_rank_one: false,
         };
         let host_layer = HostTransformerLayer {
             post_attention_norm: None,
@@ -99220,6 +104064,7 @@ mod tests {
             None,
             None,
             None,
+            AttentionForwardPolicy::Automatic,
         )
     }
 
@@ -99268,6 +104113,8 @@ mod tests {
             beta_scale: 2.0,
             safe_gate_lower_bound: None,
             norm_epsilon: 1.0e-5,
+            kimi_conv_rank_two: false,
+            kimi_a_log_rank_one: false,
         };
         let linear_layer = HostTransformerLayer {
             post_attention_norm: None,
@@ -99363,6 +104210,7 @@ mod tests {
             None,
             None,
             None,
+            AttentionForwardPolicy::Automatic,
         )
     }
 
@@ -99711,6 +104559,7 @@ mod tests {
             None,
             None,
             None,
+            AttentionForwardPolicy::Automatic,
         )
     }
 
@@ -99806,6 +104655,8 @@ mod tests {
             conv_weight: vec![0.19; conv_dim * 2],
             dt_bias: vec![0.20; value_dim],
             a_log: vec![0.21; num_heads],
+            kimi_conv_rank_two: false,
+            kimi_a_log_rank_one: false,
             norm_weight: vec![0.22; head_dim],
             conv_kernel_size: 2,
             num_key_heads: num_heads,
@@ -99922,6 +104773,7 @@ mod tests {
             None,
             None,
             None,
+            AttentionForwardPolicy::Automatic,
         )
     }
 
@@ -100061,6 +104913,7 @@ mod tests {
             None,
             None,
             None,
+            AttentionForwardPolicy::Automatic,
         )
     }
 
@@ -104134,18 +108987,8 @@ mod tests {
         let Ok(device) = VulkanDevice::new() else {
             return Ok(());
         };
-        let forward = vulkan::ComputeKernel::new(
-            &device,
-            ROPE_FORWARD_SPV,
-            5,
-            std::mem::size_of::<RopePush>() as u32,
-        )?;
-        let backward = vulkan::ComputeKernel::new(
-            &device,
-            ROPE_BACKWARD_SPV,
-            5,
-            std::mem::size_of::<RopePush>() as u32,
-        )?;
+        let forward = rope_kernel(&device, ROPE_FORWARD_SPV)?;
+        let backward = rope_kernel(&device, ROPE_BACKWARD_SPV)?;
         let q_values = vec![0.25_f32, -0.5, 0.75, -1.0, 1.25, -1.5, 1.75, -2.0];
         let k_values = vec![-0.4_f32, 0.3, -0.2, 0.1, -1.4, 1.3, -1.2, 1.1];
         let grad_q_values = vec![0.8_f32, -0.7, 0.6, -0.5, 0.4, -0.3, 0.2, -0.1];
@@ -114897,7 +119740,7 @@ mod tests {
         ) {
             let bias_correction1 = 1.0 - hyper.beta1.powf(step as f32);
             let bias_correction2 = 1.0 - hyper.beta2.powf(step as f32);
-            let decay = 1.0 - hyper.lr * hyper.weight_decay;
+            let decay = qwen4_checkpoint::sparse_ple_decay_factor(hyper.lr, hyper.weight_decay);
             for index in 0..values.len() {
                 let grad = gradient[index];
                 exp_avg[index] = hyper.beta1 * exp_avg[index] + (1.0 - hyper.beta1) * grad;
@@ -117477,6 +122320,8 @@ mod tests {
             beta_scale: 1.0,
             norm_epsilon: 1.0e-6,
             safe_gate_lower_bound: Some(-5.0),
+            kimi_conv_rank_two: true,
+            kimi_a_log_rank_one: true,
         };
         let kda = VulkanQwenGatedDeltaNet::new(&device, rows, seq_len, hidden_size, host)?;
 
@@ -117523,6 +122368,10 @@ mod tests {
         assert_eq!(
             tensors["model.layers.0.self_attn.v_conv1d.weight"].0,
             vec![value_dim, conv_kernel_size]
+        );
+        assert_eq!(
+            tensors["model.layers.0.self_attn.A_log"].0,
+            vec![num_heads]
         );
         assert_eq!(
             tensors["model.layers.0.self_attn.q_conv1d.weight"].1[0],
@@ -117573,6 +122422,111 @@ mod tests {
         assert!(grad_input.iter().all(|value| value.is_finite()));
         assert!(output.iter().any(|value| value.abs() > 1.0e-8));
         assert!(grad_input.iter().any(|value| value.abs() > 1.0e-8));
+
+        // The genuine Kimi-Linear checkpoint factorizes the output gate into
+        // g_a_proj/g_b_proj instead of one g_proj. It must stay on the Kimi
+        // namespace and keep both matrices as separate trainable parameters.
+        let mut factorized_conv = vec![0.031; key_dim * conv_kernel_size];
+        factorized_conv.extend(vec![0.047; key_dim * conv_kernel_size]);
+        factorized_conv.extend(vec![0.059; value_dim * conv_kernel_size]);
+        let factorized_host = HostQwenGatedDeltaNet {
+            projection: HostQwenGatedDeltaProjection::Glm5 {
+                q: linear(hidden_size, key_dim, 0.011),
+                k: linear(hidden_size, key_dim, 0.013),
+                v: linear(hidden_size, value_dim, 0.017),
+                forget_a: linear(hidden_size, head_dim, 0.019),
+                forget_b: linear(head_dim, key_dim, 0.023),
+                beta: linear(hidden_size, num_heads, 0.029),
+                gate_a: linear(hidden_size, head_dim, 0.043),
+                gate_b: linear(head_dim, value_dim, 0.049),
+            },
+            conv_weight: factorized_conv,
+            dt_bias: vec![-0.17, -0.11],
+            a_log: vec![-0.23],
+            norm_weight: vec![0.91, 1.07],
+            conv_kernel_size,
+            num_key_heads: num_heads,
+            num_value_heads: num_heads,
+            key_head_dim: head_dim,
+            value_head_dim: head_dim,
+            beta_scale: 1.0,
+            norm_epsilon: 1.0e-6,
+            safe_gate_lower_bound: Some(-5.0),
+            kimi_conv_rank_two: false,
+            kimi_a_log_rank_one: false,
+        };
+        let factorized =
+            VulkanQwenGatedDeltaNet::new(&device, rows, seq_len, hidden_size, factorized_host)?;
+        let factorized_tensors = factorized.hf_parameter_tensors(
+            VulkanTransformerArchitecture::KimiLinear,
+            "model.layers.0",
+            hidden_size,
+        )?;
+        for name in [
+            "model.layers.0.self_attn.f_a_proj.weight",
+            "model.layers.0.self_attn.f_b_proj.weight",
+            "model.layers.0.self_attn.g_a_proj.weight",
+            "model.layers.0.self_attn.g_b_proj.weight",
+            "model.layers.0.self_attn.dt_bias",
+            "model.layers.0.self_attn.A_log",
+        ] {
+            assert!(
+                factorized_tensors.contains_key(name),
+                "Kimi low-rank export is missing {name}"
+            );
+        }
+        assert!(
+            !factorized_tensors.contains_key("model.layers.0.self_attn.g_proj.weight"),
+            "Kimi low-rank export retained the full-rank g_proj"
+        );
+        assert_eq!(
+            factorized_tensors["model.layers.0.self_attn.g_a_proj.weight"].0,
+            vec![head_dim, hidden_size]
+        );
+        assert_eq!(
+            factorized_tensors["model.layers.0.self_attn.g_b_proj.weight"].0,
+            vec![value_dim, head_dim]
+        );
+        assert_eq!(
+            factorized_tensors["model.layers.0.self_attn.q_conv1d.weight"].0,
+            vec![key_dim, 1, conv_kernel_size]
+        );
+        assert_eq!(
+            factorized_tensors["model.layers.0.self_attn.A_log"].0,
+            vec![1, 1, num_heads, 1]
+        );
+        let factorized_output = GpuBuffer::zeros_f32(&device, rows * value_dim)?;
+        let factorized_grad_input = GpuBuffer::zeros_f32(&device, rows * hidden_size)?;
+        let mut factorized_commands = vulkan::ComputeBatch::new(&device)?;
+        factorized.record_forward(
+            &mut factorized_commands,
+            &kernels,
+            &input,
+            &factorized_output,
+            None,
+            batch_size,
+            seq_len,
+            true,
+        )?;
+        factorized.record_backward(
+            &mut factorized_commands,
+            &kernels,
+            &input,
+            &grad_output,
+            &factorized_grad_input,
+            None,
+            batch_size,
+            seq_len,
+        )?;
+        factorized_commands.submit()?;
+        let factorized_output = factorized_output.read_f32(rows * value_dim)?;
+        let factorized_grad_input = factorized_grad_input.read_f32(rows * hidden_size)?;
+        assert!(factorized_output.iter().all(|value| value.is_finite()));
+        assert!(factorized_grad_input.iter().all(|value| value.is_finite()));
+        assert!(factorized_output.iter().any(|value| value.abs() > 1.0e-8));
+        assert!(factorized_grad_input
+            .iter()
+            .any(|value| value.abs() > 1.0e-8));
         Ok(())
     }
 
@@ -117620,6 +122574,8 @@ mod tests {
                 .collect(),
             dt_bias: vec![0.15, -0.08],
             a_log: vec![0.7_f32.ln(), 1.1_f32.ln()],
+            kimi_conv_rank_two: false,
+            kimi_a_log_rank_one: false,
             norm_weight: vec![1.05, 0.92],
             conv_kernel_size: 2,
             num_key_heads,
@@ -117701,6 +122657,297 @@ mod tests {
                 actual_grad[index]
             );
         }
+        Ok(())
+    }
+
+    #[test]
+    fn aten_nll_cascade_mean_matches_torch_llama_peft_loss() {
+        // Frozen independent PEFT Llama step-1 row losses and targets.
+        let rows: Vec<f32> = [0x409b43bfu32, 0x409b43ca, 0x409b43d2, 0x409b43cb]
+            .into_iter()
+            .map(f32::from_bits)
+            .collect();
+        let targets = [2u32, 3, 4, 7];
+        let weights = [1.0f32; 4];
+        let mean = VulkanTransformerConfig::aten_nll_cascade_mean(&rows, &targets, &weights, 128);
+        assert_eq!(mean.to_bits(), 0x409b43ca);
+        // The scalar left-to-right sum this replaces is one ULP lower.
+        let ordered = ((rows[0] + rows[1]) + rows[2] + rows[3]) / 4.0;
+        assert_eq!(ordered.to_bits(), 0x409b43c9);
+    }
+
+    #[test]
+    fn aten_avx2_row_sum_matches_projected_gpt2_padded_reference() {
+        // Frozen AVX2 projected GPT-2 padded step-1 weighted row losses.
+        let rows: Vec<f32> = [
+            0u32, 0, 0x405d109a, 0, 0, 0, 0, 0, 0x4057dd7c, 0x405ed333, 0x406064c6, 0,
+        ]
+        .into_iter()
+        .map(f32::from_bits)
+        .collect();
+        let sum = VulkanTransformerConfig::aten_avx2_row_sum(&rows);
+        assert_eq!(sum.to_bits(), 0x415d0984);
+        assert_eq!((sum / 4.0f32).to_bits(), 0x405d0984);
+        let weights = [
+            0.0f32, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 1.0, 1.0, 1.0, 0.0,
+        ];
+        assert_eq!(
+            VulkanTransformerConfig::aten_avx2_row_sum(&weights).to_bits(),
+            4.0f32.to_bits()
+        );
+    }
+
+    #[test]
+    fn aten_cpu_row_sum_matches_recovered_joint_extra_weighted_loss() {
+        // Frozen AVX-512 joint-image reference (llama/padded step 1): the
+        // already-weighted row losses from the reference logits. The
+        // reference loss is 3.478908061981201 (0x405ea66e). The removed
+        // 16-lane horizontal tree produced 0x405ea66d (one ULP low).
+        let rows: Vec<f32> = [
+            0u32, 0, 0, 0, 0x4061634c, 0x406131f8, 0, 0, 0, 0, 0, 0, 0x4058d83f, 0x405e3277,
+            0x405fa029, 0,
+        ]
+        .into_iter()
+        .map(f32::from_bits)
+        .collect();
+        let weights = [
+            0.0f32, 0.0, 0.0, 0.0, 1.0, 1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 1.0, 1.0, 1.0,
+            0.0,
+        ];
+        let sum = VulkanTransformerConfig::aten_avx2_row_sum(&rows);
+        assert_eq!(sum.to_bits(), 0x418b2805);
+        let total = VulkanTransformerConfig::aten_avx2_row_sum(&weights);
+        assert_eq!(total.to_bits(), 5.0f32.to_bits());
+        assert_eq!((sum / total).to_bits(), 0x405ea66e);
+    }
+
+    #[test]
+    fn attention_and_rope_kernel_layouts_are_pinned() {
+        // These binding counts are the descriptor layouts shared by every
+        // attention and RoPE module built through the layout helpers and by
+        // the six direct image-text construction sites (RoPE forward/backward,
+        // attention forward/backward, and the shared rotary pair).
+        assert_eq!(super::ATTENTION_FORWARD_BINDINGS, 11);
+        assert_eq!(super::ATTENTION_BACKWARD_BINDINGS, 15);
+        assert_eq!(super::ROPE_KERNEL_BINDINGS, 5);
+        // Exact driver ABI sizes: every field is a 4-byte scalar word.
+        assert_eq!(std::mem::size_of::<super::AttentionPush>(), 120);
+        assert_eq!(std::mem::size_of::<super::AttentionPush>() / 4, 30);
+        assert_eq!(std::mem::align_of::<super::AttentionPush>(), 4);
+        assert_eq!(std::mem::size_of::<super::AttentionBackwardPush>(), 128);
+        assert_eq!(
+            std::mem::size_of::<super::AttentionBackwardPush>() / 4,
+            32
+        );
+        assert_eq!(std::mem::align_of::<super::AttentionBackwardPush>(), 4);
+        assert_eq!(std::mem::size_of::<super::RopePush>(), 84);
+        assert_eq!(std::mem::size_of::<super::RopePush>() / 4, 21);
+        assert_eq!(std::mem::align_of::<super::RopePush>(), 4);
+    }
+
+    #[test]
+    fn android_aten_cross_entropy_requires_bounded_geometry() {
+        // The gate is a closed rectangle: both edges are inclusive and one
+        // step outside each edge must fall back to the generic kernel. The
+        // rows 1/15/16/17 and vocab 1/319/320/321 table is the boundary
+        // control requested by the qualification campaign.
+        for rows in [1usize, 15, 16] {
+            for vocab in [1usize, 319, 320] {
+                assert!(
+                    VulkanTransformerConfig::android_aten_cross_entropy(rows, vocab),
+                    "inside the bound must select the ATen kernel: {rows}x{vocab}"
+                );
+            }
+        }
+        for (rows, vocab) in [(1, 1), (1, 320), (16, 1), (16, 320), (4, 64), (3, 257)] {
+            assert!(VulkanTransformerConfig::android_aten_cross_entropy(rows, vocab));
+        }
+        // Outside the bound, on either axis, both axes at once, and zero.
+        for (rows, vocab) in [
+            (0, 64),
+            (17, 64),
+            (17, 1),
+            (17, 320),
+            (4, 0),
+            (4, 321),
+            (1, 321),
+            (16, 321),
+            (17, 321),
+        ] {
+            assert!(
+                !VulkanTransformerConfig::android_aten_cross_entropy(rows, vocab),
+                "outside the bound must keep the generic kernel: {rows}x{vocab}"
+            );
+        }
+        // Odd and even geometries inside the bound are both selected; the gate
+        // has no parity rule. Equal-logit and extreme-logit arithmetic is a
+        // property of the selected kernel, not of this predicate.
+        for (rows, vocab) in [(2, 64), (3, 63), (5, 65), (15, 319), (16, 3)] {
+            assert!(VulkanTransformerConfig::android_aten_cross_entropy(rows, vocab));
+        }
+        // The same rectangle bounds the Android training profile selection, so
+        // a shape that takes the ATen loss under a qualified profile cannot be
+        // rejected by the training gate, and vice versa.
+        for rows in [1usize, 16] {
+            for vocab in [1usize, 320] {
+                assert_eq!(
+                    VulkanTransformerConfig::android_aten_cross_entropy(rows, vocab),
+                    VulkanTransformerConfig::android_small_training("phi3", rows, vocab)
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn android_small_training_requires_matched_profiles_and_geometry() {
+        for name in ["phi", "phi3", "olmo2", "kimi_linear", "deepseek_v2", "gpt_oss", "mixtral", "qwen2_moe", "qwen3_moe", "falcon_h1",
+                     "gemma3_text", "qwen3_next", "olmo_hybrid", "qwen3_5_text", "qwen4_exp_text"] {
+            assert!(VulkanTransformerConfig::android_small_training(name, 4, 64));
+            for (r, v) in [(0, 64), (17, 64), (4, 0), (4, 321)] {
+                assert!(!VulkanTransformerConfig::android_small_training(name, r, v));
+            }
+        }
+        for name in ["glm5_next", "deepseek_v3", "gpt2", "qwen2", "unknown"] {
+            assert!(!VulkanTransformerConfig::android_small_training(name, 4, 64));
+        }
+    }
+
+    #[test]
+    fn kimi_linear_low_rank_gate_loader_reads_factorized_names_and_fails_closed() -> Result<()> {
+        fn write_package(
+            path: &Path,
+            config: &serde_json::Value,
+            tensors: &BTreeMap<String, (Vec<usize>, Vec<f32>)>,
+        ) -> Result<()> {
+            fs::create_dir_all(path)?;
+            fs::write(path.join("config.json"), serde_json::to_vec_pretty(config)?)?;
+            let owned = tensors
+                .iter()
+                .map(|(name, (shape, values))| (name.clone(), shape.clone(), f32_le_bytes(values)))
+                .collect::<Vec<_>>();
+            let views = owned
+                .iter()
+                .map(|(name, shape, bytes)| {
+                    Ok((
+                        name.as_str(),
+                        TensorView::new(Dtype::F32, shape.clone(), bytes)?,
+                    ))
+                })
+                .collect::<Result<Vec<_>>>()?;
+            serialize_to_file(views, None, &path.join(GPT2_SAFETENSORS_FILENAME))?;
+            Ok(())
+        }
+
+        let mut config_value = tiny_kimi_linear_config();
+        config_value["rms_norm_eps"] = serde_json::json!(1e-5);
+        config_value["linear_attn_config"]["gate_lower_bound"] = serde_json::json!(-5.0);
+        let config = VulkanTransformerConfig::from_hf_value(&config_value)?;
+        let hidden = config.hidden_size;
+        let vocab = config.vocab_size;
+        let width = 16usize;
+        let low_rank = 8usize;
+        let kernel = 4usize;
+        let heads = 2usize;
+        let values = |count: usize, scale: f32| -> Vec<f32> {
+            (0..count)
+                .map(|index| scale * (1.0 + (index % 5) as f32 * 0.1))
+                .collect()
+        };
+        let mut tensors: BTreeMap<String, (Vec<usize>, Vec<f32>)> = BTreeMap::new();
+        tensors.insert(
+            "model.embed_tokens.weight".into(),
+            (vec![vocab, hidden], values(vocab * hidden, 0.01)),
+        );
+        for layer in [0usize, 1, 2] {
+            let p = format!("model.layers.{layer}.self_attn");
+            let mut add = |suffix: &str, shape: Vec<usize>, scale: f32| {
+                let count = shape.iter().product();
+                tensors.insert(format!("{p}.{suffix}"), (shape, values(count, scale)));
+            };
+            add("q_proj.weight", vec![width, hidden], 0.011);
+            add("k_proj.weight", vec![width, hidden], 0.013);
+            add("v_proj.weight", vec![width, hidden], 0.017);
+            add("f_a_proj.weight", vec![low_rank, hidden], 0.019);
+            add("f_b_proj.weight", vec![width, low_rank], 0.023);
+            add("b_proj.weight", vec![heads, hidden], 0.029);
+            add("g_a_proj.weight", vec![low_rank, hidden], 0.043);
+            add("g_b_proj.weight", vec![width, low_rank], 0.047);
+            add("q_conv1d.weight", vec![width, 1, kernel], 0.031);
+            add("k_conv1d.weight", vec![width, 1, kernel], 0.037);
+            add("v_conv1d.weight", vec![width, 1, kernel], 0.041);
+            add("dt_bias", vec![width], 0.015);
+            add("A_log", vec![1, 1, heads, 1], 0.005);
+            add("o_norm.weight", vec![8], 0.007);
+        }
+
+        let root = std::env::temp_dir().join(format!(
+            "hierarchos-kimi-low-rank-loader-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)?
+                .as_nanos()
+        ));
+        let factorized_dir = root.join("factorized");
+        write_package(&factorized_dir, &config_value, &tensors)?;
+        let table = load_qwen_hybrid_gated_delta_nets(&factorized_dir, &config)?
+            .context("factorized Kimi package lost its KDA table")?;
+        assert_eq!(table.len(), config.num_layers);
+        assert_eq!(
+            table.iter().filter(|layer| layer.is_some()).count(),
+            3,
+            "factorized Kimi package loaded the wrong number of KDA layers"
+        );
+        let first = table[0]
+            .as_ref()
+            .context("factorized Kimi package lost layer 0 KDA")?;
+        let expected: Vec<f32> = ["q", "k", "v"].iter()
+            .flat_map(|axis| tensors[&format!("model.layers.0.self_attn.{axis}_conv1d.weight")].1.clone())
+            .collect();
+        assert_eq!(first.conv_weight, expected);
+        match &first.projection {
+            HostQwenGatedDeltaProjection::Glm5 { gate_a, gate_b, .. } => {
+                assert_eq!(gate_a.weight.len(), low_rank * hidden);
+                assert_eq!(gate_b.weight.len(), width * low_rank);
+                assert_eq!(gate_a.weight[0], 0.043);
+                assert_eq!(gate_b.weight[0], 0.047);
+            }
+            _ => bail!("factorized Kimi package reloaded through the wrong KDA ABI"),
+        }
+        // The maintained K3 SiTU remote class passes gate_lower_bound as the
+        // safe-gate bound and builds the gated norm with config.rms_norm_eps.
+        assert_eq!(first.safe_gate_lower_bound, Some(-5.0));
+        assert_eq!(first.norm_epsilon, 1.0e-5);
+
+        let mut missing_b = tensors.clone();
+        missing_b.remove("model.layers.1.self_attn.g_b_proj.weight");
+        let missing_dir = root.join("missing-b");
+        write_package(&missing_dir, &config_value, &missing_b)?;
+        let error = match load_qwen_hybrid_gated_delta_nets(&missing_dir, &config) {
+            Ok(_) => bail!("a factorized Kimi gate with no g_b_proj was accepted"),
+            Err(error) => error.to_string(),
+        };
+        assert!(
+            error.contains("g_b_proj"),
+            "missing g_b_proj refusal did not name the tensor: {error}"
+        );
+
+        let mut ambiguous = tensors.clone();
+        ambiguous.insert(
+            "model.layers.0.self_attn.g_proj.weight".into(),
+            (vec![width, hidden], vec![0.03; width * hidden]),
+        );
+        let ambiguous_dir = root.join("ambiguous");
+        write_package(&ambiguous_dir, &config_value, &ambiguous)?;
+        let error = match load_qwen_hybrid_gated_delta_nets(&ambiguous_dir, &config) {
+            Ok(_) => bail!("a Kimi checkpoint with both gate layouts was accepted"),
+            Err(error) => error.to_string(),
+        };
+        assert!(
+            error.contains("both a full-rank"),
+            "dual-gate refusal did not explain the conflict: {error}"
+        );
+
+        fs::remove_dir_all(&root)?;
         Ok(())
     }
 
@@ -117849,6 +123096,8 @@ mod tests {
                     conv_weight: values(conv_dim * conv_kernel, marker + 0.017),
                     dt_bias: vec![0.05 + marker; kda_width],
                     a_log: vec![0.1 + marker, 0.13 + marker],
+                    kimi_conv_rank_two: false,
+                    kimi_a_log_rank_one: false,
                     norm_weight: rms(kda_head_dim, marker + 0.018).weight,
                     conv_kernel_size: conv_kernel,
                     num_key_heads: num_heads,
@@ -117974,6 +123223,7 @@ mod tests {
             None,
             None,
             None,
+            AttentionForwardPolicy::Automatic,
         )?;
         let attn_res = |marker: f32| HostKimiAttnRes {
             norm: rms(d, marker),
@@ -118649,6 +123899,32 @@ mod tests {
             .context("KimiLinear full-attention layer is missing g_proj")?;
         assert_eq!(gate.weight, gate_weight);
         assert!(gate.bias.is_none());
+
+        // The Transformers 5.25 KimiLinear class accepts
+        // `mla_use_output_gate` but has no g_proj module. The checkpoint, not
+        // the flag alone, is the contract: removing the tensor must produce an
+        // ungated table rather than an invented gate.
+        let without_gate = owned
+            .iter()
+            .filter(|(name, _, _)| name != &format!("{p}.g_proj.weight"))
+            .map(|(name, shape, bytes)| {
+                Ok((
+                    name.as_str(),
+                    TensorView::new(Dtype::F32, shape.clone(), bytes)?,
+                ))
+            })
+            .collect::<Result<Vec<_>>>()?;
+        serialize_to_file(
+            without_gate,
+            None,
+            &test_dir.join(GPT2_SAFETENSORS_FILENAME),
+        )?;
+        let gates = load_qwen_hybrid_attention_gates(&test_dir, &config)?
+            .context("KimiLinear no-gate table was not created")?;
+        assert!(
+            gates.iter().all(Option::is_none),
+            "a missing g_proj tensor must not invent an output gate"
+        );
 
         fs::remove_dir_all(test_dir)?;
         Ok(())
@@ -123398,6 +128674,75 @@ mod tests {
         assert_eq!(layers[0].experts[0].up.weight[0], 81.0);
         assert_eq!(layers[0].experts[0].down.weight[0], 91.0);
         fs::remove_dir_all(&test_dir)?;
+        Ok(())
+    }
+
+    #[test]
+    fn olmo_hybrid_split_conv_grouped_roundtrip_and_rejections() -> Result<()> {
+        let mut value = tiny_olmo_hybrid_config();
+        value["num_hidden_layers"] = serde_json::json!(2);
+        value["layer_types"] = serde_json::json!(["linear_attention", "full_attention"]);
+        value["linear_num_value_heads"] = serde_json::json!(4);
+        let config = VulkanTransformerConfig::from_hf_value(&value)?;
+        let root = std::env::temp_dir().join(format!(
+            "olmo-hybrid-split-{}-{}", std::process::id(),
+            std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)?.as_nanos()
+        ));
+        fs::create_dir(&root)?;
+        fs::write(root.join("config.json"), serde_json::to_vec(&value)?)?;
+        let p = "model.layers.0.linear_attn";
+        let d = config.hidden_size;
+        let mut base = BTreeMap::new();
+        base.insert("model.embed_tokens.weight".to_string(), vec![config.vocab_size, d]);
+        for (name, rows) in [("q", 8), ("k", 8), ("v", 32), ("g", 32), ("a", 4), ("b", 4)] {
+            base.insert(format!("{p}.{name}_proj.weight"), vec![rows, d]);
+        }
+        for (name, width) in [("dt_bias", 4), ("A_log", 4), ("o_norm.weight", 8)] {
+            base.insert(format!("{p}.{name}"), vec![width]);
+        }
+        let load = |conv: &[(&str, Vec<usize>)]| -> Result<Vec<f32>> {
+            let mut tensors: Vec<_> = base.iter().map(|(name, shape)| {
+                (name.clone(), shape.clone(), vec![0u8; 4 * shape.iter().product::<usize>()])
+            }).collect();
+            let mut index = 0u32;
+            for (name, shape) in conv {
+                let words: Vec<_> = (0..shape.iter().product::<usize>()).map(|_| {
+                    index += 1;
+                    f32::from_bits(0x3f00_0000 + index)
+                }).collect();
+                tensors.push((format!("{p}.{name}"), shape.clone(), f32_le_bytes(&words)));
+            }
+            let views = tensors.iter().map(|(name, shape, bytes)| {
+                Ok((name.as_str(), TensorView::new(Dtype::F32, shape.clone(), bytes)?))
+            }).collect::<Result<Vec<_>>>()?;
+            serialize_to_file(views, None, &root.join(GPT2_SAFETENSORS_FILENAME))?;
+            let table = load_qwen_hybrid_gated_delta_nets(&root, &config)?.unwrap();
+            Ok(table[0].as_ref().unwrap().conv_weight.clone())
+        };
+        let mut split = vec![("q_conv1d.weight", vec![8, 1, 4]),
+                             ("k_conv1d.weight", vec![8, 1, 4]),
+                             ("v_conv1d.weight", vec![32, 1, 4])];
+        let actual = load(&split)?;
+        assert_eq!(actual.iter().map(|x| x.to_bits()).collect::<Vec<_>>(),
+                   (0x3f00_0001..=0x3f00_00c0).collect::<Vec<u32>>());
+        let packed = ("conv1d.weight", vec![48, 1, 4]);
+        assert_eq!(load(std::slice::from_ref(&packed))?, actual);
+        for i in 0..3 {
+            let mut missing = split.clone();
+            missing.remove(i);
+            assert!(load(&missing).unwrap_err().to_string().contains(split[i].0));
+        }
+        split.push(packed);
+        assert!(load(&split).unwrap_err().to_string().contains("ambiguous"));
+        split.pop();
+        split.push(("v_conv1d.bias", vec![32]));
+        assert!(load(&split).unwrap_err().to_string().contains("bias"));
+        split.pop();
+        for shape in [vec![32, 4], vec![4, 1, 32], vec![32, 1, 3], vec![8, 1, 4]] {
+            split[2].1 = shape;
+            assert!(load(&split).unwrap_err().to_string().contains("shape"));
+        }
+        fs::remove_dir_all(root)?;
         Ok(())
     }
 
@@ -128747,7 +134092,9 @@ mod tests {
             return Ok(());
         };
         let mut graph = tiny_gpt2_vulkan_graph(device.clone())?;
-        let live_before = device.memory_stats()?.live_buffer_bytes;
+        // Logical accounting measures live graph storage without flushing the
+        // legitimate reuse cache.
+        let live_before = device.memory_stats()?.logical_live_buffer_bytes;
         let base_state_before = graph.layers[0].c_proj.weight.training_state_bytes()
             + graph.layers[0].c_proj.bias.training_state_bytes();
         assert!(
@@ -128777,15 +134124,653 @@ mod tests {
         let adapter_state_bytes = lora.a.training_state_bytes() + lora.b.training_state_bytes();
         assert!(adapter_state_bytes > 0);
 
-        let live_after = device.memory_stats()?.live_buffer_bytes;
+        let live_after = device.memory_stats()?.logical_live_buffer_bytes;
         println!(
             "PEFT memory: live_before={live_before} live_after={live_after} saved={} base_projection_training_state_before={base_state_before} adapter_training_state={adapter_state_bytes}",
-            live_before - live_after
+            live_before.saturating_sub(live_after)
         );
         assert!(
             live_after < live_before,
             "adapter-only training must reduce live Vulkan buffer bytes on the same graph: before={live_before}, after={live_after}"
         );
+        Ok(())
+    }
+
+    /// Every `TrainableParameter` owned by the tiny GPT-2 graph.
+    ///
+    /// The helper walks the known GPT-2 fields explicitly so the accounting
+    /// tests can inspect gradient and AdamW moment buffers per parameter.
+    fn tiny_gpt2_trainable_parameters(graph: &VulkanTransformer) -> Vec<&TrainableParameter> {
+        let mut parameters = Vec::new();
+        if let Some(position) = graph.position_embedding.as_ref() {
+            parameters.push(position);
+        }
+        if let Some(norm) = graph.embedding_norm.as_ref() {
+            parameters.push(&norm.weight);
+            parameters.push(&norm.bias);
+        }
+        for project in [
+            graph.embedding_project.as_ref(),
+            graph.output_project.as_ref(),
+        ]
+        .into_iter()
+        .flatten()
+        {
+            parameters.push(&project.weight);
+            parameters.push(&project.bias);
+        }
+        for layer in &graph.layers {
+            parameters.push(&layer.ln1.weight);
+            parameters.push(&layer.ln1.bias);
+            if let Some(norm) = layer.post_attention_norm.as_ref() {
+                parameters.push(&norm.weight);
+                parameters.push(&norm.bias);
+            }
+            if let Some(linear) = layer.c_attn.as_ref() {
+                parameters.push(&linear.weight);
+                parameters.push(&linear.bias);
+            }
+            for linear in [
+                layer.q_proj.as_ref(),
+                layer.k_proj.as_ref(),
+                layer.v_proj.as_ref(),
+            ]
+            .into_iter()
+            .flatten()
+            {
+                parameters.push(&linear.weight);
+                parameters.push(&linear.bias);
+            }
+            for norm in [layer.q_norm.as_ref(), layer.k_norm.as_ref()]
+                .into_iter()
+                .flatten()
+            {
+                parameters.push(&norm.weight);
+                parameters.push(&norm.bias);
+            }
+            if let Some(linear) = layer.attention_gate.as_ref() {
+                parameters.push(&linear.weight);
+                parameters.push(&linear.bias);
+            }
+            parameters.push(&layer.c_proj.weight);
+            parameters.push(&layer.c_proj.bias);
+            parameters.push(&layer.ln2.weight);
+            parameters.push(&layer.ln2.bias);
+            if let Some(norm) = layer.post_mlp_norm.as_ref() {
+                parameters.push(&norm.weight);
+                parameters.push(&norm.bias);
+            }
+            parameters.push(&layer.c_fc.weight);
+            parameters.push(&layer.c_fc.bias);
+            if let Some(linear) = layer.c_gate.as_ref() {
+                parameters.push(&linear.weight);
+                parameters.push(&linear.bias);
+            }
+            parameters.push(&layer.c_mlp_proj.weight);
+            parameters.push(&layer.c_mlp_proj.bias);
+            parameters.push(&layer.attention_sink);
+        }
+        parameters.push(&graph.final_norm.weight);
+        parameters.push(&graph.final_norm.bias);
+        if let Some(linear) = graph.lm_head.as_ref() {
+            parameters.push(&linear.weight);
+            parameters.push(&linear.bias);
+        }
+        if let Some(bias) = graph.lm_head_bias.as_ref() {
+            parameters.push(bias);
+        }
+        if let Some(bias) = graph.relative_attention_bias.as_ref() {
+            parameters.push(bias);
+        }
+        for bias in &graph.per_layer_relative_attention_bias {
+            parameters.push(bias);
+        }
+        parameters
+    }
+
+    #[test]
+    fn inference_only_graph_skips_training_state_and_matches_training_graph_logits() -> Result<()> {
+        let Ok(device) = VulkanDevice::new() else {
+            return Ok(());
+        };
+        let baseline = device.memory_stats()?.logical_live_buffer_bytes;
+        let ids = [2_u32, 9, 4, 7, 1, 3, 5, 6];
+        let mask = [1.0; 8];
+
+        let mut training_graph = tiny_gpt2_vulkan_graph(device.clone())?;
+        let training_logits = training_graph.forward_logits(&ids, &mask)?;
+        let training_parameters = tiny_gpt2_trainable_parameters(&training_graph);
+        assert!(
+            !training_parameters.is_empty(),
+            "tiny GPT-2 graph must expose trainable parameters"
+        );
+        // Independently verify that each trainable parameter owns a gradient
+        // buffer and both AdamW moment buffers. Tied or legitimately shared
+        // parameters are deduplicated by allocation identity so every physical
+        // Vulkan allocation counts once.
+        let mut gradients = BTreeMap::<usize, usize>::new();
+        let mut first_moments = BTreeMap::<usize, usize>::new();
+        let mut second_moments = BTreeMap::<usize, usize>::new();
+        for parameter in &training_parameters {
+            let expected = parameter.len * std::mem::size_of::<f32>();
+            for (label, buffer, totals) in [
+                ("gradient", parameter.grad.as_ref(), &mut gradients),
+                ("exp_avg", parameter.exp_avg.as_ref(), &mut first_moments),
+                ("exp_avg_sq", parameter.exp_avg_sq.as_ref(), &mut second_moments),
+            ] {
+                let buffer = buffer
+                    .with_context(|| format!("training parameter is missing its {label} buffer"))?;
+                assert_eq!(
+                    buffer.f32_capacity() * std::mem::size_of::<f32>(),
+                    expected,
+                    "training {label} buffer must match the parameter element count"
+                );
+                totals.insert(buffer.allocation_id(), expected);
+            }
+        }
+        let gradient_bytes: usize = gradients.values().sum();
+        let first_moment_bytes: usize = first_moments.values().sum();
+        let second_moment_bytes: usize = second_moments.values().sum();
+        assert!(gradient_bytes > 0 && first_moment_bytes > 0 && second_moment_bytes > 0);
+        let tied_training_state_bytes = training_graph.shared_embedding.training_state_bytes()?;
+        assert!(
+            tied_training_state_bytes > 0,
+            "training-capable tied embedding/head must own gradient and AdamW state"
+        );
+        assert!(training_graph.shared_embedding.gradient_buffer().is_ok());
+        assert!(
+            training_graph.layers[0]
+                .c_proj
+                .weight
+                .training_state_bytes()
+                > 0,
+            "training-capable graph must keep eager training state"
+        );
+        let training_live = device.memory_stats()?.logical_live_buffer_bytes;
+        let training_parameter_count = training_parameters.len();
+        drop(training_parameters);
+        drop(training_graph);
+        let after_training = device.memory_stats()?;
+        assert_eq!(
+            after_training.logical_live_buffer_bytes, baseline,
+            "dropping the training graph must release its logical storage"
+        );
+
+        let mut inference_graph = tiny_gpt2_vulkan_graph(device.clone().into_forward_only())?;
+        let inference_parameters = tiny_gpt2_trainable_parameters(&inference_graph);
+        assert_eq!(
+            inference_parameters.len(),
+            training_parameter_count,
+            "inference-only graph must keep the same parameter topology"
+        );
+        for parameter in &inference_parameters {
+            assert!(
+                parameter.grad.is_none(),
+                "inference-only parameter must omit its gradient buffer"
+            );
+            assert!(
+                parameter.exp_avg.is_none(),
+                "inference-only parameter must omit its first AdamW moment"
+            );
+            assert!(
+                parameter.exp_avg_sq.is_none(),
+                "inference-only parameter must omit its second AdamW moment"
+            );
+            assert_eq!(parameter.training_state_bytes(), 0);
+        }
+        assert_eq!(
+            inference_graph.shared_embedding.training_state_bytes()?,
+            0,
+            "inference-only tied embedding/head must omit gradient and AdamW state"
+        );
+        assert!(
+            inference_graph.shared_embedding.gradient_buffer().is_err(),
+            "inference-only tied embedding/head must refuse gradient access"
+        );
+        assert!(
+            inference_graph.layers[0]
+                .c_proj
+                .weight
+                .clone()
+                .ensure_training_state()
+                .is_err(),
+            "inference-only graph must refuse to allocate training state on demand"
+        );
+        let inference_logits = inference_graph.forward_logits(&ids, &mask)?;
+        assert_eq!(
+            inference_logits, training_logits,
+            "inference-only graph must preserve exact forward logits"
+        );
+        let inference_live = device.memory_stats()?.logical_live_buffer_bytes;
+        let saved = training_live.saturating_sub(inference_live);
+        // The exact saving also includes training-only scratch buffers, so the
+        // omission below is a lower bound. It counts only the gradient and
+        // AdamW buffers that were independently verified above, with tied or
+        // shared allocations counted once, plus the tied embedding/head state.
+        let omitted_training_state = gradient_bytes
+            + first_moment_bytes
+            + second_moment_bytes
+            + tied_training_state_bytes;
+        assert!(
+            saved >= omitted_training_state,
+            "inference-only graph must omit every gradient and AdamW buffer: saved={saved} omitted_training_state={omitted_training_state}"
+        );
+
+        let live_before_adapter = device.memory_stats()?.logical_live_buffer_bytes;
+        let mut lora = VulkanTransformerLoraConfig::gpt2(2, 4, vec!["c_proj".to_owned()])?;
+        lora.inference_mode = true;
+        lora.init_lora_weights = VulkanTransformerLoraInit::Bool(false);
+        let base_logits = inference_graph.forward_logits(&ids, &mask)?;
+        assert!(inference_graph.enable_lora(lora, 7)? > 0);
+        let adapted_logits = inference_graph.forward_logits(&ids, &mask)?;
+        assert_ne!(adapted_logits, base_logits);
+        let live_with_adapter = device.memory_stats()?.logical_live_buffer_bytes;
+        assert!(
+            live_with_adapter > live_before_adapter,
+            "adapter attach must allocate accounted adapter storage"
+        );
+        inference_graph.disable_adapter()?;
+        assert_eq!(
+            device.memory_stats()?.logical_live_buffer_bytes,
+            live_with_adapter,
+            "disabling an adapter keeps its loaded storage selectable without duplicating it"
+        );
+        assert_eq!(inference_graph.forward_logits(&ids, &mask)?, base_logits);
+        inference_graph.enable_adapter()?;
+        assert_eq!(
+            device.memory_stats()?.logical_live_buffer_bytes,
+            live_with_adapter,
+            "re-enabling an adapter must not allocate a duplicate copy"
+        );
+        assert_eq!(inference_graph.forward_logits(&ids, &mask)?, adapted_logits);
+        inference_graph.disable_adapter()?;
+        assert_eq!(inference_graph.forward_logits(&ids, &mask)?, base_logits);
+
+        let hyper = AdamWHyperParams {
+            lr: 0.001,
+            eps: 0.001,
+            weight_decay: 0.01,
+            ..Default::default()
+        };
+        let targets = [3_u32, 10, 5, 8, 2, 4, 6, 7];
+        assert!(
+            inference_graph
+                .train_step(&ids, &targets, &mask, &mask, hyper)
+                .is_err(),
+            "inference-only graph must reject training"
+        );
+        drop(inference_graph);
+        let settled = device.memory_stats()?;
+        assert_eq!(settled.logical_live_buffer_bytes, baseline);
+
+        // Inference-only specialization must not contaminate a subsequent
+        // training graph on the same device: gradient buffers, AdamW moments
+        // and the optimizer step must all exist and function.
+        let mut later_training = tiny_gpt2_vulkan_graph(device.clone())?;
+        for parameter in tiny_gpt2_trainable_parameters(&later_training) {
+            assert!(parameter.grad.is_some());
+            assert!(parameter.exp_avg.is_some());
+            assert!(parameter.exp_avg_sq.is_some());
+            assert!(parameter.training_state_bytes() > 0);
+        }
+        assert!(later_training.shared_embedding.training_state_bytes()? > 0);
+        let parameters_before = later_training.parameter_values()?;
+        let step_result = later_training.train_step(&ids, &targets, &mask, &mask, hyper)?;
+        assert!(step_result.loss.is_finite());
+        assert!(step_result.step >= 1);
+        let parameters_after = later_training.parameter_values()?;
+        assert_ne!(
+            parameters_before, parameters_after,
+            "training after inference-only use must update parameters"
+        );
+        assert_eq!(
+            later_training.shared_embedding.step() >= 1,
+            true,
+            "tied embedding/head optimizer step must advance"
+        );
+        drop(later_training);
+        let final_stats = device.memory_stats()?;
+        assert_eq!(final_stats.logical_live_buffer_bytes, baseline);
+        Ok(())
+    }
+
+    fn tiny_falcon_h1_config() -> serde_json::Value {
+        serde_json::json!({
+            "model_type": "falcon_h1",
+            "architectures": ["FalconH1ForCausalLM"],
+            "vocab_size": 64,
+            "hidden_size": 32,
+            "intermediate_size": 48,
+            "num_hidden_layers": 1,
+            "num_attention_heads": 4,
+            "num_key_value_heads": 2,
+            "head_dim": 4,
+            "max_position_embeddings": 64,
+            "rms_norm_eps": 1e-5,
+            "hidden_act": "silu",
+            "attention_dropout": 0.0,
+            "tie_word_embeddings": false,
+            "attention_bias": false,
+            "mlp_bias": false,
+            "mamba_d_ssm": 24,
+            "mamba_n_heads": 4,
+            "mamba_d_head": 6,
+            "mamba_n_groups": 2,
+            "mamba_d_state": 4,
+            "mamba_d_conv": 3,
+            "mamba_chunk_size": 4,
+            "mamba_rms_norm": true,
+            "mamba_norm_before_gate": false,
+            "mamba_conv_bias": true,
+            "mamba_proj_bias": false,
+            "projectors_bias": false,
+            "embedding_multiplier": 1.7,
+            "lm_head_multiplier": 0.7,
+            "attention_in_multiplier": 0.8,
+            "attention_out_multiplier": 0.6,
+            "key_multiplier": 0.3,
+            "ssm_in_multiplier": 0.9,
+            "ssm_out_multiplier": 0.8,
+            "ssm_multipliers": [0.7, 0.8, 0.6, 0.9, 0.5],
+            "mlp_multipliers": [0.8, 0.7],
+            "rope_parameters": {"rope_type": "default", "rope_theta": 100000.0}
+        })
+    }
+
+    fn write_tiny_falcon_h1_package(root: &Path) -> Result<()> {
+        fs::create_dir_all(root)?;
+        let config_value = tiny_falcon_h1_config();
+        fs::write(
+            root.join("config.json"),
+            serde_json::to_vec_pretty(&config_value)?,
+        )?;
+        let config = VulkanTransformerConfig::from_hf_value(&config_value)?;
+        let d = config.hidden_size;
+        let i = config.intermediate_size;
+        let vocab = config.vocab_size;
+        let q = config.query_hidden_size();
+        let kv = config.key_value_hidden_size();
+        let inner = 24usize;
+        let heads = 4usize;
+        let groups = 2usize;
+        let state = 4usize;
+        let kernel = 3usize;
+        let cd = inner + 2 * groups * state;
+        let width = inner + cd + heads;
+        let pseudo = |len: usize, seed: usize, scale: f32| -> Vec<f32> {
+            (0..len)
+                .map(|index| {
+                    let x = ((index + 1) * (seed * 13 + 7)) % 97;
+                    (x as f32 - 48.0) * scale
+                })
+                .collect()
+        };
+        let norm = |len: usize| -> Vec<f32> {
+            (0..len)
+                .map(|index| 1.0 + (index % 5) as f32 * 0.05)
+                .collect()
+        };
+        let mut tensors: BTreeMap<String, (Vec<usize>, Vec<f32>)> = BTreeMap::new();
+        macro_rules! weights {
+            ($name:expr, $shape:expr, $seed:expr, $scale:expr) => {{
+                let shape: Vec<usize> = $shape;
+                let len = shape.iter().product::<usize>();
+                tensors.insert($name, (shape, pseudo(len, $seed, $scale)));
+            }};
+        }
+        weights!("model.embed_tokens.weight".into(), vec![vocab, d], 1, 0.0006);
+        weights!("lm_head.weight".into(), vec![vocab, d], 2, 0.0006);
+        tensors.insert(
+            "model.final_layernorm.weight".into(),
+            (vec![d], norm(d)),
+        );
+        for layer in 0..config.num_layers {
+            let p = format!("model.layers.{layer}");
+            let seed = 10 + layer * 20;
+            tensors.insert(format!("{p}.input_layernorm.weight"), (vec![d], norm(d)));
+            tensors.insert(format!("{p}.pre_ff_layernorm.weight"), (vec![d], norm(d)));
+            weights!(format!("{p}.self_attn.q_proj.weight"), vec![q, d], seed, 0.0006);
+            weights!(format!("{p}.self_attn.k_proj.weight"), vec![kv, d], seed + 1, 0.0006);
+            weights!(format!("{p}.self_attn.v_proj.weight"), vec![kv, d], seed + 2, 0.0006);
+            weights!(format!("{p}.self_attn.o_proj.weight"), vec![d, q], seed + 3, 0.0006);
+            weights!(format!("{p}.feed_forward.gate_proj.weight"), vec![i, d], seed + 4, 0.0006);
+            weights!(format!("{p}.feed_forward.up_proj.weight"), vec![i, d], seed + 5, 0.0006);
+            weights!(format!("{p}.feed_forward.down_proj.weight"), vec![d, i], seed + 6, 0.0006);
+            weights!(format!("{p}.mamba.in_proj.weight"), vec![width, d], seed + 7, 0.0006);
+            weights!(format!("{p}.mamba.out_proj.weight"), vec![d, inner], seed + 8, 0.0006);
+            weights!(format!("{p}.mamba.conv1d.weight"), vec![cd, 1, kernel], seed + 9, 0.0005);
+            weights!(format!("{p}.mamba.conv1d.bias"), vec![cd], seed + 10, 0.0004);
+            weights!(format!("{p}.mamba.A_log"), vec![heads], seed + 11, 0.001);
+            tensors.insert(format!("{p}.mamba.D"), (vec![heads], norm(heads)));
+            weights!(format!("{p}.mamba.dt_bias"), vec![heads], seed + 13, 0.0005);
+            tensors.insert(format!("{p}.mamba.norm.weight"), (vec![inner], norm(inner)));
+        }
+        let owned = tensors
+            .iter()
+            .map(|(name, (shape, values))| (name.clone(), shape.clone(), f32_le_bytes(values)))
+            .collect::<Vec<_>>();
+        let views = owned
+            .iter()
+            .map(|(name, shape, bytes)| {
+                Ok((
+                    name.as_str(),
+                    TensorView::new(Dtype::F32, shape.clone(), bytes)?,
+                ))
+            })
+            .collect::<Result<Vec<_>>>()?;
+        serialize_to_file(views, None, &root.join(GPT2_SAFETENSORS_FILENAME))?;
+        Ok(())
+    }
+
+    #[test]
+    fn falcon_h1_forward_only_graph_matches_training_graph_and_omits_training_state() -> Result<()> {
+        let Ok(device) = VulkanDevice::new() else {
+            return Ok(());
+        };
+        let root = std::env::temp_dir().join(format!(
+            "hierarchos-falcon-h1-forward-only-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)?
+                .as_nanos()
+        ));
+        write_tiny_falcon_h1_package(&root)?;
+        let baseline = device.memory_stats()?.logical_live_buffer_bytes;
+        let ids = [2_u32, 9, 4, 7, 1, 3, 5, 6];
+        let mask = [1.0_f32; 8];
+        let targets = [9_u32, 4, 7, 1, 3, 5, 6, 2];
+        let generation = VulkanTransformerGenerationConfig {
+            max_new_tokens: Some(3),
+            use_cache: true,
+            ..VulkanTransformerGenerationConfig::default()
+        };
+        let hyper = || AdamWHyperParams {
+            lr: 0.001,
+            eps: 0.001,
+            weight_decay: 0.01,
+            ..Default::default()
+        };
+
+        let mut training = VulkanTransformer::from_hf_package(device.clone(), &root, 1, 8)?;
+        let training_logits = training.forward_logits(&ids, &mask)?;
+        assert!(training_logits.iter().all(|value| value.is_finite()));
+        let training_tokens = training.generate_ids(&ids[..4], &generation)?;
+        let training_mamba = training
+            .layers[0]
+            .falcon_h1
+            .as_ref()
+            .context("training Falcon H1 graph is missing its Mamba mixer")?;
+        let training_parameters = training_mamba.trainable_parameters();
+        assert!(training_parameters.len() >= 3);
+        for (name, parameter) in &training_parameters {
+            assert!(
+                parameter.grad.is_some(),
+                "training Falcon H1 parameter {name} is missing its gradient buffer"
+            );
+            assert!(parameter.exp_avg.is_some());
+            assert!(parameter.exp_avg_sq.is_some());
+        }
+        drop(training_parameters);
+        drop(training);
+        assert_eq!(
+            device.memory_stats()?.logical_live_buffer_bytes,
+            baseline,
+            "dropping the training Falcon H1 graph must release its logical storage"
+        );
+
+        let mut inference = VulkanTransformer::from_hf_package(
+            device.clone().into_forward_only(),
+            &root,
+            1,
+            8,
+        )?;
+        assert!(inference.device.forward_only());
+        let inference_mamba = inference
+            .layers[0]
+            .falcon_h1
+            .as_ref()
+            .context("forward-only Falcon H1 graph is missing its Mamba mixer")?;
+        // The Mamba shader keeps a static gradient-output binding. Boundary
+        // accessors below prove the forward-only graph still constructed its
+        // valid forward descriptor resource while every parameter gradient and
+        // AdamW moment buffer is omitted.
+        assert!(inference_mamba.forward_grad_binding.is_some());
+        let inference_parameters = inference_mamba.trainable_parameters();
+        assert_eq!(inference_parameters.len(), 3);
+        for (name, parameter) in &inference_parameters {
+            assert!(
+                parameter.grad.is_none(),
+                "forward-only Falcon H1 parameter {name} kept a gradient buffer"
+            );
+            assert!(parameter.exp_avg.is_none());
+            assert!(parameter.exp_avg_sq.is_none());
+            assert_eq!(parameter.training_state_bytes(), 0);
+        }
+        drop(inference_parameters);
+        assert_eq!(inference.shared_embedding.training_state_bytes()?, 0);
+
+        let inference_logits = inference.forward_logits(&ids, &mask)?;
+        assert_eq!(
+            inference_logits, training_logits,
+            "forward-only Falcon H1 logits must match the training-capable graph"
+        );
+        let inference_tokens = inference.generate_ids(&ids[..4], &generation)?;
+        assert_eq!(
+            inference_tokens, training_tokens,
+            "forward-only Falcon H1 cached generation must match the training-capable graph"
+        );
+
+        // Adapter execution on the forward-only graph: attach, adapt, disable
+        // and restore the base logits without allocating training state.
+        let mut lora = VulkanTransformerLoraConfig::causal_lm(
+            2,
+            4,
+            vec!["q_proj".into(), "in_proj".into()],
+            false,
+        )?;
+        lora.inference_mode = true;
+        lora.init_lora_weights = VulkanTransformerLoraInit::Bool(false);
+        let base_logits = inference.forward_logits(&ids, &mask)?;
+        let adapted_count = inference.enable_lora(lora, 17)?;
+        assert!(adapted_count > 0, "Falcon H1 adapter attached no modules");
+        let adapted_logits = inference.forward_logits(&ids, &mask)?;
+        assert_ne!(adapted_logits, base_logits);
+        inference.disable_adapter()?;
+        assert_eq!(inference.forward_logits(&ids, &mask)?, base_logits);
+
+        assert!(
+            inference.train_step(&ids, &targets, &mask, &mask, hyper()).is_err(),
+            "forward-only Falcon H1 graph must reject training"
+        );
+        drop(inference);
+        assert_eq!(
+            device.memory_stats()?.logical_live_buffer_bytes,
+            baseline,
+            "dropping the forward-only Falcon H1 graph must release its logical storage"
+        );
+
+        // Training after inference on the same device must restore full
+        // gradient and AdamW state and update parameters.
+        let mut later = VulkanTransformer::from_hf_package(device.clone(), &root, 1, 8)?;
+        for (name, parameter) in later.layers[0]
+            .falcon_h1
+            .as_ref()
+            .context("later training Falcon H1 graph is missing its Mamba mixer")?
+            .trainable_parameters()
+        {
+            assert!(
+                parameter.grad.is_some() && parameter.exp_avg.is_some() && parameter.exp_avg_sq.is_some(),
+                "later training Falcon H1 parameter {name} is missing training state"
+            );
+        }
+        let before = later.parameter_values()?;
+        let step = later.train_step(&ids, &targets, &mask, &mask, hyper())?;
+        assert!(step.loss.is_finite());
+        assert!(step.step >= 1);
+        let after = later.parameter_values()?;
+        assert_ne!(
+            before, after,
+            "training after inference-only use must update Falcon H1 parameters"
+        );
+        drop(later);
+        assert_eq!(
+            device.memory_stats()?.logical_live_buffer_bytes,
+            baseline
+        );
+        fs::remove_dir_all(&root)?;
+        Ok(())
+    }
+
+    #[test]
+    fn resident_graph_replacement_releases_previous_graph_accounting() -> Result<()> {
+        let Ok(device) = VulkanDevice::new() else {
+            return Ok(());
+        };
+        let baseline = device.memory_stats()?.logical_live_buffer_bytes;
+        let first = tiny_gpt2_vulkan_graph(device.clone())?;
+        let first_live = device.memory_stats()?.logical_live_buffer_bytes;
+        let peak_after_first = device.memory_stats()?.peak_logical_live_buffer_bytes;
+        assert!(first_live > baseline);
+        assert!(peak_after_first >= first_live);
+        drop(first);
+        let released = device.memory_stats()?;
+        assert_eq!(
+            released.logical_live_buffer_bytes, baseline,
+            "dropping a resident graph must release its logical storage"
+        );
+        assert_eq!(released.in_flight_bytes, 0);
+        assert_eq!(released.pending_retirement_bytes, 0);
+        assert_eq!(released.completed_unreaped_bytes, 0);
+        assert_eq!(
+            released.peak_logical_live_buffer_bytes, peak_after_first,
+            "replacement must not lower the recorded high-water mark"
+        );
+
+        let second = tiny_gpt2_vulkan_graph(device.clone().into_forward_only())?;
+        let second_live = device.memory_stats()?.logical_live_buffer_bytes;
+        assert!(second_live > baseline);
+        assert!(
+            second_live < first_live,
+            "inference-only replacement must be smaller than the training graph"
+        );
+        assert_eq!(
+            device.memory_stats()?.peak_logical_live_buffer_bytes,
+            peak_after_first
+        );
+        drop(second);
+        assert_eq!(
+            device.memory_stats()?.logical_live_buffer_bytes,
+            baseline
+        );
+        let third = tiny_gpt2_vulkan_graph(device.clone().into_forward_only())?;
+        assert_eq!(
+            device.memory_stats()?.logical_live_buffer_bytes,
+            second_live,
+            "repeated replacement must reach the same steady-state bytes"
+        );
+        drop(third);
+        let settled = device.memory_stats()?;
+        assert_eq!(settled.logical_live_buffer_bytes, baseline);
         Ok(())
     }
 
@@ -138248,19 +144233,22 @@ mod tests {
             "the production loader did not report a usable pair"
         );
 
-        let seq = 64u32;
-        let head_dim = 128u32;
         // `8q/2kv` and `4q/2kv` are the Phase V groupings. `8q/4kv` and
         // `16q/4kv` separate the grouped reduction from an assumption about a
         // fixed KV-head count. Batch is varied for one grouping because the
-        // allowlist does not restrict it.
-        let cases: [(&str, u32, u32, u32); 6] = [
-            ("8q-2kv", 8, 2, 2),
-            ("4q-2kv", 4, 2, 2),
-            ("8q-4kv", 8, 4, 2),
-            ("16q-4kv", 16, 4, 2),
-            ("8q-2kv-b1", 8, 2, 1),
-            ("8q-2kv-b4", 8, 2, 4),
+        // allowlist does not restrict it. LXXIX adds the head_dim 64 grouped
+        // class: 9q/3kv at the SmolLM2 FP32 training shape (seq 36) plus the
+        // 8q/2kv and 4q/2kv groupings admitted by the head-dimension-64 table.
+        let cases: [(&str, u32, u32, u32, u32, u32); 9] = [
+            ("8q-2kv", 8, 2, 2, 64, 128),
+            ("4q-2kv", 4, 2, 2, 64, 128),
+            ("8q-4kv", 8, 4, 2, 64, 128),
+            ("16q-4kv", 16, 4, 2, 64, 128),
+            ("8q-2kv-b1", 8, 2, 1, 64, 128),
+            ("8q-2kv-b4", 8, 2, 4, 64, 128),
+            ("9q-3kv-d64-seq36", 9, 3, 1, 36, 64),
+            ("8q-2kv-d64-seq64", 8, 2, 2, 64, 64),
+            ("4q-2kv-d64-seq36", 4, 2, 1, 36, 64),
         ];
         let modes = [0u32, 9u32];
         let sentinel_value = -98_765.432_1_f32;
@@ -138279,7 +144267,7 @@ mod tests {
         let mut key_dispatches = 0usize;
 
         for mode in modes {
-            for (label, heads, kv_heads, case_batch) in cases {
+            for (label, heads, kv_heads, case_batch, seq, head_dim) in cases {
                 let batch = case_batch;
                 let query_hidden = heads * head_dim;
                 let kv_hidden = kv_heads * head_dim;
@@ -138673,14 +144661,19 @@ mod tests {
             }
         }
 
-        let status = if failures == 0 && executed_cases == 12 && comparisons == 36 {
+        let expected_cases = cases.len() * modes.len();
+        let expected_comparisons = expected_cases * 3;
+        let status = if failures == 0
+            && executed_cases == expected_cases
+            && comparisons == expected_comparisons
+        {
             "PASS"
         } else {
             "FAIL"
         };
         eprintln!(
-            "gqa two-pass qualification: status={status} cases={executed_cases}/12 \
-             comparisons={comparisons}/36 elements={total_elements} \
+            "gqa two-pass qualification: status={status} cases={executed_cases}/{expected_cases} \
+             comparisons={comparisons}/{expected_comparisons} elements={total_elements} \
              bitwise_equal={total_equal} max_abs={max_abs:.3e} max_ulp={max_ulp} \
              unwritten={total_unwritten} scratch_bytes={scratch_bytes} \
              scalar_dispatches={scalar_dispatches} query_dispatches={query_dispatches} \
@@ -138692,12 +144685,12 @@ mod tests {
         );
         assert_eq!(
             (executed_cases, comparisons),
-            (12, 36),
+            (expected_cases, expected_comparisons),
             "the grouped-query matrix did not run to completion"
         );
-        assert_eq!(scalar_dispatches, 12);
-        assert_eq!(query_dispatches, 12);
-        assert_eq!(key_dispatches, 12);
+        assert_eq!(scalar_dispatches, expected_cases);
+        assert_eq!(query_dispatches, expected_cases);
+        assert_eq!(key_dispatches, expected_cases);
         Ok(())
     }
 
@@ -138748,11 +144741,15 @@ mod tests {
             seq,
         )?;
         assert_eq!(
-            accelerated.counts.query, 1,
+            accelerated.counts.query
+                + accelerated.counts.query_dqunroll
+                + accelerated.counts.query_dqunroll_scratch_reuse,
+            1,
             "the query pass did not dispatch exactly once"
         );
         assert_eq!(
-            accelerated.counts.key, 1,
+            accelerated.counts.key + accelerated.counts.key_channel4,
+            1,
             "the promoted key pass did not dispatch exactly once"
         );
         assert_eq!(
@@ -138763,7 +144760,12 @@ mod tests {
             accelerated.counts.scratch_allocations, 1,
             "two-pass scratch was not allocated exactly once"
         );
-        assert_eq!(accelerated.optional_kernel_loads, 2);
+        // The two-pass pair plus the promoted scratch-reuse query loader and
+        // channel-4 key loader each attempt one optional kernel build.
+        assert_eq!(
+            accelerated.optional_kernel_loads, 4,
+            "the two-pass pair and its two promoted route loaders did not attempt four kernel loads"
+        );
         assert_eq!(accelerated.pair_reason, Some("ready"));
         assert_same_attention_gradients("gqa-production-route", &scalar, &accelerated);
 
@@ -139132,13 +145134,145 @@ mod tests {
             Some("grouped_query_attention_unqualified_grouping")
         );
 
-        // A qualified grouping at an unmeasured head dimension or sequence shape
-        // is rejected too: the allowlist is a conjunction, not a grouping-only
-        // check.
+        // LXXIX: head_dim 64 grouped geometries are admitted only for the
+        // measured groupings (9q/3kv, 8q/2kv, 4q/2kv) with symmetric causal
+        // attention. A qualified 128-wide grouping at an unmeasured head
+        // dimension stays refused.
         let narrow = eligibility_push(8, 8, 2, 64, 64, 9);
+        assert_eq!(two_pass_attention_rejection(&narrow), None);
+        let four_way = eligibility_push(1, 4, 2, 36, 64, 0);
+        assert_eq!(two_pass_attention_rejection(&four_way), None);
+        let unmeasured_head_dim = eligibility_push(8, 8, 2, 64, 32, 9);
         assert_eq!(
-            two_pass_attention_rejection(&narrow),
+            two_pass_attention_rejection(&unmeasured_head_dim),
             Some("grouped_query_attention_unqualified_head_dim")
+        );
+        let smol = eligibility_push(1, 9, 3, 36, 64, 0);
+        assert_eq!(two_pass_attention_rejection(&smol), None);
+        assert_eq!(
+            two_pass_attention_scratch_elements(&smol),
+            Some(9 * 36 * 36)
+        );
+        // `8q/4kv` is qualified at head dimension 128 only; head dimension 64
+        // has no row for it, and the policy names the missing head dimension.
+        let unqualified_hd64_grouping = eligibility_push(8, 8, 4, 64, 64, 9);
+        assert_eq!(
+            two_pass_attention_rejection(&unqualified_hd64_grouping),
+            Some("grouped_query_attention_unqualified_head_dim")
+        );
+        // Every row of the single qualification table is admitted, in both
+        // supported arithmetic modes, and no dimension is normalized away.
+        for row in QUALIFIED_GROUPED_GEOMETRIES {
+            for mode in QUALIFIED_TWO_PASS_ARITHMETIC_MODES {
+                let push = AttentionPush {
+                    batch_size: 1,
+                    query_seq_len: row.query_seq_len,
+                    key_value_seq_len: row.key_value_seq_len,
+                    query_hidden_size: row.num_heads * row.head_dim,
+                    value_hidden_size: row.num_key_value_heads * row.value_head_dim,
+                    num_heads: row.num_heads,
+                    num_key_value_heads: row.num_key_value_heads,
+                    causal: row.causal,
+                    unfused_qk: mode,
+                    ..eligibility_push(
+                        1,
+                        row.num_heads,
+                        row.num_key_value_heads,
+                        row.query_seq_len,
+                        row.head_dim,
+                        mode,
+                    )
+                };
+                assert_eq!(
+                    two_pass_attention_rejection(&push),
+                    None,
+                    "qualified row {row:?} mode {mode} must be admitted"
+                );
+                // A non-causal control for the same row must keep the scalar
+                // kernel instead of inheriting admission.
+                let noncausal = AttentionPush { causal: 0, ..push };
+                assert_eq!(
+                    two_pass_attention_rejection(&noncausal),
+                    Some("grouped_query_attention_unqualified_causal"),
+                    "qualified row {row:?} mode {mode} non-causal control"
+                );
+            }
+            // A mismatched value head dimension is refused by name.
+            let mut bad_value_width = eligibility_push(
+                1,
+                row.num_heads,
+                row.num_key_value_heads,
+                row.query_seq_len,
+                row.head_dim,
+                0,
+            );
+            bad_value_width.value_hidden_size =
+                row.num_key_value_heads * (row.value_head_dim + 1);
+            assert_eq!(
+                two_pass_attention_rejection(&bad_value_width),
+                Some("grouped_query_attention_unqualified_value_head_dim"),
+                "qualified row {row:?} value head dimension control"
+            );
+        }
+        // An asymmetric query/key sequence at a qualified grouped geometry is
+        // refused instead of being approximated by the symmetric row.
+        let mut asymmetric_hd128 = eligibility_push(8, 8, 2, 64, 128, 9);
+        asymmetric_hd128.key_value_seq_len = 63;
+        assert_eq!(
+            grouped_query_attention_rejection(&asymmetric_hd128, 128),
+            Some("grouped_query_attention_unqualified_sequence")
+        );
+        // Invalid geometry (zero KV heads) is rejected, not normalized by a
+        // `max(1)` divisor.
+        let mut zero_kv = eligibility_push(1, 8, 2, 64, 128, 0);
+        zero_kv.num_key_value_heads = 0;
+        assert_eq!(
+            grouped_query_attention_rejection(&zero_kv, 128),
+            Some("invalid_geometry")
+        );
+        assert_eq!(
+            two_pass_attention_rejection(&zero_kv),
+            Some("invalid_geometry")
+        );
+        // Modes outside the qualified pair keep the scalar route.
+        let unqualified_mode = eligibility_push(1, 9, 3, 36, 64, 1);
+        assert_eq!(
+            two_pass_attention_rejection(&unqualified_mode),
+            Some("unsupported_arithmetic_mode")
+        );
+        // Device/kernel capability is an explicit requirement separate from
+        // geometry: an eligible shape still takes the scalar route when the
+        // environment disables the pair or the key range is split, while
+        // attention itself remains supported.
+        assert!(TWO_PASS_ATTENTION_KERNEL_CAPABILITY.contains("query"));
+        assert!(TWO_PASS_ATTENTION_KERNEL_CAPABILITY.contains("key"));
+        assert_eq!(
+            two_pass_attention_gate(&smol, 1, false),
+            AttentionBackwardRoute::Scalar {
+                reason: "disabled_by_environment"
+            }
+        );
+        assert_eq!(
+            two_pass_attention_gate(&smol, 2, true),
+            AttentionBackwardRoute::Scalar {
+                reason: "key_range_split"
+            }
+        );
+        let asymmetric = AttentionPush {
+            query_seq_len: 35,
+            ..smol
+        };
+        assert_eq!(
+            two_pass_attention_rejection(&asymmetric),
+            Some("grouped_query_attention_unqualified_sequence")
+        );
+        let non_causal_hd64 = AttentionPush {
+            causal: 0,
+            ..smol
+        };
+        assert_eq!(
+            two_pass_attention_rejection(&non_causal_hd64),
+            Some("grouped_query_attention_unqualified_causal")
         );
         let short = eligibility_push(8, 8, 2, 32, 128, 9);
         assert_eq!(
@@ -139171,6 +145305,42 @@ mod tests {
         assert!(two_pass_attention_supported(&eligible));
         assert!(two_pass_attention_supported(&grouped));
         assert!(!two_pass_attention_supported(&unmeasured));
+    }
+
+    #[test]
+    fn avx2_adjoint_matches_forward_reduction_and_geometry() {
+        for dim in [4, 8, 16] {
+            for kv in [2, 4] {
+                for window_size in [0, 4] {
+                    let p = AttentionPush {
+                        window_size,
+                        ..eligibility_push(2, 4, kv, 6, dim, 0)
+                    };
+                    assert!(android_avx2_exact_attention_supported(&p));
+                    assert_eq!(android_serial_value_adjoint_supported(&p, 1), dim == 16);
+                    assert!(!android_serial_value_adjoint_supported(&p, 2));
+                }
+            }
+        }
+        for dim in [3, 5, 7, 9, 15, 17] {
+            assert!(!android_avx2_exact_attention_supported(
+                &eligibility_push(2, 4, 2, 6, dim, 9)
+            ));
+        }
+        let p = eligibility_push(1, 4, 4, 6, 16, 0);
+        for invalid in [
+            AttentionPush { scale: 0.5, ..p },
+            AttentionPush { has_sink: 1, ..p },
+            AttentionPush { causal: 0, ..p },
+            AttentionPush { query_position_offset: 1, ..p },
+            AttentionPush { dropout_p: 0.1, ..p },
+            AttentionPush { num_heads: 0, ..p },
+            AttentionPush { value_hidden_size: 32, ..p },
+            eligibility_push(2, 4, 1, 6, 16, 0),
+            eligibility_push(2, 4, 4, 7, 16, 0),
+        ] {
+            assert!(!android_serial_value_adjoint_supported(&invalid, 1));
+        }
     }
 
     /// The gate decides every route without a device, so the ineligible cases

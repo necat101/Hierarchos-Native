@@ -152,8 +152,8 @@ For `model_type=deepseek_v41`, the dedicated native graph loads additive unmerge
 ## PEFT fine-tuning guide
 
 **Qualified on 2026-09-30:** all 32 documented native-green text fixtures pass
-LoRA, registered saved modules, and adapter switching against the local
-`C:\Users\User\transformers` source clone at absolute `max_abs <= 2e-7`.
+LoRA, registered saved modules, and adapter switching against a local
+`transformers` source clone at absolute `max_abs <= 2e-7`.
 Gemma3 and Gemma4 are green, including saved norms/heads/embeddings. Frozen-base
 and resume drift remain exactly `0.0`. These deterministic FP32 tiny-model
 checks do not certify arbitrary production-size checkpoints, dtypes, dropout

@@ -1,0 +1,67 @@
+#version 450
+
+// MiniMax-M3 Lightning Indexer block scores: pass 1 of the portable selector.
+//
+// The single-pass selector called a `block_score` helper that itself looped
+// over the keys of one block from inside a loop over every other block. The
+// Adreno compiler exhausts its stack on that nested shape
+// (`transformer_minimax_m3_block_mask` is quarantined in android.rs). This
+// module splits the same arithmetic into two shallow passes:
+//
+//   pass 1 (this module): one max-pooled score per (batch, head, query, block)
+//   pass 2 (block_select): rank each block and write the sparse mask
+//
+// Both passes compute exactly the values the single-pass module computed:
+// local blocks score +FLT_MAX, a non-local block scores the maximum rankable
+// key score in the block, and an empty block scores -FLT_MAX.
+layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
+
+layout(set = 0, binding = 0, std430) readonly buffer ScoreBuffer { float index_scores[]; };
+layout(set = 0, binding = 1, std430) writeonly buffer BlockScoreBuffer { float block_scores[]; };
+
+layout(push_constant) uniform Push {
+    uint batch_size;
+    uint query_seq_len;
+    uint key_value_seq_len;
+    uint num_heads;
+    uint block_size;
+    uint topk_blocks;
+    uint local_blocks;
+    uint query_position_offset;
+    uint causal;
+} pc;
+
+void main() {
+    uint block = gl_GlobalInvocationID.x;
+    uint query = gl_GlobalInvocationID.y;
+    uint batch_head = gl_GlobalInvocationID.z;
+    if (batch_head >= pc.batch_size * pc.num_heads || query >= pc.query_seq_len) {
+        return;
+    }
+    uint num_blocks = (pc.key_value_seq_len + pc.block_size - 1u) / pc.block_size;
+    if (block >= num_blocks) {
+        return;
+    }
+    uint query_block = (pc.query_position_offset + query) / pc.block_size;
+    bool local = false;
+    for (uint offset = 0u; offset < pc.local_blocks; ++offset) {
+        uint candidate = query_block > offset ? query_block - offset : 0u;
+        if (candidate == block) {
+            local = true;
+        }
+    }
+    float best = local ? 3.402823466e+38 : -3.402823466e+38;
+    if (!local) {
+        uint first = block * pc.block_size;
+        uint last = min(first + pc.block_size, pc.key_value_seq_len);
+        uint score_row = (batch_head * pc.query_seq_len + query) * pc.key_value_seq_len;
+        for (uint key = first; key < last; ++key) {
+            if (pc.causal != 0u && key > pc.query_position_offset + query) {
+                continue;
+            }
+            best = max(best, index_scores[score_row + key]);
+        }
+    }
+    uint block_row = (batch_head * pc.query_seq_len + query) * num_blocks;
+    block_scores[block_row + block] = best;
+}

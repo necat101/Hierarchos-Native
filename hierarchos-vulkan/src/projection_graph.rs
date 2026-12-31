@@ -185,13 +185,14 @@ pub(crate) struct GraphProjectionOp {
     weight: GpuBuffer,
     bias: Option<GpuBuffer>,
     output: GpuBuffer,
-    grad_weight: GpuBuffer,
+    grad_weight: crate::vulkan::ReverseBuffer,
     grad_bias: Option<GpuBuffer>,
-    grad_input: GpuBuffer,
+    grad_input: crate::vulkan::ReverseBuffer,
     fp16_weight_mirror: Option<VulkanParameterStorageMirror>,
     native_fp16_backward_compute: bool,
     native_fp16_input_adjoint_compute: bool,
     source_scaled_backward_domain: bool,
+    ordered_forward: Option<vulkan::ComputeKernel>,
     linear_forward: vendor::VendorMatmulKernel,
     linear_forward_fp16_packed: vulkan::ComputeKernel,
     linear_bias_forward: vendor::VendorMatmulKernel,
@@ -288,15 +289,22 @@ impl GraphProjectionOp {
                 .map(|values| GpuBuffer::from_f32(&device, values))
                 .transpose()?,
             output: GpuBuffer::zeros_f32(&device, output_len)?,
-            grad_weight: GpuBuffer::zeros_f32(&device, weight_len)?,
-            grad_bias: bias
+            grad_weight: crate::vulkan::ReverseBuffer::zeros_f32(&device, weight_len)?,
+            grad_bias: bias.filter(|_| !device.forward_only())
                 .map(|_| GpuBuffer::zeros_f32(&device, output_dim))
                 .transpose()?,
-            grad_input: GpuBuffer::zeros_f32(&device, input_len)?,
+            grad_input: crate::vulkan::ReverseBuffer::zeros_f32(&device, input_len)?,
             fp16_weight_mirror: None,
             native_fp16_backward_compute: false,
             native_fp16_input_adjoint_compute: false,
             source_scaled_backward_domain: false,
+            ordered_forward: if device.ordered_inference() {
+                Some(if bias.is_some() {
+                    vulkan::ComputeKernel::new(&device, include_bytes!("../shaders/frontend_affine_inference.spv"), 4, 12)?
+                } else {
+                    vulkan::ComputeKernel::new(&device, include_bytes!("../shaders/android_dot.spv"), 3, 12)?
+                })
+            } else { None },
             linear_forward: vendor::VendorMatmulKernel::new_with_access(
                 &device,
                 vendor::VendorKernelFamily::LinearForward,
@@ -432,6 +440,15 @@ impl GraphProjectionOp {
             input_dim: self.input_dim as u32,
             output_dim: self.output_dim as u32,
         };
+        if let Some(kernel) = &self.ordered_forward {
+            let geometry = [div_ceil_u32(self.output_dim, 64), rows as u32, 1];
+            return match &self.bias {
+                Some(bias) => kernel.record_dispatch(commands, &[input, &self.weight, bias, &self.output],
+                    bytemuck::bytes_of(&push), geometry),
+                None => kernel.record_dispatch(commands, &[input, &self.weight, &self.output],
+                    bytemuck::bytes_of(&push), geometry),
+            };
+        }
         if let Some(mirror) = self.fp16_weight_mirror.as_ref() {
             if let Some(bias) = &self.bias {
                 self.linear_bias_forward_fp16_packed.record_dispatch(
@@ -594,6 +611,10 @@ impl GraphProjectionOp {
         &self.weight
     }
 
+    pub(crate) fn bias_buffer(&self) -> Option<&GpuBuffer> {
+        self.bias.as_ref()
+    }
+
     pub(crate) fn grad_bias_buffer(&self) -> Option<&GpuBuffer> {
         self.grad_bias.as_ref()
     }
@@ -708,7 +729,7 @@ pub(crate) struct ManagerWorkerProjectionGraph {
     pub(crate) l_input_proj: GraphProjectionOp,
     pub(crate) context_drift_proj: GraphProjectionOp,
     pub(crate) l_to_out: GraphProjectionOp,
-    pub(crate) optimizer: RwkvPersistentAdamW,
+    pub(crate) optimizer: Option<RwkvPersistentAdamW>,
 }
 
 impl ManagerWorkerProjectionGraph {
@@ -761,14 +782,18 @@ impl ManagerWorkerProjectionGraph {
             max_rows,
         )?;
 
-        let mut trainables = Vec::with_capacity(10);
-        trainables.extend(l_feedback_proj.trainables());
-        trainables.extend(h_to_context.trainables());
-        trainables.extend(h_halt_proj.trainables());
-        trainables.extend(l_input_proj.trainables());
-        trainables.extend(context_drift_proj.trainables());
-        trainables.extend(l_to_out.trainables());
-        let optimizer = RwkvPersistentAdamW::new(device, &trainables)?;
+        let optimizer = if device.forward_only() {
+            None
+        } else {
+            let mut trainables = Vec::with_capacity(10);
+            trainables.extend(l_feedback_proj.trainables());
+            trainables.extend(h_to_context.trainables());
+            trainables.extend(h_halt_proj.trainables());
+            trainables.extend(l_input_proj.trainables());
+            trainables.extend(context_drift_proj.trainables());
+            trainables.extend(l_to_out.trainables());
+            Some(RwkvPersistentAdamW::new(device, &trainables)?)
+        };
 
         Ok(Self {
             l_feedback_proj,
@@ -914,7 +939,7 @@ impl ManagerWorkerProjectionGraph {
         trainables.extend(l_input_proj.trainables());
         trainables.extend(context_drift_proj.trainables());
         trainables.extend(l_to_out.trainables());
-        optimizer.attach_parameter_storage_mirrors(
+        optimizer.as_mut().context("inference has no projection optimizer")?.attach_parameter_storage_mirrors(
             &trainables,
             VulkanParameterStorageFormat::Fp16,
             bindings,
@@ -1003,7 +1028,7 @@ impl ManagerWorkerProjectionGraph {
     }
 
     pub(crate) fn record_zero_grad(&self, commands: &mut vulkan::ComputeBatch) -> Result<()> {
-        self.optimizer.record_zero_grad(commands)
+        self.optimizer.as_ref().context("inference has no projection optimizer")?.record_zero_grad(commands)
     }
 
     pub(crate) fn record_step_and_readback(
@@ -1027,6 +1052,7 @@ impl ManagerWorkerProjectionGraph {
         trainables.extend(l_input_proj.trainables());
         trainables.extend(context_drift_proj.trainables());
         trainables.extend(l_to_out.trainables());
+        let optimizer = optimizer.as_mut().context("inference has no projection optimizer")?;
         let result = optimizer.record_step(commands, &trainables, hyper)?;
         optimizer.record_parameter_readback(commands, &trainables)?;
         Ok(result)
@@ -1045,11 +1071,11 @@ impl ManagerWorkerProjectionGraph {
     }
 
     pub(crate) fn optimizer_state(&self) -> Result<AdamWOptimizerState> {
-        self.optimizer.state_snapshot()
+        self.optimizer.as_ref().context("inference has no projection optimizer")?.state_snapshot()
     }
 
     pub(crate) fn load_optimizer_state(&mut self, state: &AdamWOptimizerState) -> Result<()> {
-        self.optimizer.load_state(state)
+        self.optimizer.as_mut().context("inference has no projection optimizer")?.load_state(state)
     }
 }
 

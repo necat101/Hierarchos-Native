@@ -1,0 +1,69 @@
+#version 450
+#extension GL_GOOGLE_include_directive : require
+#include "android_fp32.glsl"
+
+// Android shared seq2seq Switch Transformers routed-expert projection.
+//
+// PyTorch CPU chooses the linear accumulation topology from the number of
+// tokens actually routed to one expert (the M dimension passed to the expert's
+// `nn.Linear`):
+//   M = 1, 2, 3 : materialized FP32 products, four interleaved lanes, balanced
+//                 fold (lane0 + lane2) + (lane1 + lane3)
+//   M = 0, >= 4 : one serial fused multiply-add chain
+// The fixture captures establish M=2 and M>=4 directly; held-out M=1..6
+// controls on both expert projections (K=16/N=32 and K=32/N=16) establish the
+// M=1 and M=3 boundary as the same four-lane materialized-product topology.
+// This module is installed only for the Android Switch reference policy; other
+// MoE families keep transformer_moe_expert_forward* unchanged.
+layout(local_size_x = 16, local_size_y = 16, local_size_z = 1) in;
+
+layout(set = 0, binding = 0, std430) readonly buffer InputBuffer { float x[]; };
+layout(set = 0, binding = 1, std430) readonly buffer WeightBuffer { float weight[]; };
+layout(set = 0, binding = 2, std430) writeonly buffer OutputBuffer { float output_values[]; };
+layout(set = 0, binding = 3, std430) readonly buffer ExpertRowsBuffer { uint expert_rows[]; };
+
+layout(push_constant) uniform Push {
+    uint rows;
+    uint input_dim;
+    uint output_dim;
+    uint experts;
+    uint expert;
+} pc;
+
+void main() {
+    uint out_col = gl_GlobalInvocationID.x;
+    uint row = gl_GlobalInvocationID.y;
+    if (row >= pc.rows || out_col >= pc.output_dim) {
+        return;
+    }
+    uint x_base = row * pc.input_dim;
+    uint w_base = out_col * pc.input_dim;
+    uint input_dim = pc.input_dim;
+    uint routed = expert_rows[pc.expert];
+    float result;
+    if (routed >= 1u && routed <= 3u) {
+        precise float lane0 = 0.0;
+        precise float lane1 = 0.0;
+        precise float lane2 = 0.0;
+        precise float lane3 = 0.0;
+        for (uint i = 0u; i < input_dim; ++i) {
+            precise float product = x[x_base + i] * weight[w_base + i];
+            switch (i & 3u) {
+                case 0u: lane0 = lane0 + product; break;
+                case 1u: lane1 = lane1 + product; break;
+                case 2u: lane2 = lane2 + product; break;
+                default: lane3 = lane3 + product; break;
+            }
+        }
+        precise float pair0 = lane0 + lane2;
+        precise float pair1 = lane1 + lane3;
+        result = pair0 + pair1;
+    } else {
+        float sum = 0.0;
+        for (uint i = 0u; i < input_dim; ++i) {
+            sum = madd(x[x_base + i], weight[w_base + i], sum);
+        }
+        result = sum;
+    }
+    output_values[row * pc.output_dim + out_col] = result;
+}

@@ -1,6 +1,0 @@
-bench_shape bench_mode0 backward=false workgroups=32768 query=64 key=64 batch=128 heads=4 kv_heads=2
-timing bench_mode0 backward=false repeats=1
-benchmark bench_mode0 backward=false baseline_ms=33.829 optimized_ms=33.896 speedup=1.00
-bench_shape bench_mode0 backward=true workgroups=256 query=64 key=64 batch=128 heads=4 kv_heads=2
-timing bench_mode0 backward=true repeats=1
-benchmark bench_mode0 backward=true baseline_ms=263.776 optimized_ms=70.874 speedup=3.72

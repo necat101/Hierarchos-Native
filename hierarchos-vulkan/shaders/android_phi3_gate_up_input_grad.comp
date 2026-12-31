@@ -1,0 +1,33 @@
+#version 450
+#extension GL_GOOGLE_include_directive : require
+#include "android_fp32.glsl"
+
+layout(local_size_x = 16, local_size_y = 16) in;
+layout(set = 0, binding = 0, std430) readonly buffer GateGradBuffer { float gate_grad[]; };
+layout(set = 0, binding = 1, std430) readonly buffer UpGradBuffer { float up_grad[]; };
+layout(set = 0, binding = 2, std430) readonly buffer GateWeightBuffer { float gate_weight[]; };
+layout(set = 0, binding = 3, std430) readonly buffer UpWeightBuffer { float up_weight[]; };
+layout(set = 0, binding = 4, std430) writeonly buffer GradInputBuffer { float grad_input[]; };
+
+layout(push_constant) uniform Push {
+    uint rows;
+    uint inputs;
+    uint outputs;
+} pc;
+
+// Phi-3 publishes one fused gate_up_proj linear [2 * intermediate, hidden].
+// The reference input gradient keeps a single sequential FMA accumulation over
+// all fused outputs: gate rows first, then up rows. Split gate/up projections
+// that round each input gradient and then add it differ by a few ULPs, which
+// the lower RMSNorm/attention backward path amplifies.
+void main() {
+    uint x = gl_GlobalInvocationID.x;
+    uint y = gl_GlobalInvocationID.y;
+    if (x >= pc.inputs || y >= pc.rows) return;
+    float sum = 0.0;
+    for (uint o = 0u; o < pc.outputs; ++o)
+        sum = madd(gate_grad[y * pc.outputs + o], gate_weight[o * pc.inputs + x], sum);
+    for (uint o = 0u; o < pc.outputs; ++o)
+        sum = madd(up_grad[y * pc.outputs + o], up_weight[o * pc.inputs + x], sum);
+    grad_input[y * pc.inputs + x] = sum;
+}

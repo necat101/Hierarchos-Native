@@ -1,0 +1,105 @@
+#version 450
+#extension GL_GOOGLE_include_directive : require
+#include "fp32_fma_exact.glsl"
+#include "fp32_sqrt_recip.glsl"
+#include "fp32_sleef_exp.glsl"
+
+// Android shared seq2seq Switch Transformers router reference arithmetic.
+//
+// PyTorch CPU `nn.functional.softmax(logits, dim=-1, dtype=float32)` on the
+// pinned AVX-512 oracle evaluates exp with SLEEF u10, subtracts the row maximum
+// first, accumulates the three exponentials sequentially, rounds the reciprocal
+// `1 / sum` once, and multiplies each exponential by that reciprocal. The
+// generic `transformer_moe_router_topk` module uses the driver's relaxed exp()
+// and a division; this module is installed only for the Android Switch
+// reference policy so the shared MoE router arithmetic of every other family
+// stays unchanged.
+//
+// Selection matches SwitchTransformersTop1Router: argmax over the computed
+// probabilities (first index wins a tie), one-hot assignment, per-sequence
+// capacity priority cumsum, then the selected probability (scaled, not
+// renormalized) as the routed weight.
+layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
+
+layout(set = 0, binding = 0, std430) readonly buffer LogitsBuffer { float logits[]; };
+// Binding 1 is the unused correction-bias slot the shared router ABI reserves;
+// the Switch reference router has no correction bias.
+layout(set = 0, binding = 2, std430) writeonly buffer WeightsBuffer { float weights[]; };
+
+layout(push_constant) uniform Push {
+    uint rows;
+    uint experts;
+    uint top_k;
+    uint normalize_top_k;
+    uint score_function;
+    uint group_count;
+    uint topk_group;
+    float routed_scaling_factor;
+    uint expert_capacity;
+    uint capacity_group_size;
+    float router_logit_softcapping;
+} pc;
+
+#define SWITCH_LOGITS logits
+#include "android_switch_softmax.glsl"
+
+float router_probability(uint row, uint expert) {
+    uint base = row * pc.experts;
+    float max_logit = -3.402823466e+38;
+    for (uint other = 0; other < pc.experts; ++other) {
+        max_logit = max(max_logit, logits[base + other]);
+    }
+    return switch_probability(base + expert, max_logit, switch_reciprocal(base, max_logit));
+}
+
+bool topk_selected(uint row, uint expert) {
+    float value = router_probability(row, expert);
+    uint rank = 0u;
+    for (uint other = 0; other < pc.experts; ++other) {
+        float other_value = router_probability(row, other);
+        if (other_value > value || (other_value == value && other < expert)) {
+            ++rank;
+        }
+    }
+    return rank < pc.top_k;
+}
+
+bool capacity_selected(uint row, uint expert) {
+    if (!topk_selected(row, expert)) {
+        return false;
+    }
+    if (pc.expert_capacity == 0u) {
+        return true;
+    }
+    // SwitchTransformersTop1Router does a cumsum of the one-hot argmax over
+    // the sequence dimension independently per batch element. capacity_group_size
+    // restores that batch boundary for the flattened [batch, sequence] rows.
+    uint group_size = max(pc.capacity_group_size, 1u);
+    uint group_begin = (row / group_size) * group_size;
+    uint priority = 0u;
+    for (uint prior = group_begin; prior <= row; ++prior) {
+        if (topk_selected(prior, expert)) {
+            ++priority;
+        }
+    }
+    return priority <= pc.expert_capacity;
+}
+
+void main() {
+    uint row = gl_GlobalInvocationID.x;
+    if (row >= pc.rows) {
+        return;
+    }
+    // Host validation enforces the Switch top-1 unnormalized softmax contract
+    // (normalize_top_k == false, top_k == 1, softmax score function) before
+    // this module is dispatched.
+    uint base = row * pc.experts;
+    for (uint expert = 0; expert < pc.experts; ++expert) {
+        if (capacity_selected(row, expert)) {
+            float value = router_probability(row, expert);
+            weights[base + expert] = value * pc.routed_scaling_factor;
+        } else {
+            weights[base + expert] = 0.0;
+        }
+    }
+}

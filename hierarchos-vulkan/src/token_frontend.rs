@@ -614,6 +614,7 @@ pub struct HierarchosTokenFrontendOp {
     ltm_fast_vals: GpuBuffer,
     persistent: GpuBuffer,
     in_proj: GraphProjectionOp,
+    inference_affine: Option<vulkan::ComputeKernel>,
     finite_clamp: FiniteClampVulkanOp,
 
     token_ids: GpuBuffer,
@@ -636,61 +637,61 @@ pub struct HierarchosTokenFrontendOp {
     mac_input: GpuBuffer,
     gelu_output: GpuBuffer,
     enc: GpuBuffer,
-    grad_enc: GpuBuffer,
-    grad_gelu: GpuBuffer,
-    grad_linear: GpuBuffer,
-    grad_token_features: GpuBuffer,
-    grad_gated_ltm_values: GpuBuffer,
-    grad_persistent: GpuBuffer,
-    grad_ltm_router_output: GpuBuffer,
-    grad_selected_score: GpuBuffer,
-    grad_query: GpuBuffer,
-    grad_qproj_output: GpuBuffer,
-    grad_token_from_q: GpuBuffer,
-    grad_prev_context: GpuBuffer,
-    grad_ltm_keys: GpuBuffer,
-    grad_ltm_vals: GpuBuffer,
-    grad_ltm_gate_logit: GpuBuffer,
-    grad_token_after_memory: GpuBuffer,
-    grad_rosa_feature: GpuBuffer,
-    grad_rosa_router_output: GpuBuffer,
-    grad_rosa_gate_contribution: GpuBuffer,
-    grad_rosa_gate_logit: GpuBuffer,
-    grad_raw_token: GpuBuffer,
-    ltm_value_alignment_target: GpuBuffer,
-    ltm_value_alignment_row_mask: GpuBuffer,
-    ltm_value_alignment_grad_value: GpuBuffer,
-    ltm_value_alignment_row_cost: GpuBuffer,
+    grad_enc: crate::vulkan::ReverseBuffer,
+    grad_gelu: crate::vulkan::ReverseBuffer,
+    grad_linear: crate::vulkan::ReverseBuffer,
+    grad_token_features: crate::vulkan::ReverseBuffer,
+    grad_gated_ltm_values: crate::vulkan::ReverseBuffer,
+    grad_persistent: crate::vulkan::ReverseBuffer,
+    grad_ltm_router_output: crate::vulkan::ReverseBuffer,
+    grad_selected_score: crate::vulkan::ReverseBuffer,
+    grad_query: crate::vulkan::ReverseBuffer,
+    grad_qproj_output: crate::vulkan::ReverseBuffer,
+    grad_token_from_q: crate::vulkan::ReverseBuffer,
+    grad_prev_context: crate::vulkan::ReverseBuffer,
+    grad_ltm_keys: crate::vulkan::ReverseBuffer,
+    grad_ltm_vals: crate::vulkan::ReverseBuffer,
+    grad_ltm_gate_logit: crate::vulkan::ReverseBuffer,
+    grad_token_after_memory: crate::vulkan::ReverseBuffer,
+    grad_rosa_feature: crate::vulkan::ReverseBuffer,
+    grad_rosa_router_output: crate::vulkan::ReverseBuffer,
+    grad_rosa_gate_contribution: crate::vulkan::ReverseBuffer,
+    grad_rosa_gate_logit: crate::vulkan::ReverseBuffer,
+    grad_raw_token: crate::vulkan::ReverseBuffer,
+    ltm_value_alignment_target: crate::vulkan::ReverseBuffer,
+    ltm_value_alignment_row_mask: crate::vulkan::ReverseBuffer,
+    ltm_value_alignment_grad_value: crate::vulkan::ReverseBuffer,
+    ltm_value_alignment_row_cost: crate::vulkan::ReverseBuffer,
 
-    token_features_readback: GpuBuffer,
-    rosa_token_ids_readback: GpuBuffer,
-    rosa_valid_readback: GpuBuffer,
-    memory_token_features_readback: GpuBuffer,
-    query_readback: GpuBuffer,
-    topk_indices_readback: GpuBuffer,
-    gated_ltm_readback: GpuBuffer,
-    enc_readback: GpuBuffer,
-    grad_token_readback: GpuBuffer,
-    grad_ltm_readback: GpuBuffer,
-    grad_persistent_readback: GpuBuffer,
-    grad_in_proj_weight_readback: GpuBuffer,
-    grad_in_proj_bias_readback: GpuBuffer,
-    grad_lm_head_readback: GpuBuffer,
-    grad_prev_context_readback: GpuBuffer,
-    grad_ltm_keys_readback: GpuBuffer,
-    grad_ltm_vals_readback: GpuBuffer,
-    grad_ltm_gate_logit_readback: GpuBuffer,
-    grad_rosa_gate_logit_readback: GpuBuffer,
-    grad_qproj_weight_readback: GpuBuffer,
-    grad_rosa_router_weight_readback: GpuBuffer,
-    grad_rosa_router_bias_readback: GpuBuffer,
-    grad_ltm_router_weight_readback: GpuBuffer,
-    grad_ltm_router_bias_readback: GpuBuffer,
-    grad_rosa_adapter_down_readback: GpuBuffer,
-    grad_rosa_adapter_up_readback: GpuBuffer,
-    grad_rosa_adapter_bias_readback: GpuBuffer,
-    ltm_value_alignment_row_cost_readback: GpuBuffer,
-    grad_val_proj_weight_readback: GpuBuffer,
+    token_features_readback: crate::vulkan::ReverseBuffer,
+    rosa_token_ids_readback: crate::vulkan::ReverseBuffer,
+    rosa_valid_readback: crate::vulkan::ReverseBuffer,
+    memory_token_features_readback: crate::vulkan::ReverseBuffer,
+    query_readback: crate::vulkan::ReverseBuffer,
+    topk_indices_readback: crate::vulkan::ReverseBuffer,
+    gated_ltm_readback: crate::vulkan::ReverseBuffer,
+    enc_readback: crate::vulkan::ReverseBuffer,
+    grad_token_readback: crate::vulkan::ReverseBuffer,
+    grad_ltm_readback: crate::vulkan::ReverseBuffer,
+    grad_persistent_readback: crate::vulkan::ReverseBuffer,
+    grad_in_proj_weight_readback: crate::vulkan::ReverseBuffer,
+    grad_in_proj_bias_readback: crate::vulkan::ReverseBuffer,
+    grad_lm_head_readback: Option<GpuBuffer>,
+    grad_prev_context_readback: crate::vulkan::ReverseBuffer,
+    grad_ltm_keys_readback: crate::vulkan::ReverseBuffer,
+    grad_ltm_vals_readback: crate::vulkan::ReverseBuffer,
+    grad_ltm_gate_logit_readback: crate::vulkan::ReverseBuffer,
+    grad_rosa_gate_logit_readback: crate::vulkan::ReverseBuffer,
+    grad_qproj_weight_readback: crate::vulkan::ReverseBuffer,
+    grad_rosa_router_weight_readback: crate::vulkan::ReverseBuffer,
+    grad_rosa_router_bias_readback: crate::vulkan::ReverseBuffer,
+    grad_ltm_router_weight_readback: crate::vulkan::ReverseBuffer,
+    grad_ltm_router_bias_readback: crate::vulkan::ReverseBuffer,
+    grad_rosa_adapter_down_readback: crate::vulkan::ReverseBuffer,
+    grad_rosa_adapter_up_readback: crate::vulkan::ReverseBuffer,
+    grad_rosa_adapter_bias_readback: crate::vulkan::ReverseBuffer,
+    ltm_value_alignment_row_cost_readback: crate::vulkan::ReverseBuffer,
+    grad_val_proj_weight_readback: crate::vulkan::ReverseBuffer,
 
     assemble: vulkan::ComputeKernel,
     rosa_predict_bounded: vulkan::ComputeKernel,
@@ -978,6 +979,7 @@ impl HierarchosTokenFrontendOp {
         let rosa_kernel = rosa_kernel_choice(&device, config.rosa_max_context, max_rows)?;
 
         Ok(Self {
+            inference_affine: None,
             assemble: vulkan::ComputeKernel::new(
                 &device,
                 TOKEN_FRONTEND_ASSEMBLE_SPV,
@@ -1044,7 +1046,11 @@ impl HierarchosTokenFrontendOp {
             )?,
             ltm_gather_gate: vulkan::ComputeKernel::new(
                 &device,
-                LTM_GATHER_GATE_SPV,
+                if device.ordered_inference() {
+                    include_bytes!("../shaders/android_ltm_gate.spv")
+                } else {
+                    LTM_GATHER_GATE_SPV
+                },
                 6,
                 std::mem::size_of::<LtmGatherGatePush>() as u32,
             )?,
@@ -1146,72 +1152,72 @@ impl HierarchosTokenFrontendOp {
             mac_input: GpuBuffer::zeros_f32(&device, mac_len)?,
             gelu_output: GpuBuffer::zeros_f32(&device, token_len)?,
             enc: GpuBuffer::zeros_f32(&device, token_len)?,
-            grad_enc: GpuBuffer::zeros_f32(&device, token_len)?,
-            grad_gelu: GpuBuffer::zeros_f32(&device, token_len)?,
-            grad_linear: GpuBuffer::zeros_f32(&device, token_len)?,
-            grad_token_features: GpuBuffer::zeros_f32(&device, token_len)?,
-            grad_gated_ltm_values: GpuBuffer::zeros_f32(&device, ltm_len)?,
-            grad_persistent: GpuBuffer::zeros_f32(&device, config.persistent_dim)?,
-            grad_ltm_router_output: GpuBuffer::zeros_f32(&device, max_rows)?,
-            grad_selected_score: GpuBuffer::zeros_f32(&device, topk_len)?,
-            grad_query: GpuBuffer::zeros_f32(&device, query_len)?,
-            grad_qproj_output: GpuBuffer::zeros_f32(&device, query_len)?,
-            grad_token_from_q: GpuBuffer::zeros_f32(&device, token_len)?,
-            grad_prev_context: GpuBuffer::zeros_f32(&device, token_len)?,
-            grad_ltm_keys: GpuBuffer::zeros_f32(&device, ltm_key_len)?,
-            grad_ltm_vals: GpuBuffer::zeros_f32(&device, ltm_val_store_len)?,
-            grad_ltm_gate_logit: GpuBuffer::zeros_f32(&device, 1)?,
-            grad_token_after_memory: GpuBuffer::zeros_f32(&device, token_len)?,
-            grad_rosa_feature: GpuBuffer::zeros_f32(&device, token_len)?,
-            grad_rosa_router_output: GpuBuffer::zeros_f32(&device, max_rows)?,
-            grad_rosa_gate_contribution: GpuBuffer::zeros_f32(&device, max_rows)?,
-            grad_rosa_gate_logit: GpuBuffer::zeros_f32(&device, 1)?,
-            grad_raw_token: GpuBuffer::zeros_f32(&device, token_len)?,
-            ltm_value_alignment_target: GpuBuffer::zeros_f32(&device, token_len)?,
-            ltm_value_alignment_row_mask: GpuBuffer::zeros_f32(&device, max_rows)?,
-            ltm_value_alignment_grad_value: GpuBuffer::zeros_f32(&device, alignment_value_len)?,
-            ltm_value_alignment_row_cost: GpuBuffer::zeros_f32(&device, max_rows)?,
-            token_features_readback: GpuBuffer::zeros_host_f32(&device, token_len)?,
-            rosa_token_ids_readback: GpuBuffer::zeros_host_f32(&device, max_rows)?,
-            rosa_valid_readback: GpuBuffer::zeros_host_f32(&device, max_rows)?,
-            memory_token_features_readback: GpuBuffer::zeros_host_f32(&device, token_len)?,
-            query_readback: GpuBuffer::zeros_host_f32(&device, query_len)?,
-            topk_indices_readback: GpuBuffer::zeros_host_f32(&device, topk_len)?,
-            gated_ltm_readback: GpuBuffer::zeros_host_f32(&device, ltm_len)?,
-            enc_readback: GpuBuffer::zeros_host_f32(&device, token_len)?,
-            grad_token_readback: GpuBuffer::zeros_host_f32(&device, token_len)?,
-            grad_ltm_readback: GpuBuffer::zeros_host_f32(&device, ltm_len)?,
-            grad_persistent_readback: GpuBuffer::zeros_host_f32(&device, config.persistent_dim)?,
-            grad_in_proj_weight_readback: GpuBuffer::zeros_host_f32(&device, in_proj_weight_len)?,
-            grad_in_proj_bias_readback: GpuBuffer::zeros_host_f32(&device, config.context_dim)?,
-            grad_lm_head_readback: GpuBuffer::zeros_host_f32(&device, lm_head_len)?,
-            grad_prev_context_readback: GpuBuffer::zeros_host_f32(&device, token_len)?,
-            grad_ltm_keys_readback: GpuBuffer::zeros_host_f32(&device, ltm_key_len)?,
-            grad_ltm_vals_readback: GpuBuffer::zeros_host_f32(&device, ltm_val_store_len)?,
-            grad_ltm_gate_logit_readback: GpuBuffer::zeros_host_f32(&device, 1)?,
-            grad_rosa_gate_logit_readback: GpuBuffer::zeros_host_f32(&device, 1)?,
-            grad_qproj_weight_readback: GpuBuffer::zeros_host_f32(&device, qproj_weight_len)?,
-            grad_rosa_router_weight_readback: GpuBuffer::zeros_host_f32(
+            grad_enc: crate::vulkan::ReverseBuffer::zeros_f32(&device, token_len)?,
+            grad_gelu: crate::vulkan::ReverseBuffer::zeros_f32(&device, token_len)?,
+            grad_linear: crate::vulkan::ReverseBuffer::zeros_f32(&device, token_len)?,
+            grad_token_features: crate::vulkan::ReverseBuffer::zeros_f32(&device, token_len)?,
+            grad_gated_ltm_values: crate::vulkan::ReverseBuffer::zeros_f32(&device, ltm_len)?,
+            grad_persistent: crate::vulkan::ReverseBuffer::zeros_f32(&device, config.persistent_dim)?,
+            grad_ltm_router_output: crate::vulkan::ReverseBuffer::zeros_f32(&device, max_rows)?,
+            grad_selected_score: crate::vulkan::ReverseBuffer::zeros_f32(&device, topk_len)?,
+            grad_query: crate::vulkan::ReverseBuffer::zeros_f32(&device, query_len)?,
+            grad_qproj_output: crate::vulkan::ReverseBuffer::zeros_f32(&device, query_len)?,
+            grad_token_from_q: crate::vulkan::ReverseBuffer::zeros_f32(&device, token_len)?,
+            grad_prev_context: crate::vulkan::ReverseBuffer::zeros_f32(&device, token_len)?,
+            grad_ltm_keys: crate::vulkan::ReverseBuffer::zeros_f32(&device, ltm_key_len)?,
+            grad_ltm_vals: crate::vulkan::ReverseBuffer::zeros_f32(&device, ltm_val_store_len)?,
+            grad_ltm_gate_logit: crate::vulkan::ReverseBuffer::zeros_f32(&device, 1)?,
+            grad_token_after_memory: crate::vulkan::ReverseBuffer::zeros_f32(&device, token_len)?,
+            grad_rosa_feature: crate::vulkan::ReverseBuffer::zeros_f32(&device, token_len)?,
+            grad_rosa_router_output: crate::vulkan::ReverseBuffer::zeros_f32(&device, max_rows)?,
+            grad_rosa_gate_contribution: crate::vulkan::ReverseBuffer::zeros_f32(&device, max_rows)?,
+            grad_rosa_gate_logit: crate::vulkan::ReverseBuffer::zeros_f32(&device, 1)?,
+            grad_raw_token: crate::vulkan::ReverseBuffer::zeros_f32(&device, token_len)?,
+            ltm_value_alignment_target: crate::vulkan::ReverseBuffer::zeros_f32(&device, token_len)?,
+            ltm_value_alignment_row_mask: crate::vulkan::ReverseBuffer::zeros_f32(&device, max_rows)?,
+            ltm_value_alignment_grad_value: crate::vulkan::ReverseBuffer::zeros_f32(&device, alignment_value_len)?,
+            ltm_value_alignment_row_cost: crate::vulkan::ReverseBuffer::zeros_f32(&device, max_rows)?,
+            token_features_readback: crate::vulkan::ReverseBuffer::zeros_host_f32(&device, token_len)?,
+            rosa_token_ids_readback: crate::vulkan::ReverseBuffer::zeros_host_f32(&device, max_rows)?,
+            rosa_valid_readback: crate::vulkan::ReverseBuffer::zeros_host_f32(&device, max_rows)?,
+            memory_token_features_readback: crate::vulkan::ReverseBuffer::zeros_host_f32(&device, token_len)?,
+            query_readback: crate::vulkan::ReverseBuffer::zeros_host_f32(&device, query_len)?,
+            topk_indices_readback: crate::vulkan::ReverseBuffer::zeros_host_f32(&device, topk_len)?,
+            gated_ltm_readback: crate::vulkan::ReverseBuffer::zeros_host_f32(&device, ltm_len)?,
+            enc_readback: crate::vulkan::ReverseBuffer::zeros_host_f32(&device, token_len)?,
+            grad_token_readback: crate::vulkan::ReverseBuffer::zeros_host_f32(&device, token_len)?,
+            grad_ltm_readback: crate::vulkan::ReverseBuffer::zeros_host_f32(&device, ltm_len)?,
+            grad_persistent_readback: crate::vulkan::ReverseBuffer::zeros_host_f32(&device, config.persistent_dim)?,
+            grad_in_proj_weight_readback: crate::vulkan::ReverseBuffer::zeros_host_f32(&device, in_proj_weight_len)?,
+            grad_in_proj_bias_readback: crate::vulkan::ReverseBuffer::zeros_host_f32(&device, config.context_dim)?,
+            grad_lm_head_readback: (!device.forward_only()).then(|| GpuBuffer::zeros_host_f32(&device, lm_head_len)).transpose()?,
+            grad_prev_context_readback: crate::vulkan::ReverseBuffer::zeros_host_f32(&device, token_len)?,
+            grad_ltm_keys_readback: crate::vulkan::ReverseBuffer::zeros_host_f32(&device, ltm_key_len)?,
+            grad_ltm_vals_readback: crate::vulkan::ReverseBuffer::zeros_host_f32(&device, ltm_val_store_len)?,
+            grad_ltm_gate_logit_readback: crate::vulkan::ReverseBuffer::zeros_host_f32(&device, 1)?,
+            grad_rosa_gate_logit_readback: crate::vulkan::ReverseBuffer::zeros_host_f32(&device, 1)?,
+            grad_qproj_weight_readback: crate::vulkan::ReverseBuffer::zeros_host_f32(&device, qproj_weight_len)?,
+            grad_rosa_router_weight_readback: crate::vulkan::ReverseBuffer::zeros_host_f32(
                 &device,
                 config.context_dim,
             )?,
-            grad_rosa_router_bias_readback: GpuBuffer::zeros_host_f32(&device, 1)?,
-            grad_ltm_router_weight_readback: GpuBuffer::zeros_host_f32(
+            grad_rosa_router_bias_readback: crate::vulkan::ReverseBuffer::zeros_host_f32(&device, 1)?,
+            grad_ltm_router_weight_readback: crate::vulkan::ReverseBuffer::zeros_host_f32(
                 &device,
                 config.context_dim,
             )?,
-            grad_ltm_router_bias_readback: GpuBuffer::zeros_host_f32(&device, 1)?,
-            grad_rosa_adapter_down_readback: GpuBuffer::zeros_host_f32(
+            grad_ltm_router_bias_readback: crate::vulkan::ReverseBuffer::zeros_host_f32(&device, 1)?,
+            grad_rosa_adapter_down_readback: crate::vulkan::ReverseBuffer::zeros_host_f32(
                 &device,
                 rosa_adapter_down_len,
             )?,
-            grad_rosa_adapter_up_readback: GpuBuffer::zeros_host_f32(&device, rosa_adapter_up_len)?,
-            grad_rosa_adapter_bias_readback: GpuBuffer::zeros_host_f32(
+            grad_rosa_adapter_up_readback: crate::vulkan::ReverseBuffer::zeros_host_f32(&device, rosa_adapter_up_len)?,
+            grad_rosa_adapter_bias_readback: crate::vulkan::ReverseBuffer::zeros_host_f32(
                 &device,
                 config.context_dim,
             )?,
-            ltm_value_alignment_row_cost_readback: GpuBuffer::zeros_host_f32(&device, max_rows)?,
-            grad_val_proj_weight_readback: GpuBuffer::zeros_host_f32(&device, val_proj_weight_len)?,
+            ltm_value_alignment_row_cost_readback: crate::vulkan::ReverseBuffer::zeros_host_f32(&device, max_rows)?,
+            grad_val_proj_weight_readback: crate::vulkan::ReverseBuffer::zeros_host_f32(&device, val_proj_weight_len)?,
             device,
             config,
             max_rows,
@@ -1740,6 +1746,7 @@ impl HierarchosTokenFrontendOp {
         input: HierarchosTokenMemoryFrontendInput<'_>,
         grad_enc: &[f32],
     ) -> Result<HierarchosTokenMemoryFrontendBackwardResult> {
+        let grad_readback = self.grad_lm_head_readback.clone().context("frontend backward requires training")?;
         let rows = self.validate_memory_input(&input)?;
         let token_len = rows * self.config.context_dim;
         let query_len = rows * self.config.ltm_key_dim;
@@ -2119,7 +2126,7 @@ impl HierarchosTokenFrontendOp {
             self.config.persistent_dim,
         )?;
         let lm_head_gradient = self.embedding.shared_parameter().gradient_buffer()?;
-        commands.readback_f32(&lm_head_gradient, &self.grad_lm_head_readback, lm_head_len)?;
+        commands.readback_f32(&lm_head_gradient, &grad_readback, lm_head_len)?;
         commands.readback_f32(
             &self.grad_ltm_keys,
             &self.grad_ltm_keys_readback,
@@ -2228,7 +2235,7 @@ impl HierarchosTokenFrontendOp {
             grad_persistent: self
                 .grad_persistent_readback
                 .read_f32(self.config.persistent_dim)?,
-            grad_lm_head_weight: self.grad_lm_head_readback.read_f32(lm_head_len)?,
+            grad_lm_head_weight: grad_readback.read_f32(lm_head_len)?,
             grad_rosa_adapter_down_weight: self
                 .grad_rosa_adapter_down_readback
                 .read_f32(rosa_adapter_down_len)?,
@@ -2265,6 +2272,7 @@ impl HierarchosTokenFrontendOp {
         input: HierarchosTokenFrontendInput<'_>,
         grad_enc: &[f32],
     ) -> Result<HierarchosTokenFrontendBackwardResult> {
+        let grad_readback = self.grad_lm_head_readback.clone().context("frontend backward requires training")?;
         let rows = self.validate_input(&input)?;
         let token_len = rows * self.config.context_dim;
         if grad_enc.len() != token_len || grad_enc.iter().any(|value| !value.is_finite()) {
@@ -2360,7 +2368,7 @@ impl HierarchosTokenFrontendOp {
             self.config.context_dim,
         )?;
         let lm_head_gradient = self.embedding.shared_parameter().gradient_buffer()?;
-        commands.readback_f32(&lm_head_gradient, &self.grad_lm_head_readback, lm_head_len)?;
+        commands.readback_f32(&lm_head_gradient, &grad_readback, lm_head_len)?;
         commands.submit()?;
 
         Ok(HierarchosTokenFrontendBackwardResult {
@@ -2376,7 +2384,7 @@ impl HierarchosTokenFrontendOp {
             grad_in_proj_bias: self
                 .grad_in_proj_bias_readback
                 .read_f32(self.config.context_dim)?,
-            grad_lm_head_weight: self.grad_lm_head_readback.read_f32(lm_head_len)?,
+            grad_lm_head_weight: grad_readback.read_f32(lm_head_len)?,
             queue_submissions: 1,
         })
     }
@@ -2724,6 +2732,31 @@ impl HierarchosTokenFrontendOp {
             optimizer.record_accumulate_one(commands, trainable)?;
         }
         Ok(())
+    }
+
+    #[cfg(target_os = "android")]
+    pub(crate) fn enable_host_order_projection(&mut self) -> Result<()> {
+        crate::android::admit(&self.device)?;
+        let affine = vulkan::ComputeKernel::new(&self.device,
+            include_bytes!("../shaders/frontend_affine_inference.spv"), 4, 12)?;
+        let gelu = vulkan::ComputeKernel::new(&self.device,
+            include_bytes!("../shaders/frontend_gelu_inference.spv"), 2, 4)?;
+        self.inference_affine = Some(affine);
+        self.gelu_forward = gelu;
+        Ok(())
+    }
+
+    // Dedicated tensors, never transient aliases. Snapshot before the next token
+    // can overwrite mac_input or the affine output.
+    pub(crate) fn projection_tensors(&self, rows: usize) -> Result<[(&GpuBuffer, usize); 5]> {
+        let width = self.config.context_dim;
+        Ok([
+            (&self.mac_input, rows * self.input_dim),
+            (self.in_proj.weight_buffer(), width * self.input_dim),
+            (self.in_proj.bias_buffer().context("missing in_proj bias")?, width),
+            (self.in_proj.output_buffer(), rows * width),
+            (&self.gelu_output, rows * width),
+        ])
     }
 
     pub(crate) fn enc_buffer(&self) -> &GpuBuffer {
@@ -3294,8 +3327,14 @@ impl HierarchosTokenFrontendOp {
             bytemuck::bytes_of(&push),
             [div_ceil_u32(mac_len, 256), 1, 1],
         )?;
-        self.in_proj
-            .record_forward(commands, rows, &self.mac_input)?;
+        if let Some(kernel) = &self.inference_affine {
+            kernel.record_dispatch(commands, &[&self.mac_input, self.in_proj.weight_buffer(),
+                self.in_proj.bias_buffer().context("missing in_proj bias")?, self.in_proj.output_buffer()],
+                bytemuck::cast_slice(&[rows as u32, self.input_dim as u32, self.config.context_dim as u32]),
+                [div_ceil_u32(self.config.context_dim, 64), rows as u32, 1])?;
+        } else {
+            self.in_proj.record_forward(commands, rows, &self.mac_input)?;
+        }
         let len_push = LenPush {
             len: token_len as u32,
         };

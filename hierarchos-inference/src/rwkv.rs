@@ -2,7 +2,7 @@ use std::{path::Path, sync::Arc};
 
 use crate::{
     error::{Error, Result},
-    math::{finite_clamp_vec, group_norm, layer_norm, sigmoid, softplus, Linear, Matrix},
+    math::{exp32, finite_clamp_vec, group_norm, layer_norm, sigmoid, softplus, Linear, Matrix},
     weights::WeightLoader,
 };
 
@@ -252,7 +252,56 @@ impl RwkvCell {
         state: &RwkvState,
         deepembed: Option<&[f32]>,
     ) -> (Vec<f32>, RwkvState) {
+        self.step_traced(x, state, deepembed, None)
+    }
+
+    // Only the real manager candidate receives this trace, before ACT selection.
+    pub(crate) fn step_traced(
+        &self,
+        x: &[f32],
+        state: &RwkvState,
+        deepembed: Option<&[f32]>,
+        mut trace: Option<&mut crate::model::StageTrace>,
+    ) -> (Vec<f32>, RwkvState) {
         debug_assert_eq!(x.len(), self.width);
+        if let Some(t) = trace.as_deref_mut() {
+            if let Ok(packed) = state.to_explicit_output_packed(self.width, self.head_size) {
+                t.record("h0.state", &packed);
+            }
+            t.record("h0.prev_tm", &state.prev_tm);
+            t.record("h0.prev_cm", &state.prev_cm);
+            t.record("h0.matrix", &state.matrix);
+            t.record("h0.ln1_weight", &self.ln1_weight);
+            t.record("h0.ln1_bias", &self.ln1_bias);
+            t.record("h0.ln2_weight", &self.ln2_weight);
+            t.record("h0.ln2_bias", &self.ln2_bias);
+            t.record("h0.ln_x_weight", &self.ln_x_weight);
+            t.record("h0.ln_x_bias", &self.ln_x_bias);
+            t.record("h0.x_r", &self.x_r);
+            t.record("h0.x_w", &self.x_w);
+            t.record("h0.x_k", &self.x_k);
+            t.record("h0.x_v", &self.x_v);
+            t.record("h0.x_a", &self.x_a);
+            t.record("h0.x_g", &self.x_g);
+            t.record("h0.x_k_cm", &self.x_k_cm);
+            t.record("h0.k_k", &self.k_k);
+            t.record("h0.k_a", &self.k_a);
+            t.record("h0.r_k", &self.r_k);
+            t.record("h0.a0", &self.a0);
+            t.record("h0.w0", &self.w0);
+            t.record("h0.a1", &self.a1.data);
+            t.record("h0.a2", &self.a2.data);
+            t.record("h0.g1", &self.g1.data);
+            t.record("h0.g2", &self.g2.data);
+            t.record("h0.w1", &self.w1.data);
+            t.record("h0.w2", &self.w2.data);
+            t.record("h0.key", &self.key.weight.data);
+            t.record("h0.value", &self.value.weight.data);
+            t.record("h0.receptance", &self.receptance.weight.data);
+            t.record("h0.output_proj", &self.output_proj.weight.data);
+            t.record("h0.key_cm", &self.key_cm.weight.data);
+            t.record("h0.value_cm", &self.value_cm.weight.data);
+        }
         let residual_tm = x;
         let x_norm = layer_norm(x, Some(&self.ln1_weight), Some(&self.ln1_bias), 1e-5);
 
@@ -286,6 +335,26 @@ impl RwkvCell {
             .map(|i| -softplus(-(self.w0[i] + w_delta[i])) - 0.5)
             .collect();
 
+        if let Some(t) = trace.as_deref_mut() {
+            t.record("h0.x_norm", &x_norm);
+            t.record("h0.xr", &xr);
+            t.record("h0.xw", &xw);
+            t.record("h0.xk", &xk);
+            t.record("h0.xv", &xv);
+            t.record("h0.xa", &xa);
+            t.record("h0.xg", &xg);
+            t.record("h0.r", &r);
+            t.record("h0.k", &k);
+            t.record("h0.v", &v);
+            t.record("h0.a_hidden", &a_hidden);
+            t.record("h0.a_delta", &a_delta);
+            t.record("h0.a", &a);
+            t.record("h0.g_sigmoid", &g_sigmoid);
+            t.record("h0.g", &g);
+            t.record("h0.w_tanh", &w_tanh);
+            t.record("h0.w_delta", &w_delta);
+            t.record("h0.w", &w);
+        }
         let mut kk = vec![0.0f32; self.width];
         for h in 0..self.heads {
             let start = h * self.head_size;
@@ -331,7 +400,7 @@ impl RwkvCell {
                     } else {
                         w[c0 + col]
                     };
-                    let decay = (-bounded_w.exp()).exp();
+                    let decay = exp32(-exp32(bounded_w));
                     let b = kk[c0 + col] * a[c0 + col];
                     matrix[idx] = matrix[idx] * decay + sa[row] * b + v[c0 + row] * k[c0 + col];
                 }
@@ -347,6 +416,11 @@ impl RwkvCell {
             }
         }
 
+        if let Some(t) = trace.as_deref_mut() {
+            t.record("h0.kk", &kk);
+            t.record("h0.matrix", &matrix);
+            t.record("h0.tmix_raw", &tmix_raw);
+        }
         let mut tmix = group_norm(
             &tmix_raw,
             self.heads,
@@ -380,6 +454,14 @@ impl RwkvCell {
         if self.channel_mix_key_clamp > 0.0 {
             finite_clamp_vec(&mut cm_key, self.channel_mix_key_clamp);
         }
+        if let Some(t) = trace.as_deref_mut() {
+            t.record("h0.tmix", &tmix);
+            t.record("h0.tmix_projected", &tmix_projected);
+            t.record("h0.mixed", &mixed);
+            t.record("h0.x_norm2", &x_norm2);
+            t.record("h0.xk_cm", &xk_cm);
+            t.record("h0.cm_key", &cm_key);
+        }
         let mut ffn: Vec<f32> = cm_key
             .into_iter()
             .map(|value| value.max(0.0).powi(2))
@@ -409,6 +491,11 @@ impl RwkvCell {
             output.push(mixed[i] + cm_projected[i]);
         }
 
+        if let Some(t) = trace.as_deref_mut() {
+            t.record("h0.ffn", &ffn);
+            t.record("h0.cm_projected", &cm_projected);
+            t.record("h0.output", &output);
+        }
         let mut new_state = RwkvState {
             prev_tm: x_norm,
             prev_cm: x_norm2,

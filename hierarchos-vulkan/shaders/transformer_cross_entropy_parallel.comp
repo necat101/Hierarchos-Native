@@ -1,0 +1,251 @@
+#version 450
+
+#ifndef HIERARCHOS_LOG_SOFTMAX_GRAD
+#define HIERARCHOS_LOG_SOFTMAX_GRAD 0
+#endif
+// Number of interleaved accumulator lanes in the materialized log-softmax
+// reduction, matching transformer_cross_entropy.comp.  The lane count is a
+// property of the host oracle's ATen vector width (8 on AVX2, 16 on AVX-512)
+// and is compiled in per artifact exactly as it is for the sequential module.
+#ifndef HIERARCHOS_LOG_SOFTMAX_LANES
+#define HIERARCHOS_LOG_SOFTMAX_LANES 8
+#endif
+#ifndef HIERARCHOS_CE_WORKGROUP
+#define HIERARCHOS_CE_WORKGROUP 64
+#endif
+#ifndef HIERARCHOS_CE_TILE
+#define HIERARCHOS_CE_TILE 1024
+#endif
+
+#if HIERARCHOS_LOG_SOFTMAX_GRAD
+#extension GL_GOOGLE_include_directive : require
+#include "fp32_fma_exact.glsl"
+#include "fp32_sqrt_recip.glsl"
+#include "fp32_sleef_exp.glsl"
+#endif
+
+// Workgroup-parallel cross-entropy for large vocabularies.
+//
+// The sequential modules (transformer_cross_entropy.comp) launch one
+// single-thread workgroup per row and walk the vocabulary in serial passes.
+// At SmolLM2 geometry (36 rows x 49152 logits) the measured cost is dominated
+// by that serial per-row work, not by arithmetic volume.  This module keeps
+// every arithmetic association exactly as the sequential module defines it and
+// distributes only the independent work across a workgroup:
+//
+//  * the maximum over finite logits is order independent; the workgroup
+//    reduction keeps the sequential tie rule (first index among equal maxima)
+//    so the selected bits are identical, including repeated maxima and signed
+//    zero ties;
+//  * the sequential `exp` normalizer sum is evaluated by the whole workgroup
+//    in bounded shared-memory tiles, then accumulated strictly in ascending
+//    vocabulary order by one thread: the addition chain is unchanged and only
+//    the transcendental evaluations are distributed;
+//  * the materialized log-softmax lanes (HIERARCHOS_LOG_SOFTMAX_LANES strided
+//    accumulator lanes) are independent chains.  One thread per lane
+//    accumulates the same terms in the same ascending order, and lane 0 folds
+//    the lane totals sequentially exactly as the sequential module does;
+//  * the final per-element log-probability/adjoint pass is elementwise
+//    independent and runs across the whole workgroup.
+//
+// Every stored value is a 32-bit float; no operation is reassociated and the
+// `precise` staging of the sequential module is preserved.  The frozen
+// numerical contract (loss bits and complete gradient tensors) is checked
+// against the sequential kernel on the host and on the physical device.
+
+layout(local_size_x = HIERARCHOS_CE_WORKGROUP, local_size_y = 1, local_size_z = 1) in;
+
+layout(set = 0, binding = 0, std430) readonly buffer LogitBuffer { float logits[]; };
+layout(set = 0, binding = 1, std430) readonly buffer TargetBuffer { uint targets[]; };
+layout(set = 0, binding = 2, std430) readonly buffer LossWeightBuffer { float loss_weights[]; };
+layout(set = 0, binding = 3, std430) writeonly buffer GradBuffer { float grad_logits[]; };
+layout(set = 0, binding = 4, std430) writeonly buffer LossBuffer { float row_loss[]; };
+
+layout(push_constant) uniform Push {
+    uint rows;
+    uint vocab_size;
+} pc;
+
+const uint CE_WORKGROUP = uint(HIERARCHOS_CE_WORKGROUP);
+const uint CE_LANES = uint(HIERARCHOS_LOG_SOFTMAX_LANES);
+
+shared float ce_scalar[HIERARCHOS_CE_TILE];
+#if HIERARCHOS_LOG_SOFTMAX_GRAD
+shared float ce_sleef[HIERARCHOS_CE_TILE];
+shared float ce_lane[HIERARCHOS_LOG_SOFTMAX_LANES];
+#endif
+shared float ce_max_value[HIERARCHOS_CE_WORKGROUP];
+shared uint ce_max_index[HIERARCHOS_CE_WORKGROUP];
+shared float ce_max_logit;
+shared float ce_weight_sum;
+shared float ce_scale;
+shared float ce_normalizer;
+
+bool ce_valid_target(uint target, uint vocab, float weight) {
+    return target != 0xffffffffu && target < vocab && weight > 0.0;
+}
+
+void main() {
+    uint row = gl_WorkGroupID.x;
+    if (row >= pc.rows) {
+        return;
+    }
+    uint tid = gl_LocalInvocationID.x;
+    uint vocab = pc.vocab_size;
+    uint base = row * vocab;
+    uint target = targets[row];
+    float row_weight = loss_weights[row];
+
+    if (!ce_valid_target(target, vocab, row_weight)) {
+        for (uint v = tid; v < vocab; v += CE_WORKGROUP) {
+            grad_logits[base + v] = 0.0;
+        }
+        if (tid == 0u) {
+            row_loss[row] = 0.0;
+        }
+        return;
+    }
+
+    // The authoritative weighted-objective denominator is computed on the
+    // device in the same ascending row order as the sequential module.
+    if (tid == 0u) {
+        precise float weight_sum = 0.0;
+        for (uint r = 0; r < pc.rows; ++r) {
+            uint candidate_target = targets[r];
+            float candidate_weight = loss_weights[r];
+            if (ce_valid_target(candidate_target, vocab, candidate_weight)) {
+                weight_sum += candidate_weight;
+            }
+        }
+        ce_weight_sum = weight_sum;
+        if (weight_sum > 0.0) {
+#if HIERARCHOS_LOG_SOFTMAX_GRAD
+            precise float gradient_scale = fp32_div(row_weight, weight_sum);
+#else
+            float gradient_scale = row_weight / weight_sum;
+#endif
+            ce_scale = gradient_scale;
+        }
+    }
+
+    // Parallel maximum over each thread's strided slice.  The first element a
+    // thread sees initializes its candidate unconditionally, mirroring the
+    // sequential `max_logit = logits[base]` seed followed by strict `>`.
+    float local_value = 0.0;
+    uint local_index = 0xffffffffu;
+    for (uint v = tid; v < vocab; v += CE_WORKGROUP) {
+        float value = logits[base + v];
+        if (local_index == 0xffffffffu || value > local_value) {
+            local_value = value;
+            local_index = v;
+        }
+    }
+    ce_max_value[tid] = local_value;
+    ce_max_index[tid] = local_index;
+    barrier();
+    if (tid == 0u) {
+        float best_value = ce_max_value[0];
+        uint best_index = ce_max_index[0];
+        for (uint t = 1u; t < CE_WORKGROUP; ++t) {
+            float value = ce_max_value[t];
+            uint index = ce_max_index[t];
+            if (index != 0xffffffffu
+                && (best_index == 0xffffffffu
+                    || value > best_value
+                    || (!(value > best_value) && !(best_value > value)
+                        && index < best_index))) {
+                best_value = value;
+                best_index = index;
+            }
+        }
+        ce_max_logit = best_value;
+    }
+    barrier();
+    if (!(ce_weight_sum > 0.0)) {
+        for (uint v = tid; v < vocab; v += CE_WORKGROUP) {
+            grad_logits[base + v] = 0.0;
+        }
+        if (tid == 0u) {
+            row_loss[row] = 0.0;
+        }
+        return;
+    }
+    float max_logit = ce_max_logit;
+
+    // The scalar normalizer sum keeps the sequential addition order.  The
+    // transcendental values are computed in parallel per tile and drained in
+    // ascending vocabulary order by one thread; the addition chain is the same
+    // `exp_sum += exp(shifted)` sequence as the sequential module.
+    float scalar_sum = 0.0;
+#if HIERARCHOS_LOG_SOFTMAX_GRAD
+    precise float lane_sum = 0.0;
+#endif
+    for (uint t0 = 0u; t0 < vocab; t0 += uint(HIERARCHOS_CE_TILE)) {
+        uint tile_len = min(uint(HIERARCHOS_CE_TILE), vocab - t0);
+        for (uint k = tid; k < tile_len; k += CE_WORKGROUP) {
+            uint v = t0 + k;
+            precise float shifted = logits[base + v] - max_logit;
+            ce_scalar[k] = exp(shifted);
+#if HIERARCHOS_LOG_SOFTMAX_GRAD
+            ce_sleef[k] = sleef_expf_u10(shifted);
+#endif
+        }
+        barrier();
+        if (tid == CE_WORKGROUP - 1u) {
+            for (uint k = 0u; k < tile_len; ++k) {
+                scalar_sum += ce_scalar[k];
+            }
+        }
+#if HIERARCHOS_LOG_SOFTMAX_GRAD
+        if (tid < CE_LANES) {
+            for (uint k = tid; k < tile_len; k += CE_LANES) {
+                lane_sum += ce_sleef[k];
+            }
+        }
+#endif
+        barrier();
+    }
+
+#if HIERARCHOS_LOG_SOFTMAX_GRAD
+    // The lane chains are folded sequentially into lane 0, exactly as the
+    // sequential module's `torch_sum = lane_sum[0]; torch_sum += ...` fold.
+    if (tid < CE_LANES) {
+        ce_lane[tid] = lane_sum;
+    }
+    barrier();
+    if (tid == 0u) {
+        precise float torch_sum = ce_lane[0];
+        for (uint lane = 1u; lane < CE_LANES; ++lane) {
+            torch_sum += ce_lane[lane];
+        }
+        precise float torch_log_sum = sleef_logf_u10_positive(torch_sum);
+        ce_normalizer = torch_log_sum;
+    }
+    barrier();
+    precise float torch_log_sum = ce_normalizer;
+    precise float gradient_scale = ce_scale;
+    for (uint v = tid; v < vocab; v += CE_WORKGROUP) {
+        precise float shifted = logits[base + v] - max_logit;
+        precise float log_probability = shifted - torch_log_sum;
+        float probability = sleef_expf_u10(log_probability);
+        precise float probability_gradient = probability * gradient_scale;
+        grad_logits[base + v] = probability_gradient + (v == target ? -gradient_scale : 0.0);
+    }
+#else
+    if (tid == CE_WORKGROUP - 1u) {
+        float inv_sum = 1.0 / scalar_sum;
+        ce_normalizer = inv_sum;
+    }
+    barrier();
+    float inv_sum = ce_normalizer;
+    float gradient_scale = ce_scale;
+    for (uint v = tid; v < vocab; v += CE_WORKGROUP) {
+        float probability = exp(logits[base + v] - max_logit) * inv_sum;
+        grad_logits[base + v] = (probability - (v == target ? 1.0 : 0.0)) * gradient_scale;
+    }
+#endif
+
+    if (tid == CE_WORKGROUP - 1u) {
+        row_loss[row] = (log(scalar_sum) + max_logit - logits[base + target]) * ce_scale;
+    }
+}

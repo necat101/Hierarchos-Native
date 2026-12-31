@@ -269,7 +269,7 @@ groupings, ten row-packed geometries, 20 four-channel parity cases and 140/140
 bitwise query-pass tensor comparisons, with every
 receipt carrying its own source and SPIR-V hashes and its own `reproduce.sh`. The
 WMMA record — seeds, configurations, 37 gates per receipt, raw paired timings,
-corrected 95 % confidence intervals — is `validation/phase_lxxxviii_c1_promotion/`.
+corrected 95 % confidence intervals — is the separate qualification evidence bundle (not part of this source tree).
 Exact commands, log excerpts and blocked items are in `CLEAN_MACHINE_TEST.md`.
 
 No independent clean Windows installation, second physical CPU/GPU, physical

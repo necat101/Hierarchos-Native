@@ -1,0 +1,74 @@
+#version 450
+#extension GL_GOOGLE_include_directive : require
+#include "fp32_fma_exact.glsl"
+#include "fp32_sqrt_recip.glsl"
+#include "fp32_sleef_exp.glsl"
+
+// Projected AVX2, ungrouped normalized top-two softmax. GPT-OSS applies
+// softmax after selection. Qwen applies softmax first and renormalizes
+// the selected probabilities by division. Keep both roundings.
+layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
+
+layout(set = 0, binding = 0, std430) readonly buffer LogitsBuffer { float logits[]; };
+layout(set = 0, binding = 1, std430) readonly buffer CorrectionBiasBuffer { float correction_bias[]; };
+layout(set = 0, binding = 2, std430) writeonly buffer WeightsBuffer { float weights[]; };
+
+layout(push_constant) uniform Push {
+    uint rows;
+    uint experts;
+    uint top_k;
+    uint normalize_top_k;
+    uint score_function;
+    uint group_count;
+    uint topk_group;
+    float routed_scaling_factor;
+    uint expert_capacity;
+    uint capacity_group_size;
+    float router_logit_softcapping;
+} pc;
+
+bool softmax_topk_selected(uint row, uint expert) {
+    float value = logits[row * pc.experts + expert];
+    uint rank = 0;
+    for (uint other = 0; other < pc.experts; ++other) {
+        float other_value = logits[row * pc.experts + other];
+        if (other_value > value || (other_value == value && other < expert)) {
+            ++rank;
+        }
+    }
+    return rank < pc.top_k;
+}
+
+
+void main() {
+    uint row = gl_GlobalInvocationID.x;
+    if (row >= pc.rows) return;
+    uint base = row * pc.experts;
+    float peak = logits[base];
+    for (uint i=1u; i<pc.experts; ++i) peak = max(peak,logits[base+i]);
+    precise float total = 0.0;
+    for (uint i=0u; i<pc.experts; ++i) {
+#ifdef SELECT_FIRST
+        if (!softmax_topk_selected(row,i)) continue;
+#endif
+        total += sleef_expf_u10(logits[base+i]-peak);
+    }
+    precise float inv = fp32_div(1.0,total);
+#ifndef SELECT_FIRST
+    precise float selected = 0.0;
+    for (uint i=0u; i<pc.experts; ++i) {
+        if (softmax_topk_selected(row,i))
+            selected += sleef_expf_u10(logits[base+i]-peak)*inv;
+    }
+#endif
+    for (uint i=0u; i<pc.experts; ++i) {
+        precise float value = 0.0;
+        if (softmax_topk_selected(row,i)) {
+            value = sleef_expf_u10(logits[base+i]-peak)*inv;
+#ifndef SELECT_FIRST
+            value = fp32_div(value,selected);
+#endif
+        }
+        weights[base+i] = value * pc.routed_scaling_factor;
+    }
+}

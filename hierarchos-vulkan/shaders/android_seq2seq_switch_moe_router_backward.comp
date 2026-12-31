@@ -1,0 +1,73 @@
+#version 450
+#extension GL_GOOGLE_include_directive : require
+#include "fp32_fma_exact.glsl"
+#include "fp32_sqrt_recip.glsl"
+#include "fp32_sleef_exp.glsl"
+
+// Android shared seq2seq Switch Transformers top-1 router backward.
+//
+// The reference softmax saves probabilities computed as SLEEF u10 exp of the
+// row-max-subtracted logits, sequentially summed, then multiplied by the
+// rounded reciprocal.  PyTorch's softmax backward then computes
+//   dot = sum_e prob[e] * grad_prob[e]   (materialized products, sequential)
+//   grad_logit[e] = prob[e] * (grad_prob[e] - dot)
+// with grad_prob[e] nonzero only at the selected expert (where it is the
+// scaling factor times the dense routing-weight gradient).  The generic
+// `transformer_moe_router_backward` module keeps driver exp/division and its
+// existing formula for every other MoE family.
+layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
+
+layout(set = 0, binding = 0, std430) readonly buffer RoutingWeightsBuffer { float routing_weights[]; };
+layout(set = 0, binding = 1, std430) readonly buffer GradWeightsBuffer { float grad_weights[]; };
+layout(set = 0, binding = 2, std430) readonly buffer RouterLogitsBuffer { float router_logits[]; };
+layout(set = 0, binding = 3, std430) writeonly buffer GradLogitsBuffer { float grad_logits[]; };
+
+layout(push_constant) uniform Push {
+    uint rows;
+    uint experts;
+    uint normalize_top_k;
+    uint score_function;
+    float routed_scaling_factor;
+    float router_logit_softcapping;
+} pc;
+
+#define SWITCH_LOGITS router_logits
+#include "android_switch_softmax.glsl"
+
+float router_grad_probability(uint base, uint expert) {
+    if (routing_weights[base + expert] == 0.0) {
+        return 0.0;
+    }
+    precise float grad_probability = pc.routed_scaling_factor * grad_weights[base + expert];
+    return grad_probability;
+}
+
+void main() {
+    uint row = gl_GlobalInvocationID.x;
+    if (row >= pc.rows) {
+        return;
+    }
+    uint base = row * pc.experts;
+
+    float max_logit = -3.402823466e+38;
+    for (uint expert = 0u; expert < pc.experts; ++expert) {
+        max_logit = max(max_logit, router_logits[base + expert]);
+    }
+    precise float reciprocal = switch_reciprocal(base, max_logit);
+
+    precise float dot = 0.0;
+    for (uint expert = 0u; expert < pc.experts; ++expert) {
+        precise float probability = switch_probability(base + expert, max_logit, reciprocal);
+        precise float grad_probability = router_grad_probability(base, expert);
+        precise float product = probability * grad_probability;
+        precise float sum = dot + product;
+        dot = sum;
+    }
+    for (uint expert = 0u; expert < pc.experts; ++expert) {
+        precise float probability = switch_probability(base + expert, max_logit, reciprocal);
+        precise float grad_probability = router_grad_probability(base, expert);
+        precise float difference = grad_probability - dot;
+        precise float gradient = probability * difference;
+        grad_logits[base + expert] = gradient;
+    }
+}

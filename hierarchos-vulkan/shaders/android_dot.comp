@@ -1,0 +1,24 @@
+#version 450
+#extension GL_GOOGLE_include_directive : require
+#include "android_fp32.glsl"
+// Experimental Adreno FP32 counterpart of hierarchos_inference::math::dot.
+// The driver can split GLSL fma. Keep the full product in two uint limbs
+// with its leading bit at 62, align the addend, then round once.
+layout(local_size_x=64) in;
+layout(binding=0,std430) readonly buffer X { float x[]; };
+layout(binding=1,std430) readonly buffer W { float w[]; };
+layout(binding=2,std430) writeonly buffer Y { float y[]; };
+layout(push_constant) uniform Params { uint rows; uint width; uint outputs; } pc;
+
+void main() {
+    uint row=gl_GlobalInvocationID.y, col=gl_GlobalInvocationID.x;
+    if (row>=pc.rows || col>=pc.outputs) return;
+    uint a=row*pc.width, b0=col*pc.width, i=0u;
+    precise vec4 lanes=vec4(0.0);
+    for (;i+4u<=pc.width;i+=4u) {
+        for (uint j=0u;j<4u;++j) lanes[j]=madd(w[b0+i+j],x[a+i+j],lanes[j]);
+    }
+    precise float s=(lanes.x+lanes.y)+(lanes.z+lanes.w);
+    for (;i<pc.width;++i) s=madd(w[b0+i],x[a+i],s);
+    y[row*pc.outputs+col]=s;
+}

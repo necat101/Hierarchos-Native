@@ -1,0 +1,56 @@
+#version 450
+
+// MiniMax-M3 Lightning Indexer block selection: pass 2 of the portable
+// selector. Each invocation emits the visibility of one key for one
+// (batch, index-head, query) row from the block scores pass 1 produced.
+//
+// The ranking rule is the single-pass rule: a block outranks another when its
+// score is larger, or when the scores are equal and its index is smaller. The
+// selected set is `min(topk_blocks, num_blocks)` blocks. Keys that the causal
+// rule does not rank stay hidden, exactly as before.
+layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
+
+layout(set = 0, binding = 0, std430) readonly buffer BlockScoreBuffer { float block_scores[]; };
+layout(set = 0, binding = 1, std430) writeonly buffer SparseMaskBuffer { float sparse_mask[]; };
+
+layout(push_constant) uniform Push {
+    uint batch_size;
+    uint query_seq_len;
+    uint key_value_seq_len;
+    uint num_heads;
+    uint block_size;
+    uint topk_blocks;
+    uint local_blocks;
+    uint query_position_offset;
+    uint causal;
+} pc;
+
+void main() {
+    uint key = gl_GlobalInvocationID.x;
+    uint query = gl_GlobalInvocationID.y;
+    uint batch_head = gl_GlobalInvocationID.z;
+    if (batch_head >= pc.batch_size * pc.num_heads || query >= pc.query_seq_len || key >= pc.key_value_seq_len) {
+        return;
+    }
+    uint output_index = ((batch_head * pc.query_seq_len + query) * pc.key_value_seq_len) + key;
+    if (pc.causal != 0u && key > pc.query_position_offset + query) {
+        sparse_mask[output_index] = 0.0;
+        return;
+    }
+    uint block = key / pc.block_size;
+    uint num_blocks = (pc.key_value_seq_len + pc.block_size - 1u) / pc.block_size;
+    uint selected = min(pc.topk_blocks, num_blocks);
+    uint block_row = (batch_head * pc.query_seq_len + query) * num_blocks;
+    float score = block_scores[block_row + block];
+    uint rank = 0u;
+    for (uint other = 0u; other < num_blocks; ++other) {
+        if (other == block) {
+            continue;
+        }
+        float other_score = block_scores[block_row + other];
+        if (other_score > score || (other_score == score && other < block)) {
+            rank += 1u;
+        }
+    }
+    sparse_mask[output_index] = rank < selected ? 1.0 : 0.0;
+}

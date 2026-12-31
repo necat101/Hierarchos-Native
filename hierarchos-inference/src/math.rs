@@ -98,12 +98,75 @@ pub(crate) fn dot(a: &[f32], b: &[f32]) -> f32 {
     sum
 }
 
+/// Deterministic `exp` for the coherent-v9 CPU path.
+///
+/// Platform libms (glibc, bionic, musl) disagree by one ULP on real activation
+/// inputs, which is enough to break an FP32 parity contract whose tolerance is
+/// smaller than the ULP of the logits. The `deterministic-math` feature pins
+/// the shared pure-Rust `libm` implementation so the same source produces the
+/// same bits on x86-64 and arm64. Desktop builds keep the platform libm by
+/// default, so existing desktop qualification output does not change.
+#[inline]
+pub fn exp32(x: f32) -> f32 {
+    #[cfg(feature = "deterministic-math")]
+    {
+        libm::expf(x)
+    }
+    #[cfg(not(feature = "deterministic-math"))]
+    {
+        x.exp()
+    }
+}
+
+#[inline]
+pub fn tanh32(x: f32) -> f32 {
+    #[cfg(feature = "deterministic-math")]
+    {
+        libm::tanhf(x)
+    }
+    #[cfg(not(feature = "deterministic-math"))]
+    {
+        x.tanh()
+    }
+}
+
+#[inline]
+pub fn ln_1p32(x: f32) -> f32 {
+    #[cfg(feature = "deterministic-math")]
+    {
+        libm::log1pf(x)
+    }
+    #[cfg(not(feature = "deterministic-math"))]
+    {
+        x.ln_1p()
+    }
+}
+
+#[inline]
+pub fn powf32(x: f32, y: f32) -> f32 {
+    #[cfg(feature = "deterministic-math")]
+    {
+        libm::powf(x, y)
+    }
+    #[cfg(not(feature = "deterministic-math"))]
+    {
+        x.powf(y)
+    }
+}
+
+/// Name of the transcendental policy compiled into this build.
+pub const TRANSCENDENTAL_POLICY: &str = if cfg!(feature = "deterministic-math") {
+    "libm-deterministic"
+} else {
+    "platform-libm"
+};
+
 #[inline]
 pub(crate) fn sigmoid(x: f32) -> f32 {
     if x >= 0.0 {
-        1.0 / (1.0 + (-x).exp())
+        1.0 / (1.0 + exp32(-x))
     } else {
-        let e = x.exp();
+        let e = exp32(x);
         e / (1.0 + e)
     }
 }
@@ -113,9 +176,9 @@ pub(crate) fn softplus(x: f32) -> f32 {
     if x > 20.0 {
         x
     } else if x < -20.0 {
-        x.exp()
+        exp32(x)
     } else {
-        x.exp().ln_1p()
+        ln_1p32(exp32(x))
     }
 }
 

@@ -32,6 +32,43 @@
       "target_env": "vulkan1.0"
     },
     {
+      "artifact": "android_adamw_cpu_single_tensor.spv",
+      "source": "android_adamw_cpu_single_tensor.comp",
+      "compiler": "glslangValidator",
+      "compiler_version": "16.6.0",
+      "flags": [
+        "-V",
+        "-S",
+        "comp"
+      ],
+      "target_env": "vulkan1.0"
+    },
+    {
+      "artifact": "adamw_cpu_single_tensor_offset.spv",
+      "source": "adamw_cpu_single_tensor_offset.comp",
+      "compiler": "glslangValidator",
+      "compiler_version": "15.3.0",
+      "flags": [
+        "-V",
+        "-S",
+        "comp"
+      ],
+      "target_env": "vulkan1.0"
+    },
+    {
+      "artifact": "adamw_cpu_single_tensor_offset_avx2.spv",
+      "source": "adamw_cpu_single_tensor_offset.comp",
+      "compiler": "glslangValidator",
+      "compiler_version": "16.6.0",
+      "flags": [
+        "-V",
+        "-S",
+        "comp",
+        "-DHIERARCHOS_CPU_ADAMW_ROUNDED_SQRT=1"
+      ],
+      "target_env": "vulkan1.0"
+    },
+    {
       "artifact": "adamw_fp16_mirror.spv",
       "source": "adamw_fp16_mirror.comp",
       "compiler": "glslc",
@@ -77,6 +114,18 @@
       "compiler": "glslc",
       "compiler_version": "2023.8",
       "flags": [],
+      "target_env": "vulkan1.0"
+    },
+    {
+      "artifact": "android_cross_entropy_avx2.spv",
+      "source": "android_cross_entropy_avx2.comp",
+      "compiler": "glslangValidator",
+      "compiler_version": "15.3.0",
+      "flags": [
+        "-V",
+        "-S",
+        "comp"
+      ],
       "target_env": "vulkan1.0"
     },
     {
@@ -814,6 +863,14 @@
       "target_env": "vulkan1.0"
     },
     {
+      "artifact": "gradient_accumulate_range.spv",
+      "source": "gradient_accumulate_range.comp",
+      "compiler": "glslc",
+      "compiler_version": "2023.8",
+      "flags": [],
+      "target_env": "vulkan1.0"
+    },
+    {
       "artifact": "gradient_accumulate4.spv",
       "source": "gradient_accumulate4.comp",
       "compiler": "glslc",
@@ -918,10 +975,249 @@
       "target_env": "vulkan1.0"
     },
     {
+      "artifact": "image_text_adamw_avx512_amd_rdna3.spv",
+      "source": "image_text_adamw_avx512_amd_rdna3.comp",
+      "compiler": "glslangValidator",
+      "compiler_version": "15.3.0",
+      "flags": [
+        "-V",
+        "-S",
+        "comp",
+        "--target-env",
+        "vulkan1.1",
+        "-Ishaders"
+      ],
+      "target_env": "vulkan1.1"
+    },
+    {
+      "artifact": "image_text_attention_backward_avx512_amd_rdna3.spv",
+      "source": "image_text_attention_backward_avx512_amd_rdna3.comp",
+      "compiler": "glslangValidator",
+      "compiler_version": "15.3.0",
+      "flags": [
+        "-V",
+        "-S",
+        "comp"
+      ],
+      "target_env": "vulkan1.0"
+    },
+    {
       "artifact": "image_text_attention_cpu_avx2.spv",
       "source": "image_text_attention_cpu_avx2.comp",
       "compiler": "glslangValidator",
       "compiler_version": "16.6.0",
+      "flags": [
+        "-V",
+        "-S",
+        "comp"
+      ],
+      "target_env": "vulkan1.0"
+    },
+    {
+      "artifact": "image_text_attention_forward_avx512_amd_rdna3.spv",
+      "source": "image_text_attention_forward_avx512_amd_rdna3.comp",
+      "compiler": "glslangValidator",
+      "compiler_version": "15.3.0",
+      "flags": [
+        "-V",
+        "-S",
+        "comp"
+      ],
+      "target_env": "vulkan1.0"
+    },
+    {
+      "artifact": "image_text_bias_grad_avx512_amd_rdna3.spv",
+      "source": "image_text_bias_grad_avx512_amd_rdna3.comp",
+      "compiler": "glslangValidator",
+      "compiler_version": "15.3.0",
+      "flags": [
+        "-V",
+        "-S",
+        "comp"
+      ],
+      "target_env": "vulkan1.0"
+    },
+    {
+      "artifact": "image_text_clip_backward_avx512_amd_rdna3.spv",
+      "source": "image_text_clip_backward_avx512_amd_rdna3.comp",
+      "compiler": "glslangValidator",
+      "compiler_version": "15.3.0",
+      "flags": [
+        "-V",
+        "-S",
+        "comp",
+        "-DRDNA3_EAGER_BACKWARD=1"
+      ],
+      "target_env": "vulkan1.0"
+    },
+    {
+      "artifact": "image_text_cross_entropy_avx512_amd_rdna3.spv",
+      "source": "image_text_cross_entropy_avx512_amd_rdna3.comp",
+      "compiler": "glslangValidator",
+      "compiler_version": "15.3.0",
+      "flags": [
+        "-V",
+        "-S",
+        "comp",
+        "-DHIERARCHOS_LOG_SOFTMAX_GRAD=1",
+        "-DHIERARCHOS_LOG_SOFTMAX_LANES=16"
+      ],
+      "target_env": "vulkan1.0"
+    },
+    {
+      "artifact": "image_text_eager_avx512_amd_rdna3.spv",
+      "source": "image_text_eager_avx512_amd_rdna3.comp",
+      "compiler": "glslangValidator",
+      "compiler_version": "15.3.0",
+      "flags": [
+        "-V",
+        "-S",
+        "comp"
+      ],
+      "target_env": "vulkan1.0"
+    },
+    {
+      "artifact": "image_text_eager_backward_avx512_amd_rdna3.spv",
+      "source": "image_text_eager_avx512_amd_rdna3.comp",
+      "compiler": "glslangValidator",
+      "compiler_version": "15.3.0",
+      "flags": [
+        "-V",
+        "-S",
+        "comp",
+        "-DRDNA3_EAGER_BACKWARD"
+      ],
+      "target_env": "vulkan1.0"
+    },
+    {
+      "artifact": "image_text_gelu_avx512_amd_rdna3.spv",
+      "source": "image_text_gelu_avx512_amd_rdna3.comp",
+      "compiler": "glslangValidator",
+      "compiler_version": "15.3.0",
+      "flags": [
+        "-V",
+        "-S",
+        "comp"
+      ],
+      "target_env": "vulkan1.0"
+    },
+    {
+      "artifact": "image_text_gelu_backward_avx512_amd_rdna3.spv",
+      "source": "image_text_gelu_avx512_amd_rdna3.comp",
+      "compiler": "glslangValidator",
+      "compiler_version": "15.3.0",
+      "flags": [
+        "-V",
+        "-S",
+        "comp",
+        "-DRDNA3_GELU_BACKWARD"
+      ],
+      "target_env": "vulkan1.0"
+    },
+    {
+      "artifact": "image_text_gpt2_avx512_amd_rdna3.spv",
+      "source": "image_text_gpt2_avx512_amd_rdna3.comp",
+      "compiler": "glslangValidator",
+      "compiler_version": "15.3.0",
+      "flags": [
+        "-V",
+        "-S",
+        "comp"
+      ],
+      "target_env": "vulkan1.0"
+    },
+    {
+      "artifact": "image_text_gpt2_backward_avx512_amd_rdna3.spv",
+      "source": "image_text_gpt2_avx512_amd_rdna3.comp",
+      "compiler": "glslangValidator",
+      "compiler_version": "15.3.0",
+      "flags": [
+        "-V",
+        "-S",
+        "comp",
+        "-DRDNA3_GPT2_BACKWARD=1"
+      ],
+      "target_env": "vulkan1.0"
+    },
+    {
+      "artifact": "image_text_gpt2_packed8_avx512_amd_rdna3.spv",
+      "source": "image_text_gpt2_avx512_amd_rdna3.comp",
+      "compiler": "glslangValidator",
+      "compiler_version": "15.3.0",
+      "flags": [
+        "-V",
+        "-S",
+        "comp",
+        "-DRDNA3_GPT2_PACKED_FORWARD=1"
+      ],
+      "target_env": "vulkan1.0"
+    },
+    {
+      "artifact": "image_text_input_grad_avx512_amd_rdna3.spv",
+      "source": "image_text_input_grad_avx512_amd_rdna3.comp",
+      "compiler": "glslangValidator",
+      "compiler_version": "15.3.0",
+      "flags": [
+        "-V",
+        "-S",
+        "comp"
+      ],
+      "target_env": "vulkan1.0"
+    },
+    {
+      "artifact": "image_text_layer_norm_avx512_amd_rdna3.spv",
+      "source": "image_text_layer_norm_avx512_amd_rdna3.comp",
+      "compiler": "glslangValidator",
+      "compiler_version": "15.3.0",
+      "flags": [
+        "-V",
+        "-S",
+        "comp"
+      ],
+      "target_env": "vulkan1.0"
+    },
+    {
+      "artifact": "image_text_layer_norm_input_grad_avx512_amd_rdna3.spv",
+      "source": "image_text_layer_norm_backward_avx512_amd_rdna3.comp",
+      "compiler": "glslangValidator",
+      "compiler_version": "15.3.0",
+      "flags": [
+        "-V",
+        "-S",
+        "comp"
+      ],
+      "target_env": "vulkan1.0"
+    },
+    {
+      "artifact": "image_text_layer_norm_param_grad_avx512_amd_rdna3.spv",
+      "source": "image_text_layer_norm_backward_avx512_amd_rdna3.comp",
+      "compiler": "glslangValidator",
+      "compiler_version": "15.3.0",
+      "flags": [
+        "-V",
+        "-S",
+        "comp",
+        "-DRDNA3_NORM_PARAMS"
+      ],
+      "target_env": "vulkan1.0"
+    },
+    {
+      "artifact": "image_text_layer_norm_serial_avx512_amd_rdna3.spv",
+      "source": "image_text_layer_norm_serial_avx512_amd_rdna3.comp",
+      "compiler": "glslangValidator",
+      "compiler_version": "15.3.0",
+      "flags": [
+        "-V",
+        "-S",
+        "comp"
+      ],
+      "target_env": "vulkan1.0"
+    },
+    {
+      "artifact": "image_text_new_gelu_backward_avx512_amd_rdna3.spv",
+      "source": "image_text_new_gelu_backward_avx512_amd_rdna3.comp",
+      "compiler": "glslangValidator",
+      "compiler_version": "15.3.0",
       "flags": [
         "-V",
         "-S",
@@ -938,6 +1234,82 @@
         "-V",
         "-S",
         "comp"
+      ],
+      "target_env": "vulkan1.0"
+    },
+    {
+      "artifact": "image_text_new_gelu_forward_avx512_amd_rdna3.spv",
+      "source": "image_text_new_gelu_backward_avx512_amd_rdna3.comp",
+      "compiler": "glslangValidator",
+      "compiler_version": "15.3.0",
+      "flags": [
+        "-V",
+        "-S",
+        "comp",
+        "-DRDNA3_NEW_GELU_FORWARD=1"
+      ],
+      "target_env": "vulkan1.0"
+    },
+    {
+      "artifact": "image_text_pow_rms_backward_avx512_amd_rdna3.spv",
+      "source": "image_text_pow_rms_backward_avx512_amd_rdna3.comp",
+      "compiler": "glslangValidator",
+      "compiler_version": "15.3.0",
+      "flags": [
+        "-V",
+        "-S",
+        "comp"
+      ],
+      "target_env": "vulkan1.0"
+    },
+    {
+      "artifact": "image_text_pow_rms_residual_avx512_amd_rdna3.spv",
+      "source": "image_text_pow_rms_residual_avx512_amd_rdna3.comp",
+      "compiler": "glslangValidator",
+      "compiler_version": "15.3.0",
+      "flags": [
+        "-V",
+        "-S",
+        "comp"
+      ],
+      "target_env": "vulkan1.0"
+    },
+    {
+      "artifact": "image_text_rms_avx512_amd_rdna3.spv",
+      "source": "image_text_rms_avx512_amd_rdna3.comp",
+      "compiler": "glslangValidator",
+      "compiler_version": "15.3.0",
+      "flags": [
+        "-V",
+        "-S",
+        "comp"
+      ],
+      "target_env": "vulkan1.0"
+    },
+    {
+      "artifact": "image_text_rms_backward_avx512_amd_rdna3.spv",
+      "source": "image_text_rms_avx512_amd_rdna3.comp",
+      "compiler": "glslangValidator",
+      "compiler_version": "15.3.0",
+      "flags": [
+        "-V",
+        "-S",
+        "comp",
+        "-DRDNA3_RMS_BACKWARD"
+      ],
+      "target_env": "vulkan1.0"
+    },
+    {
+      "artifact": "image_text_rms_residual_avx512_amd_rdna3.spv",
+      "source": "image_text_rms_avx512_amd_rdna3.comp",
+      "compiler": "glslangValidator",
+      "compiler_version": "15.3.0",
+      "flags": [
+        "-V",
+        "-S",
+        "comp",
+        "-DRDNA3_RMS_BACKWARD",
+        "-DRDNA3_RMS_RESIDUAL"
       ],
       "target_env": "vulkan1.0"
     },
@@ -978,6 +1350,18 @@
       "target_env": "vulkan1.0"
     },
     {
+      "artifact": "image_text_rope_backward_avx512_amd_rdna3.spv",
+      "source": "image_text_rope_backward_avx512_amd_rdna3.comp",
+      "compiler": "glslangValidator",
+      "compiler_version": "15.3.0",
+      "flags": [
+        "-V",
+        "-S",
+        "comp"
+      ],
+      "target_env": "vulkan1.0"
+    },
+    {
       "artifact": "image_text_rope_cpu_avx2_backward.spv",
       "source": "transformer_rope_backward.comp",
       "compiler": "glslangValidator",
@@ -1004,6 +1388,42 @@
       "target_env": "vulkan1.0"
     },
     {
+      "artifact": "image_text_rope_forward_avx512_amd_rdna3.spv",
+      "source": "image_text_rope_forward_avx512_amd_rdna3.comp",
+      "compiler": "glslangValidator",
+      "compiler_version": "15.3.0",
+      "flags": [
+        "-V",
+        "-S",
+        "comp"
+      ],
+      "target_env": "vulkan1.0"
+    },
+    {
+      "artifact": "image_text_sdpa_avx512_amd_rdna3.spv",
+      "source": "image_text_sdpa_avx512_amd_rdna3.comp",
+      "compiler": "glslangValidator",
+      "compiler_version": "15.3.0",
+      "flags": [
+        "-V",
+        "-S",
+        "comp"
+      ],
+      "target_env": "vulkan1.0"
+    },
+    {
+      "artifact": "image_text_sdpa_backward_avx512_amd_rdna3.spv",
+      "source": "image_text_sdpa_backward_avx512_amd_rdna3.comp",
+      "compiler": "glslangValidator",
+      "compiler_version": "15.3.0",
+      "flags": [
+        "-V",
+        "-S",
+        "comp"
+      ],
+      "target_env": "vulkan1.0"
+    },
+    {
       "artifact": "image_text_sdpa_cpu_avx2.spv",
       "source": "image_text_sdpa_cpu_avx2.comp",
       "compiler": "glslangValidator",
@@ -1024,6 +1444,31 @@
         "-V",
         "-S",
         "comp"
+      ],
+      "target_env": "vulkan1.0"
+    },
+    {
+      "artifact": "image_text_silu_avx512_amd_rdna3.spv",
+      "source": "image_text_silu_avx512_amd_rdna3.comp",
+      "compiler": "glslangValidator",
+      "compiler_version": "15.3.0",
+      "flags": [
+        "-V",
+        "-S",
+        "comp"
+      ],
+      "target_env": "vulkan1.0"
+    },
+    {
+      "artifact": "image_text_silu_backward_avx512_amd_rdna3.spv",
+      "source": "image_text_silu_avx512_amd_rdna3.comp",
+      "compiler": "glslangValidator",
+      "compiler_version": "15.3.0",
+      "flags": [
+        "-V",
+        "-S",
+        "comp",
+        "-DRDNA3_SILU_BACKWARD"
       ],
       "target_env": "vulkan1.0"
     },
@@ -1558,6 +2003,31 @@
       "target_env": "vulkan1.0"
     },
     {
+      "artifact": "android_linear_bias_forward_lane2.spv",
+      "source": "android_linear_bias_forward_lane2.comp",
+      "compiler": "glslangValidator",
+      "compiler_version": "15.3.0",
+      "flags": [
+        "-V",
+        "--target-env",
+        "vulkan1.0",
+        "-Ishaders"
+      ],
+      "target_env": "vulkan1.0"
+    },
+    {
+      "artifact": "linear_bias_forward_lane4.spv",
+      "source": "linear_bias_forward_lane4.comp",
+      "compiler": "glslangValidator",
+      "compiler_version": "15.3.0",
+      "flags": [
+        "-V",
+        "-S",
+        "comp"
+      ],
+      "target_env": "vulkan1.0"
+    },
+    {
       "artifact": "linear_forward.spv",
       "source": "linear_forward.comp",
       "compiler": "glslc",
@@ -1570,6 +2040,19 @@
       "source": "linear_forward_amd_rdna3.comp",
       "compiler": "glslangValidator",
       "compiler_version": "16.5.0",
+      "flags": [
+        "-V",
+        "--target-env",
+        "vulkan1.0",
+        "-Ishaders"
+      ],
+      "target_env": "vulkan1.0"
+    },
+    {
+      "artifact": "linear_forward_blocked32x32.spv",
+      "source": "linear_forward_blocked32x32.comp",
+      "compiler": "glslangValidator",
+      "compiler_version": "16.6.0",
       "flags": [
         "-V",
         "--target-env",
@@ -1613,6 +2096,19 @@
       "target_env": "vulkan1.0"
     },
     {
+      "artifact": "android_linear_forward_lane2.spv",
+      "source": "android_linear_forward_lane2.comp",
+      "compiler": "glslangValidator",
+      "compiler_version": "15.3.0",
+      "flags": [
+        "-V",
+        "--target-env",
+        "vulkan1.0",
+        "-Ishaders"
+      ],
+      "target_env": "vulkan1.0"
+    },
+    {
       "artifact": "linear_forward_lane4.spv",
       "source": "linear_forward_lane4.comp",
       "compiler": "glslc",
@@ -1627,17 +2123,6 @@
       "compiler_version": "2023.8",
       "flags": [],
       "target_env": "vulkan1.0"
-    },
-    {
-      "artifact": "linear_input_grad_output_tile32.spv",
-      "source": "linear_input_grad_output_tile32.comp",
-      "compiler": "glslc",
-      "compiler_version": "2023.8",
-      "flags": [
-        "--target-env=vulkan1.1",
-        "-O"
-      ],
-      "target_env": "vulkan1.1"
     },
     {
       "artifact": "linear_input_grad_block8.spv",
@@ -1736,6 +2221,17 @@
       "compiler_version": "2023.8",
       "flags": [],
       "target_env": "vulkan1.0"
+    },
+    {
+      "artifact": "linear_input_grad_output_tile32.spv",
+      "source": "linear_input_grad_output_tile32.comp",
+      "compiler": "glslc",
+      "compiler_version": "2023.8",
+      "flags": [
+        "--target-env=vulkan1.1",
+        "-O"
+      ],
+      "target_env": "vulkan1.1"
     },
     {
       "artifact": "linear_input_grad_streamed.spv",
@@ -2087,6 +2583,30 @@
       "compiler": "glslc",
       "compiler_version": "2023.8",
       "flags": [],
+      "target_env": "vulkan1.0"
+    },
+    {
+      "artifact": "rdna3_pow_probe.spv",
+      "source": "rdna3_pow_probe.comp",
+      "compiler": "glslangValidator",
+      "compiler_version": "15.3.0",
+      "flags": [
+        "-V",
+        "-S",
+        "comp"
+      ],
+      "target_env": "vulkan1.0"
+    },
+    {
+      "artifact": "rdna3_scalar_log_probe.spv",
+      "source": "rdna3_scalar_log_probe.comp",
+      "compiler": "glslangValidator",
+      "compiler_version": "15.3.0",
+      "flags": [
+        "-V",
+        "-S",
+        "comp"
+      ],
       "target_env": "vulkan1.0"
     },
     {
@@ -3529,6 +4049,18 @@
       "target_env": "vulkan1.0"
     },
     {
+      "artifact": "seq5_attention_fp32_cpu.spv",
+      "source": "seq5_attention_fp32_cpu.comp",
+      "compiler": "glslangValidator",
+      "compiler_version": "16.5.0",
+      "flags": [
+        "-V",
+        "-S",
+        "comp"
+      ],
+      "target_env": "vulkan1.0"
+    },
+    {
       "artifact": "sigmoid_backward.spv",
       "source": "sigmoid_backward.comp",
       "compiler": "glslc",
@@ -3553,8 +4085,28 @@
       "target_env": "vulkan1.0"
     },
     {
+      "artifact": "android_silu_backward.spv",
+      "source": "android_silu_backward.comp",
+      "compiler": "glslc",
+      "compiler_version": "2023.8",
+      "flags": [],
+      "target_env": "vulkan1.0"
+    },
+    {
       "artifact": "silu_backward_cpu_avx2.spv",
       "source": "silu_backward_cpu_avx2.comp",
+      "compiler": "glslangValidator",
+      "compiler_version": "16.6.0",
+      "flags": [
+        "-V",
+        "-S",
+        "comp"
+      ],
+      "target_env": "vulkan1.0"
+    },
+    {
+      "artifact": "android_silu_backward_cpu_avx2.spv",
+      "source": "android_silu_backward_cpu_avx2.comp",
       "compiler": "glslangValidator",
       "compiler_version": "16.6.0",
       "flags": [
@@ -3659,18 +4211,95 @@
       }
     },
     {
-      "artifact": "transformer_attention_backward_key_rdna3.spv",
-      "source": "transformer_attention_backward_key_rdna3.comp",
-      "compiler": "glslc",
-      "compiler_version": "2023.8",
+      "artifact": "transformer_attention_backward_android_avx2_short.spv",
+      "source": "android_transformer_attention_backward.comp",
+      "compiler": "glslangValidator",
+      "compiler_version": "15.3.0",
       "flags": [
-        "-fshader-stage=compute",
-        "--target-env=vulkan1.2",
-        "--target-spv=spv1.4",
-        "-O",
-        "-Ishaders"
+        "-V",
+        "--target-env",
+        "vulkan1.2",
+        "-DHIERARCHOS_CPU_ATTENTION_LANE2_FUSED=1",
+        "-DHIERARCHOS_CPU_ATTENTION_SHORT_SDPA=1"
       ],
       "target_env": "vulkan1.2"
+    },
+    {
+      "artifact": "transformer_attention_backward_cpu_reciprocal.spv",
+      "source": "transformer_attention_backward.comp",
+      "compiler": "glslangValidator",
+      "compiler_version": "16.6.0",
+      "flags": [
+        "-V",
+        "--target-env",
+        "vulkan1.1",
+        "-DHIERARCHOS_CPU_ATTENTION_RECIPROCAL=1",
+        "-DHIERARCHOS_CPU_ATTENTION_SHORT_SDPA=1"
+      ],
+      "target_env": "vulkan1.1"
+    },
+    {
+      "artifact": "android_linear_bias_phi_lane4.spv",
+      "source": "android_linear_bias.comp",
+      "compiler": "glslangValidator",
+      "compiler_version": "16.6.0",
+      "flags": [
+        "-V",
+        "--target-env",
+        "vulkan1.0",
+        "-Ishaders",
+        "-DHIERARCHOS_PHI_NARROW_LANE4=1"
+      ],
+      "target_env": "vulkan1.0"
+    },
+    {
+      "artifact": "transformer_attention_backward_exact.spv",
+      "source": "android_transformer_attention_backward.comp",
+      "compiler": "glslangValidator",
+      "compiler_version": "16.5.0",
+      "flags": [
+        "-V",
+        "--target-env",
+        "vulkan1.0",
+        "-Ishaders",
+        "-DHIERARCHOS_EXACT_ATTENTION=1"
+      ],
+      "target_env": "vulkan1.0",
+      "storage_policy": {
+        "local_size": [
+          1,
+          1,
+          1
+        ],
+        "max_workgroup_variables": 0
+      }
+    },
+    {
+      "artifact": "transformer_attention_backward_phi.spv",
+      "source": "android_transformer_attention_backward.comp",
+      "compiler": "glslangValidator",
+      "compiler_version": "16.5.0",
+      "flags": [
+        "-V",
+        "--target-env",
+        "vulkan1.0",
+        "-Ishaders",
+        "-DHIERARCHOS_PHI_ATTENTION=1"
+      ],
+      "target_env": "vulkan1.0"
+    },
+    {
+      "artifact": "transformer_attention_backward_gemma4_cpu_avx2.spv",
+      "source": "transformer_attention_backward.comp",
+      "compiler": "glslangValidator",
+      "compiler_version": "16.6.0",
+      "flags": [
+        "-V",
+        "-S",
+        "comp",
+        "-DHIERARCHOS_GEMMA4_TEXT_CPU_AVX2=1"
+      ],
+      "target_env": "vulkan1.0"
     },
     {
       "artifact": "transformer_attention_backward_key_channel4_rdna3.spv",
@@ -3686,6 +4315,20 @@
         "-DXI_CHANNEL_CHUNK=4",
         "-DXI_CHANNEL_BLOCKS=32",
         "-DXI_UNROLL_CHANNEL=0"
+      ],
+      "target_env": "vulkan1.2"
+    },
+    {
+      "artifact": "transformer_attention_backward_key_rdna3.spv",
+      "source": "transformer_attention_backward_key_rdna3.comp",
+      "compiler": "glslc",
+      "compiler_version": "2023.8",
+      "flags": [
+        "-fshader-stage=compute",
+        "--target-env=vulkan1.2",
+        "--target-spv=spv1.4",
+        "-O",
+        "-Ishaders"
       ],
       "target_env": "vulkan1.2"
     },
@@ -3745,29 +4388,15 @@
       "target_env": "vulkan1.0"
     },
     {
-      "artifact": "transformer_attention_backward_cpu_reciprocal.spv",
-      "source": "transformer_attention_backward.comp",
+      "artifact": "android_transformer_attention_backward_short_gpt2.spv",
+      "source": "android_transformer_attention_backward_short_gpt2.comp",
       "compiler": "glslangValidator",
-      "compiler_version": "16.6.0",
-      "flags": [
-        "-V",
-        "--target-env",
-        "vulkan1.1",
-        "-DHIERARCHOS_CPU_ATTENTION_RECIPROCAL=1",
-        "-DHIERARCHOS_CPU_ATTENTION_SHORT_SDPA=1"
-      ],
-      "target_env": "vulkan1.1"
-    },
-    {
-      "artifact": "transformer_attention_backward_gemma4_cpu_avx2.spv",
-      "source": "transformer_attention_backward.comp",
-      "compiler": "glslangValidator",
-      "compiler_version": "16.6.0",
+      "compiler_version": "15.3.0",
       "flags": [
         "-V",
         "-S",
         "comp",
-        "-DHIERARCHOS_GEMMA4_TEXT_CPU_AVX2=1"
+        "-DRDNA3_SHORT_GPT2"
       ],
       "target_env": "vulkan1.0"
     },
@@ -3785,6 +4414,21 @@
       "target_env": "vulkan1.0"
     },
     {
+      "artifact": "transformer_attention_forward_android_avx2_short.spv",
+      "source": "android_transformer_attention_forward.comp",
+      "compiler": "glslangValidator",
+      "compiler_version": "15.3.0",
+      "flags": [
+        "-V",
+        "--target-env",
+        "vulkan1.2",
+        "-DHIERARCHOS_CPU_ATTENTION_RECIPROCAL=1",
+        "-DHIERARCHOS_CPU_ATTENTION_SHORT_SDPA=1",
+        "-DHIERARCHOS_CPU_ATTENTION_LANE2_FUSED=1"
+      ],
+      "target_env": "vulkan1.2"
+    },
+    {
       "artifact": "transformer_attention_forward_cpu_reciprocal.spv",
       "source": "transformer_attention_forward.comp",
       "compiler": "glslangValidator",
@@ -3796,6 +4440,42 @@
         "-DHIERARCHOS_CPU_ATTENTION_RECIPROCAL=1"
       ],
       "target_env": "vulkan1.2"
+    },
+    {
+      "artifact": "transformer_attention_forward_exact.spv",
+      "source": "android_transformer_attention_forward.comp",
+      "compiler": "glslangValidator",
+      "compiler_version": "16.5.0",
+      "flags": [
+        "-V",
+        "--target-env",
+        "vulkan1.0",
+        "-Ishaders",
+        "-DHIERARCHOS_EXACT_ATTENTION=1"
+      ],
+      "target_env": "vulkan1.0",
+      "storage_policy": {
+        "local_size": [
+          1,
+          1,
+          1
+        ],
+        "max_workgroup_variables": 0
+      }
+    },
+    {
+      "artifact": "transformer_attention_forward_phi.spv",
+      "source": "android_transformer_attention_forward.comp",
+      "compiler": "glslangValidator",
+      "compiler_version": "16.5.0",
+      "flags": [
+        "-V",
+        "--target-env",
+        "vulkan1.0",
+        "-Ishaders",
+        "-DHIERARCHOS_PHI_ATTENTION=1"
+      ],
+      "target_env": "vulkan1.0"
     },
     {
       "artifact": "transformer_attention_forward_gemma3_cpu_avx2.spv",
@@ -3839,6 +4519,73 @@
       "compiler": "glslc",
       "compiler_version": "2023.8",
       "flags": [],
+      "target_env": "vulkan1.0"
+    },
+    {
+      "artifact": "transformer_attention_gpt2_avx2_backward_amd_rdna3.spv",
+      "source": "transformer_attention_gpt2_avx2_backward_amd_rdna3.comp",
+      "compiler": "glslangValidator",
+      "compiler_version": "15.3.0",
+      "flags": [
+        "-V",
+        "--target-env",
+        "vulkan1.1",
+        "-DHIERARCHOS_CPU_ATTENTION_RECIPROCAL=1",
+        "-DHIERARCHOS_CPU_ATTENTION_SHORT_SDPA=1"
+      ],
+      "target_env": "vulkan1.1"
+    },
+    {
+      "artifact": "transformer_attention_gpt2_avx2_forward_amd_rdna3.spv",
+      "source": "transformer_attention_gpt2_avx2_forward_amd_rdna3.comp",
+      "compiler": "glslangValidator",
+      "compiler_version": "15.3.0",
+      "flags": [
+        "-V",
+        "--target-env",
+        "vulkan1.1",
+        "-DHIERARCHOS_CPU_ATTENTION_RECIPROCAL=1",
+        "-DHIERARCHOS_CPU_ATTENTION_SHORT_SDPA=1"
+      ],
+      "target_env": "vulkan1.1"
+    },
+    {
+      "artifact": "transformer_attention_gpt2_cpu_flash_android.spv",
+      "source": "transformer_attention_gpt2_cpu_flash_android.comp",
+      "compiler": "glslangValidator",
+      "compiler_version": "16.5.0",
+      "flags": [
+        "-V",
+        "-S",
+        "comp"
+      ],
+      "target_env": "vulkan1.0"
+    },
+    {
+      "artifact": "transformer_attention_short_amd_rdna3.spv",
+      "source": "transformer_attention_short_amd_rdna3.comp",
+      "compiler": "glslangValidator",
+      "compiler_version": "15.3.0",
+      "flags": [
+        "-V",
+        "-S",
+        "comp"
+      ],
+      "target_env": "vulkan1.0"
+    },
+    {
+      "artifact": "transformer_attention_short_cpu_reciprocal_amd_rdna3.spv",
+      "source": "transformer_attention_short_cpu_reciprocal_amd_rdna3.comp",
+      "compiler": "glslangValidator",
+      "compiler_version": "15.3.0",
+      "flags": [
+        "-V",
+        "-S",
+        "comp",
+        "-DRDNA3_CPU_RECIPROCAL",
+        "-DRDNA3_SLEEF_EXP",
+        "-DRDNA3_QK_MULADD"
+      ],
       "target_env": "vulkan1.0"
     },
     {
@@ -4704,6 +5451,19 @@
       "target_env": "vulkan1.1"
     },
     {
+      "artifact": "transformer_deepseek_v41_hc_split_avx2_amd_rdna3.spv",
+      "source": "transformer_deepseek_v41_hc_split_amd_rdna3.comp",
+      "compiler": "glslangValidator",
+      "compiler_version": "15.3.0",
+      "flags": [
+        "-V",
+        "--target-env",
+        "vulkan1.1",
+        "-DHIERARCHOS_V41_CPU_AVX2=1"
+      ],
+      "target_env": "vulkan1.1"
+    },
+    {
       "artifact": "transformer_deepseek_v41_hc_split_avx2_gen9.spv",
       "source": "transformer_deepseek_v41_hc_split.comp",
       "compiler": "glslangValidator",
@@ -4756,10 +5516,37 @@
       "target_env": "vulkan1.1"
     },
     {
+      "artifact": "transformer_deepseek_v41_hc_split_grad_avx2_amd_rdna3.spv",
+      "source": "transformer_deepseek_v41_hc_split_grad_amd_rdna3.comp",
+      "compiler": "glslangValidator",
+      "compiler_version": "15.3.0",
+      "flags": [
+        "-V",
+        "--target-env",
+        "vulkan1.1",
+        "-DHIERARCHOS_V41_CPU_AVX2=1"
+      ],
+      "target_env": "vulkan1.1"
+    },
+    {
       "artifact": "transformer_deepseek_v41_hc_split_grad_cached_avx2.spv",
       "source": "transformer_deepseek_v41_hc_split_grad.comp",
       "compiler": "glslangValidator",
       "compiler_version": "16.6.0",
+      "flags": [
+        "-V",
+        "--target-env",
+        "vulkan1.1",
+        "-DHIERARCHOS_V41_CPU_AVX2=1",
+        "-DHIERARCHOS_V41_HC_CACHE=1"
+      ],
+      "target_env": "vulkan1.1"
+    },
+    {
+      "artifact": "transformer_deepseek_v41_hc_split_grad_cached_avx2_amd_rdna3.spv",
+      "source": "transformer_deepseek_v41_hc_split_grad_amd_rdna3.comp",
+      "compiler": "glslangValidator",
+      "compiler_version": "15.3.0",
       "flags": [
         "-V",
         "--target-env",
@@ -4780,6 +5567,19 @@
         "comp"
       ],
       "target_env": "vulkan1.0"
+    },
+    {
+      "artifact": "transformer_deepseek_v41_head_input_grad_avx2_amd_rdna3.spv",
+      "source": "transformer_deepseek_v41_head_input_grad_avx2_amd_rdna3.comp",
+      "compiler": "glslangValidator",
+      "compiler_version": "15.3.0",
+      "flags": [
+        "-V",
+        "--target-env",
+        "vulkan1.1",
+        "-DHIERARCHOS_V41_CPU_AVX2=1"
+      ],
+      "target_env": "vulkan1.1"
     },
     {
       "artifact": "transformer_deepseek_v41_index_scores.spv",
@@ -4830,6 +5630,20 @@
         "-DV41_INPUT_GRAD_UNSTREAMED=1"
       ],
       "target_env": "vulkan1.0"
+    },
+    {
+      "artifact": "transformer_deepseek_v41_input_grad_avx2_amd_rdna3.spv",
+      "source": "transformer_deepseek_v41_head_input_grad_avx2_amd_rdna3.comp",
+      "compiler": "glslangValidator",
+      "compiler_version": "15.3.0",
+      "flags": [
+        "-V",
+        "--target-env",
+        "vulkan1.1",
+        "-DHIERARCHOS_V41_CPU_AVX2=1",
+        "-DV41_INPUT_GRAD_UNSTREAMED=1"
+      ],
+      "target_env": "vulkan1.1"
     },
     {
       "artifact": "transformer_deepseek_v41_linear.spv",
@@ -4974,6 +5788,19 @@
       "source": "transformer_deepseek_v41_mixed_swiglu_grad.comp",
       "compiler": "glslangValidator",
       "compiler_version": "16.6.0",
+      "flags": [
+        "-V",
+        "--target-env",
+        "vulkan1.1",
+        "-DHIERARCHOS_V41_CPU_AVX2=1"
+      ],
+      "target_env": "vulkan1.1"
+    },
+    {
+      "artifact": "transformer_deepseek_v41_mixed_swiglu_grad_avx2_amd_rdna3.spv",
+      "source": "transformer_deepseek_v41_mixed_swiglu_grad_amd_rdna3.comp",
+      "compiler": "glslangValidator",
+      "compiler_version": "15.3.0",
       "flags": [
         "-V",
         "--target-env",
@@ -5753,6 +6580,19 @@
       "target_env": "vulkan1.0"
     },
     {
+      "artifact": "transformer_gelu_new_backward.spv",
+      "source": "transformer_gelu_new_backward.comp",
+      "compiler": "glslangValidator",
+      "compiler_version": "16.6.0",
+      "flags": [
+        "-V",
+        "--target-env",
+        "vulkan1.0",
+        "-Ishaders"
+      ],
+      "target_env": "vulkan1.0"
+    },
+    {
       "artifact": "transformer_gelu_tanh_backward.spv",
       "source": "transformer_gelu_tanh_backward.comp",
       "compiler": "glslangValidator",
@@ -6063,6 +6903,19 @@
       "target_env": "vulkan1.0"
     },
     {
+      "artifact": "android_transformer_moe_expert_forward.spv",
+      "source": "android_transformer_moe_expert_forward.comp",
+      "compiler": "glslangValidator",
+      "compiler_version": "16.5.0",
+      "flags": [
+        "-V",
+        "--target-env",
+        "vulkan1.0",
+        "-Ishaders"
+      ],
+      "target_env": "vulkan1.0"
+    },
+    {
       "artifact": "transformer_moe_expert_forward_muladd.spv",
       "source": "transformer_moe_expert_forward_muladd.comp",
       "compiler": "glslangValidator",
@@ -6111,6 +6964,14 @@
     {
       "artifact": "transformer_moe_row_dot.spv",
       "source": "transformer_moe_row_dot.comp",
+      "compiler": "glslc",
+      "compiler_version": "2023.8",
+      "flags": [],
+      "target_env": "vulkan1.0"
+    },
+    {
+      "artifact": "android_transformer_moe_row_dot.spv",
+      "source": "android_transformer_moe_row_dot.comp",
       "compiler": "glslc",
       "compiler_version": "2023.8",
       "flags": [],
@@ -6397,8 +7258,26 @@
       "target_env": "vulkan1.0"
     },
     {
+      "artifact": "android_transformer_rms_norm_forward.spv",
+      "source": "android_transformer_rms_norm_forward.comp",
+      "compiler": "glslc",
+      "compiler_version": "2023.8",
+      "flags": [],
+      "target_env": "vulkan1.0"
+    },
+    {
       "artifact": "transformer_rms_norm_input_grad.spv",
       "source": "transformer_rms_norm_input_grad.comp",
+      "compiler": "glslc",
+      "compiler_version": "2023.8",
+      "flags": [
+        "-O"
+      ],
+      "target_env": "vulkan1.0"
+    },
+    {
+      "artifact": "android_transformer_rms_norm_input_grad.spv",
+      "source": "android_transformer_rms_norm_input_grad.comp",
       "compiler": "glslc",
       "compiler_version": "2023.8",
       "flags": [
@@ -6417,8 +7296,26 @@
       "target_env": "vulkan1.0"
     },
     {
+      "artifact": "android_transformer_rms_norm_input_grad_residual.spv",
+      "source": "android_transformer_rms_norm_input_grad_residual.comp",
+      "compiler": "glslc",
+      "compiler_version": "2023.8",
+      "flags": [
+        "-O"
+      ],
+      "target_env": "vulkan1.0"
+    },
+    {
       "artifact": "transformer_rms_norm_param_grad.spv",
       "source": "transformer_rms_norm_param_grad.comp",
+      "compiler": "glslc",
+      "compiler_version": "2023.8",
+      "flags": [],
+      "target_env": "vulkan1.0"
+    },
+    {
+      "artifact": "android_transformer_rms_norm_param_grad.spv",
+      "source": "android_transformer_rms_norm_param_grad.comp",
       "compiler": "glslc",
       "compiler_version": "2023.8",
       "flags": [],
@@ -6454,6 +7351,35 @@
       "target_env": "vulkan1.1"
     },
     {
+      "artifact": "transformer_rope_backward_android_avx2_short.spv",
+      "source": "android_transformer_rope_backward.comp",
+      "compiler": "glslangValidator",
+      "compiler_version": "15.3.0",
+      "flags": [
+        "-V",
+        "--target-env",
+        "vulkan1.1",
+        "-Ishaders",
+        "-DHIERARCHOS_CPU_VML_SINCOS=1"
+      ],
+      "target_env": "vulkan1.1"
+    },
+    {
+      "artifact": "transformer_rope_backward_phi.spv",
+      "source": "android_transformer_rope_backward.comp",
+      "compiler": "glslangValidator",
+      "compiler_version": "16.5.0",
+      "flags": [
+        "-V",
+        "--target-env",
+        "vulkan1.1",
+        "-Ishaders",
+        "-DHIERARCHOS_CPU_VML_SINCOS=1",
+        "-DHIERARCHOS_CPU_VML_SINCOS_PRECISE_PRODUCTS=1"
+      ],
+      "target_env": "vulkan1.1"
+    },
+    {
       "artifact": "transformer_rope_forward.spv",
       "source": "transformer_rope_forward.comp",
       "compiler": "glslangValidator",
@@ -6463,6 +7389,20 @@
         "--target-env",
         "vulkan1.1",
         "-Ishaders"
+      ],
+      "target_env": "vulkan1.1"
+    },
+    {
+      "artifact": "transformer_rope_forward_android_avx2_short.spv",
+      "source": "android_transformer_rope_forward.comp",
+      "compiler": "glslangValidator",
+      "compiler_version": "15.3.0",
+      "flags": [
+        "-V",
+        "--target-env",
+        "vulkan1.1",
+        "-Ishaders",
+        "-DHIERARCHOS_CPU_VML_SINCOS=1"
       ],
       "target_env": "vulkan1.1"
     },
@@ -6504,6 +7444,19 @@
       "compiler": "glslc",
       "compiler_version": "2023.8",
       "flags": [],
+      "target_env": "vulkan1.0"
+    },
+    {
+      "artifact": "transformer_softcap_divide.spv",
+      "source": "transformer_softcap_divide.comp",
+      "compiler": "glslangValidator",
+      "compiler_version": "16.5.0",
+      "flags": [
+        "-V",
+        "--target-env",
+        "vulkan1.0",
+        "-Ishaders"
+      ],
       "target_env": "vulkan1.0"
     },
     {
@@ -6552,6 +7505,18 @@
       "compiler": "glslc",
       "compiler_version": "2023.8",
       "flags": [],
+      "target_env": "vulkan1.0"
+    },
+    {
+      "artifact": "vision_attention_avx512_amd_rdna3.spv",
+      "source": "vision_attention_avx512_amd_rdna3.comp",
+      "compiler": "glslangValidator",
+      "compiler_version": "15.3.0",
+      "flags": [
+        "-V",
+        "-S",
+        "comp"
+      ],
       "target_env": "vulkan1.0"
     },
     {
@@ -6710,6 +7675,18 @@
       "target_env": "vulkan1.0"
     },
     {
+      "artifact": "vision_gelu_avx512_cpu_forward.spv",
+      "source": "vision_gelu_avx512_cpu_forward.comp",
+      "compiler": "glslangValidator",
+      "compiler_version": "16.5.0",
+      "flags": [
+        "-V",
+        "-S",
+        "comp"
+      ],
+      "target_env": "vulkan1.0"
+    },
+    {
       "artifact": "vision_gelu_erf_cpu_backward.spv",
       "source": "vision_gelu_erf_cpu_backward.comp",
       "compiler": "glslangValidator",
@@ -6726,6 +7703,18 @@
       "source": "vision_gelu_erf_cpu_forward.comp",
       "compiler": "glslangValidator",
       "compiler_version": "16.6.0",
+      "flags": [
+        "-V",
+        "-S",
+        "comp"
+      ],
+      "target_env": "vulkan1.0"
+    },
+    {
+      "artifact": "vision_gelu_tanh_backward_amd_rdna3.spv",
+      "source": "vision_gelu_tanh_backward_amd_rdna3.comp",
+      "compiler": "glslangValidator",
+      "compiler_version": "15.3.0",
       "flags": [
         "-V",
         "-S",
@@ -6866,30 +7855,6 @@
       "target_env": "vulkan1.0"
     },
     {
-      "artifact": "vision_linear_hw_fma_amd_rdna3.spv",
-      "source": "vision_linear_hw_fma_amd_rdna3.comp",
-      "compiler": "glslangValidator",
-      "compiler_version": "15.3.0",
-      "flags": [
-        "-V",
-        "-S",
-        "comp"
-      ],
-      "target_env": "vulkan1.0"
-    },
-    {
-      "artifact": "transformer_attention_short_amd_rdna3.spv",
-      "source": "transformer_attention_short_amd_rdna3.comp",
-      "compiler": "glslangValidator",
-      "compiler_version": "15.3.0",
-      "flags": [
-        "-V",
-        "-S",
-        "comp"
-      ],
-      "target_env": "vulkan1.0"
-    },
-    {
       "artifact": "vision_linear_cpu_avx2.spv",
       "source": "vision_linear_cpu_avx2.comp",
       "compiler": "glslangValidator",
@@ -6902,15 +7867,14 @@
       "target_env": "vulkan1.0"
     },
     {
-      "artifact": "vision_linear_input_grad_hw_fma_amd_rdna3.spv",
+      "artifact": "vision_linear_hw_fma_amd_rdna3.spv",
       "source": "vision_linear_hw_fma_amd_rdna3.comp",
       "compiler": "glslangValidator",
       "compiler_version": "15.3.0",
       "flags": [
         "-V",
         "-S",
-        "comp",
-        "-DVISION_TRANSPOSE_WEIGHT=1"
+        "comp"
       ],
       "target_env": "vulkan1.0"
     },
@@ -6928,22 +7892,23 @@
       "target_env": "vulkan1.0"
     },
     {
-      "artifact": "vision_linear_input_grad_wide_cpu_avx2.spv",
-      "source": "vision_linear_input_grad_wide_cpu_avx2.comp",
+      "artifact": "vision_linear_input_grad_hw_fma_amd_rdna3.spv",
+      "source": "vision_linear_hw_fma_amd_rdna3.comp",
       "compiler": "glslangValidator",
-      "compiler_version": "16.6.0",
+      "compiler_version": "15.3.0",
       "flags": [
         "-V",
         "-S",
-        "comp"
+        "comp",
+        "-DVISION_TRANSPOSE_WEIGHT=1"
       ],
       "target_env": "vulkan1.0"
     },
     {
-      "artifact": "vision_linear_weight_grad_hw_fma_amd_rdna3.spv",
-      "source": "vision_linear_weight_grad_hw_fma_amd_rdna3.comp",
+      "artifact": "vision_linear_input_grad_wide_cpu_avx2.spv",
+      "source": "vision_linear_input_grad_wide_cpu_avx2.comp",
       "compiler": "glslangValidator",
-      "compiler_version": "15.3.0",
+      "compiler_version": "16.6.0",
       "flags": [
         "-V",
         "-S",
@@ -6975,6 +7940,18 @@
       "target_env": "vulkan1.0"
     },
     {
+      "artifact": "vision_linear_weight_grad_hw_fma_amd_rdna3.spv",
+      "source": "vision_linear_weight_grad_hw_fma_amd_rdna3.comp",
+      "compiler": "glslangValidator",
+      "compiler_version": "15.3.0",
+      "flags": [
+        "-V",
+        "-S",
+        "comp"
+      ],
+      "target_env": "vulkan1.0"
+    },
+    {
       "artifact": "vision_linear_weight_grad_wide_cpu_avx2.spv",
       "source": "vision_linear_weight_grad_wide_cpu_avx2.comp",
       "compiler": "glslangValidator",
@@ -6987,10 +7964,10 @@
       "target_env": "vulkan1.0"
     },
     {
-      "artifact": "vision_patch_linear_hw_fma_amd_rdna3.spv",
-      "source": "vision_patch_linear_hw_fma_amd_rdna3.comp",
+      "artifact": "vision_patch_linear_cpu_avx2.spv",
+      "source": "vision_patch_linear_cpu_avx2.comp",
       "compiler": "glslangValidator",
-      "compiler_version": "15.3.0",
+      "compiler_version": "16.6.0",
       "flags": [
         "-V",
         "-S",
@@ -6999,10 +7976,22 @@
       "target_env": "vulkan1.0"
     },
     {
-      "artifact": "vision_patch_linear_cpu_avx2.spv",
-      "source": "vision_patch_linear_cpu_avx2.comp",
+      "artifact": "vision_patch_linear_fp32_cpu.spv",
+      "source": "vision_patch_linear_fp32_cpu.comp",
       "compiler": "glslangValidator",
-      "compiler_version": "16.6.0",
+      "compiler_version": "16.5.0",
+      "flags": [
+        "-V",
+        "-S",
+        "comp"
+      ],
+      "target_env": "vulkan1.0"
+    },
+    {
+      "artifact": "vision_patch_linear_hw_fma_amd_rdna3.spv",
+      "source": "vision_patch_linear_hw_fma_amd_rdna3.comp",
+      "compiler": "glslangValidator",
+      "compiler_version": "15.3.0",
       "flags": [
         "-V",
         "-S",
@@ -7027,6 +8016,18 @@
       "source": "vision_patchify.comp",
       "compiler": "glslangValidator",
       "compiler_version": "16.6.0",
+      "flags": [
+        "-V",
+        "-S",
+        "comp"
+      ],
+      "target_env": "vulkan1.0"
+    },
+    {
+      "artifact": "vision_projector_rms_avx512_amd_rdna3.spv",
+      "source": "vision_projector_rms_avx512_amd_rdna3.comp",
+      "compiler": "glslangValidator",
+      "compiler_version": "15.3.0",
       "flags": [
         "-V",
         "-S",
@@ -7060,6 +8061,19 @@
       "target_env": "vulkan1.0"
     },
     {
+      "artifact": "vision_siglip_backward_avx2_amd_rdna3.spv",
+      "source": "vision_siglip_backward_avx2_amd_rdna3.comp",
+      "compiler": "glslangValidator",
+      "compiler_version": "15.3.0",
+      "flags": [
+        "-V",
+        "-S",
+        "comp",
+        "-DRDNA3_EAGER_BACKWARD=1"
+      ],
+      "target_env": "vulkan1.0"
+    },
+    {
       "artifact": "vision_siglip_tokens.spv",
       "source": "vision_siglip_tokens.comp",
       "compiler": "glslangValidator",
@@ -7070,324 +8084,6 @@
         "vulkan1.2"
       ],
       "target_env": "vulkan1.2"
-    },
-    {
-      "artifact": "worker_convergence.spv",
-      "source": "worker_convergence.comp",
-      "compiler": "glslc",
-      "compiler_version": "2023.8",
-      "flags": [],
-      "target_env": "vulkan1.0"
-    },
-    {
-      "artifact": "image_text_attention_forward_avx512_amd_rdna3.spv",
-      "source": "image_text_attention_forward_avx512_amd_rdna3.comp",
-      "compiler": "glslangValidator",
-      "compiler_version": "15.3.0",
-      "flags": [
-        "-V",
-        "-S",
-        "comp"
-      ],
-      "target_env": "vulkan1.0"
-    },
-    {
-      "artifact": "image_text_attention_backward_avx512_amd_rdna3.spv",
-      "source": "image_text_attention_backward_avx512_amd_rdna3.comp",
-      "compiler": "glslangValidator",
-      "compiler_version": "15.3.0",
-      "flags": [
-        "-V",
-        "-S",
-        "comp"
-      ],
-      "target_env": "vulkan1.0"
-    },
-    {
-      "artifact": "image_text_eager_avx512_amd_rdna3.spv",
-      "source": "image_text_eager_avx512_amd_rdna3.comp",
-      "compiler": "glslangValidator",
-      "compiler_version": "15.3.0",
-      "flags": [
-        "-V",
-        "-S",
-        "comp"
-      ],
-      "target_env": "vulkan1.0"
-    },
-    {
-      "artifact": "image_text_eager_backward_avx512_amd_rdna3.spv",
-      "source": "image_text_eager_avx512_amd_rdna3.comp",
-      "compiler": "glslangValidator",
-      "compiler_version": "15.3.0",
-      "flags": [
-        "-V",
-        "-S",
-        "comp",
-        "-DRDNA3_EAGER_BACKWARD"
-      ],
-      "target_env": "vulkan1.0"
-    },
-    {
-      "artifact": "image_text_gelu_avx512_amd_rdna3.spv",
-      "source": "image_text_gelu_avx512_amd_rdna3.comp",
-      "compiler": "glslangValidator",
-      "compiler_version": "15.3.0",
-      "flags": [
-        "-V",
-        "-S",
-        "comp"
-      ],
-      "target_env": "vulkan1.0"
-    },
-    {
-      "artifact": "image_text_gelu_backward_avx512_amd_rdna3.spv",
-      "source": "image_text_gelu_avx512_amd_rdna3.comp",
-      "compiler": "glslangValidator",
-      "compiler_version": "15.3.0",
-      "flags": [
-        "-V",
-        "-S",
-        "comp",
-        "-DRDNA3_GELU_BACKWARD"
-      ],
-      "target_env": "vulkan1.0"
-    },
-    {
-      "artifact": "image_text_input_grad_avx512_amd_rdna3.spv",
-      "source": "image_text_input_grad_avx512_amd_rdna3.comp",
-      "compiler": "glslangValidator",
-      "compiler_version": "15.3.0",
-      "flags": [
-        "-V",
-        "-S",
-        "comp"
-      ],
-      "target_env": "vulkan1.0"
-    },
-    {
-      "artifact": "image_text_layer_norm_avx512_amd_rdna3.spv",
-      "source": "image_text_layer_norm_avx512_amd_rdna3.comp",
-      "compiler": "glslangValidator",
-      "compiler_version": "15.3.0",
-      "flags": [
-        "-V",
-        "-S",
-        "comp"
-      ],
-      "target_env": "vulkan1.0"
-    },
-    {
-      "artifact": "image_text_layer_norm_serial_avx512_amd_rdna3.spv",
-      "source": "image_text_layer_norm_serial_avx512_amd_rdna3.comp",
-      "compiler": "glslangValidator",
-      "compiler_version": "15.3.0",
-      "flags": [
-        "-V",
-        "-S",
-        "comp"
-      ],
-      "target_env": "vulkan1.0"
-    },
-    {
-      "artifact": "image_text_layer_norm_input_grad_avx512_amd_rdna3.spv",
-      "source": "image_text_layer_norm_backward_avx512_amd_rdna3.comp",
-      "compiler": "glslangValidator",
-      "compiler_version": "15.3.0",
-      "flags": [
-        "-V",
-        "-S",
-        "comp"
-      ],
-      "target_env": "vulkan1.0"
-    },
-    {
-      "artifact": "image_text_layer_norm_param_grad_avx512_amd_rdna3.spv",
-      "source": "image_text_layer_norm_backward_avx512_amd_rdna3.comp",
-      "compiler": "glslangValidator",
-      "compiler_version": "15.3.0",
-      "flags": [
-        "-V",
-        "-S",
-        "comp",
-        "-DRDNA3_NORM_PARAMS"
-      ],
-      "target_env": "vulkan1.0"
-    },
-    {
-      "artifact": "image_text_pow_rms_backward_avx512_amd_rdna3.spv",
-      "source": "image_text_pow_rms_backward_avx512_amd_rdna3.comp",
-      "compiler": "glslangValidator",
-      "compiler_version": "15.3.0",
-      "flags": [
-        "-V",
-        "-S",
-        "comp"
-      ],
-      "target_env": "vulkan1.0"
-    },
-    {
-      "artifact": "image_text_pow_rms_residual_avx512_amd_rdna3.spv",
-      "source": "image_text_pow_rms_residual_avx512_amd_rdna3.comp",
-      "compiler": "glslangValidator",
-      "compiler_version": "15.3.0",
-      "flags": [
-        "-V",
-        "-S",
-        "comp"
-      ],
-      "target_env": "vulkan1.0"
-    },
-    {
-      "artifact": "image_text_rms_avx512_amd_rdna3.spv",
-      "source": "image_text_rms_avx512_amd_rdna3.comp",
-      "compiler": "glslangValidator",
-      "compiler_version": "15.3.0",
-      "flags": [
-        "-V",
-        "-S",
-        "comp"
-      ],
-      "target_env": "vulkan1.0"
-    },
-    {
-      "artifact": "image_text_rms_backward_avx512_amd_rdna3.spv",
-      "source": "image_text_rms_avx512_amd_rdna3.comp",
-      "compiler": "glslangValidator",
-      "compiler_version": "15.3.0",
-      "flags": [
-        "-V",
-        "-S",
-        "comp",
-        "-DRDNA3_RMS_BACKWARD"
-      ],
-      "target_env": "vulkan1.0"
-    },
-    {
-      "artifact": "image_text_rms_residual_avx512_amd_rdna3.spv",
-      "source": "image_text_rms_avx512_amd_rdna3.comp",
-      "compiler": "glslangValidator",
-      "compiler_version": "15.3.0",
-      "flags": [
-        "-V",
-        "-S",
-        "comp",
-        "-DRDNA3_RMS_BACKWARD",
-        "-DRDNA3_RMS_RESIDUAL"
-      ],
-      "target_env": "vulkan1.0"
-    },
-    {
-      "artifact": "image_text_rope_forward_avx512_amd_rdna3.spv",
-      "source": "image_text_rope_forward_avx512_amd_rdna3.comp",
-      "compiler": "glslangValidator",
-      "compiler_version": "15.3.0",
-      "flags": [
-        "-V",
-        "-S",
-        "comp"
-      ],
-      "target_env": "vulkan1.0"
-    },
-    {
-      "artifact": "image_text_rope_backward_avx512_amd_rdna3.spv",
-      "source": "image_text_rope_backward_avx512_amd_rdna3.comp",
-      "compiler": "glslangValidator",
-      "compiler_version": "15.3.0",
-      "flags": [
-        "-V",
-        "-S",
-        "comp"
-      ],
-      "target_env": "vulkan1.0"
-    },
-    {
-      "artifact": "image_text_sdpa_avx512_amd_rdna3.spv",
-      "source": "image_text_sdpa_avx512_amd_rdna3.comp",
-      "compiler": "glslangValidator",
-      "compiler_version": "15.3.0",
-      "flags": [
-        "-V",
-        "-S",
-        "comp"
-      ],
-      "target_env": "vulkan1.0"
-    },
-    {
-      "artifact": "image_text_sdpa_backward_avx512_amd_rdna3.spv",
-      "source": "image_text_sdpa_backward_avx512_amd_rdna3.comp",
-      "compiler": "glslangValidator",
-      "compiler_version": "15.3.0",
-      "flags": [
-        "-V",
-        "-S",
-        "comp"
-      ],
-      "target_env": "vulkan1.0"
-    },
-    {
-      "artifact": "image_text_silu_avx512_amd_rdna3.spv",
-      "source": "image_text_silu_avx512_amd_rdna3.comp",
-      "compiler": "glslangValidator",
-      "compiler_version": "15.3.0",
-      "flags": [
-        "-V",
-        "-S",
-        "comp"
-      ],
-      "target_env": "vulkan1.0"
-    },
-    {
-      "artifact": "image_text_silu_backward_avx512_amd_rdna3.spv",
-      "source": "image_text_silu_avx512_amd_rdna3.comp",
-      "compiler": "glslangValidator",
-      "compiler_version": "15.3.0",
-      "flags": [
-        "-V",
-        "-S",
-        "comp",
-        "-DRDNA3_SILU_BACKWARD"
-      ],
-      "target_env": "vulkan1.0"
-    },
-    {
-      "artifact": "transformer_attention_short_cpu_reciprocal_amd_rdna3.spv",
-      "source": "transformer_attention_short_cpu_reciprocal_amd_rdna3.comp",
-      "compiler": "glslangValidator",
-      "compiler_version": "15.3.0",
-      "flags": [
-        "-V",
-        "-S",
-        "comp",
-        "-DRDNA3_CPU_RECIPROCAL",
-        "-DRDNA3_SLEEF_EXP",
-        "-DRDNA3_QK_MULADD"
-      ],
-      "target_env": "vulkan1.0"
-    },
-    {
-      "artifact": "vision_attention_avx512_amd_rdna3.spv",
-      "source": "vision_attention_avx512_amd_rdna3.comp",
-      "compiler": "glslangValidator",
-      "compiler_version": "15.3.0",
-      "flags": [
-        "-V",
-        "-S",
-        "comp"
-      ],
-      "target_env": "vulkan1.0"
-    },
-    {
-      "artifact": "vision_projector_rms_avx512_amd_rdna3.spv",
-      "source": "vision_projector_rms_avx512_amd_rdna3.comp",
-      "compiler": "glslangValidator",
-      "compiler_version": "15.3.0",
-      "flags": [
-        "-V",
-        "-S",
-        "comp"
-      ],
-      "target_env": "vulkan1.0"
     },
     {
       "artifact": "vision_weight_grad_avx512_amd_rdna3.spv",
@@ -7402,8 +8098,1002 @@
       "target_env": "vulkan1.0"
     },
     {
-      "artifact": "rdna3_pow_probe.spv",
-      "source": "rdna3_pow_probe.comp",
+      "artifact": "worker_convergence.spv",
+      "source": "worker_convergence.comp",
+      "compiler": "glslc",
+      "compiler_version": "2023.8",
+      "flags": [],
+      "target_env": "vulkan1.0"
+    },
+    {
+      "artifact": "android_linear_bias_serial_fma.spv",
+      "source": "android_linear_bias.comp",
+      "compiler": "glslangValidator",
+      "compiler_version": "16.6.0",
+      "flags": [
+        "-V",
+        "--target-env",
+        "vulkan1.0",
+        "-Ishaders",
+        "-DHIERARCHOS_LINEAR_BIAS_SERIAL_FMA=1"
+      ],
+      "target_env": "vulkan1.0"
+    },
+    {
+      "artifact": "transformer_attention_forward_android_avx2_serial_value.spv",
+      "source": "android_transformer_attention_forward.comp",
+      "compiler": "glslangValidator",
+      "compiler_version": "15.3.0",
+      "flags": [
+        "-V",
+        "--target-env",
+        "vulkan1.2",
+        "-DHIERARCHOS_CPU_ATTENTION_RECIPROCAL=1",
+        "-DHIERARCHOS_CPU_ATTENTION_SHORT_SDPA=1",
+        "-DHIERARCHOS_CPU_ATTENTION_LANE2_FUSED=1",
+        "-DHIERARCHOS_CPU_ATTENTION_LANE2_SERIAL_VALUE=1"
+      ],
+      "target_env": "vulkan1.2"
+    },
+    {
+      "artifact": "android_linear_input_grad.spv",
+      "source": "android_linear_input_grad.comp",
+      "compiler": "glslc",
+      "compiler_version": "2023.8",
+      "flags": [
+        "-c",
+        "-fshader-stage=compute",
+        "--target-env=vulkan1.1",
+        "-Ishaders",
+        "-O"
+      ],
+      "target_env": "vulkan1.1"
+    },
+    {
+      "artifact": "vector_add_in_place.spv",
+      "source": "vector_add_in_place.comp",
+      "compiler": "glslangValidator",
+      "compiler_version": "15.3.0",
+      "flags": [
+        "-V",
+        "--target-env",
+        "vulkan1.0"
+      ],
+      "target_env": "vulkan1.0"
+    },
+    {
+      "artifact": "android_phi3_gate_up_input_grad.spv",
+      "source": "android_phi3_gate_up_input_grad.comp",
+      "compiler": "glslc",
+      "compiler_version": "2023.8",
+      "flags": [
+        "-c",
+        "-fshader-stage=compute",
+        "--target-env=vulkan1.1",
+        "-Ishaders",
+        "-O"
+      ],
+      "target_env": "vulkan1.1"
+    },
+    {
+      "artifact": "android_linear_weight_grad_avx2.spv",
+      "source": "android_linear_weight_grad_avx2.comp",
+      "compiler": "glslc",
+      "compiler_version": "2023.8",
+      "flags": [
+        "-c",
+        "-fshader-stage=compute",
+        "--target-env=vulkan1.1",
+        "-Ishaders",
+        "-O"
+      ],
+      "target_env": "vulkan1.1"
+    },
+    {
+      "artifact": "android_seq2seq_eager_attention.spv",
+      "source": "android_seq2seq_eager_attention.comp",
+      "compiler": "glslc",
+      "compiler_version": "2023.8",
+      "flags": [
+        "-O"
+      ],
+      "target_env": "vulkan1.0"
+    },
+    {
+      "artifact": "android_seq2seq_eager_attention_backward.spv",
+      "source": "android_seq2seq_eager_attention_backward.comp",
+      "compiler": "glslc",
+      "compiler_version": "2023.8",
+      "flags": [
+        "-O"
+      ],
+      "target_env": "vulkan1.0"
+    },
+    {
+      "artifact": "android_seq2seq_gelu_erf_forward.spv",
+      "source": "android_seq2seq_gelu_erf_forward.comp",
+      "compiler": "glslc",
+      "compiler_version": "2023.8",
+      "flags": [
+        "-O"
+      ],
+      "target_env": "vulkan1.0"
+    },
+    {
+      "artifact": "android_seq2seq_gelu_erf_backward.spv",
+      "source": "android_seq2seq_gelu_erf_backward.comp",
+      "compiler": "glslc",
+      "compiler_version": "2023.8",
+      "flags": [
+        "-O"
+      ],
+      "target_env": "vulkan1.0"
+    },
+    {
+      "artifact": "android_seq2seq_switch_moe_router.spv",
+      "source": "android_seq2seq_switch_moe_router.comp",
+      "compiler": "glslc",
+      "compiler_version": "2023.8",
+      "flags": [
+        "-O"
+      ],
+      "target_env": "vulkan1.0"
+    },
+    {
+      "artifact": "android_seq2seq_switch_moe_expert_forward.spv",
+      "source": "android_seq2seq_switch_moe_expert_forward.comp",
+      "compiler": "glslc",
+      "compiler_version": "2023.8",
+      "flags": [
+        "-O"
+      ],
+      "target_env": "vulkan1.0"
+    },
+    {
+      "artifact": "android_seq2seq_switch_moe_row_dot.spv",
+      "source": "android_seq2seq_switch_moe_row_dot.comp",
+      "compiler": "glslc",
+      "compiler_version": "2023.8",
+      "flags": [
+        "-O"
+      ],
+      "target_env": "vulkan1.0"
+    },
+    {
+      "artifact": "android_seq2seq_switch_moe_router_backward.spv",
+      "source": "android_seq2seq_switch_moe_router_backward.comp",
+      "compiler": "glslc",
+      "compiler_version": "2023.8",
+      "flags": [
+        "-O"
+      ],
+      "target_env": "vulkan1.0"
+    },
+    {
+      "artifact": "android_seq2seq_switch_moe_expert_input_grad.spv",
+      "source": "android_seq2seq_switch_moe_expert_input_grad.comp",
+      "compiler": "glslc",
+      "compiler_version": "2023.8",
+      "flags": [
+        "-O"
+      ],
+      "target_env": "vulkan1.0"
+    },
+    {
+      "artifact": "android_seq2seq_switch_moe_router_weight_grad.spv",
+      "source": "android_seq2seq_switch_moe_router_weight_grad.comp",
+      "compiler": "glslc",
+      "compiler_version": "2023.8",
+      "flags": [
+        "-O"
+      ],
+      "target_env": "vulkan1.0"
+    },
+    {
+      "artifact": "android_projector_input_grad.spv",
+      "source": "android_linear_input_grad.comp",
+      "compiler": "glslc",
+      "compiler_version": "2023.8",
+      "flags": [
+        "-c",
+        "-fshader-stage=compute",
+        "--target-env=vulkan1.1",
+        "-Ishaders",
+        "-O",
+        "-DANDROID_AVX2_PROJECTOR=1"
+      ],
+      "target_env": "vulkan1.1"
+    },
+    {
+      "artifact": "android_projector_weight_grad.spv",
+      "source": "android_linear_weight_grad.comp",
+      "compiler": "glslc",
+      "compiler_version": "2023.8",
+      "flags": [
+        "-c",
+        "-fshader-stage=compute",
+        "--target-env=vulkan1.1",
+        "-Ishaders",
+        "-O",
+        "-DANDROID_AVX2_PROJECTOR=1"
+      ],
+      "target_env": "vulkan1.1"
+    },
+    {
+      "artifact": "android_avx2_moe_softmax.spv",
+      "source": "android_avx2_moe_softmax.comp",
+      "compiler": "glslc",
+      "compiler_version": "2023.8",
+      "flags": [
+        "-c",
+        "-fshader-stage=compute",
+        "--target-env=vulkan1.1",
+        "-Ishaders",
+        "-O"
+      ],
+      "target_env": "vulkan1.1"
+    },
+    {
+      "artifact": "android_avx2_moe_selected_softmax.spv",
+      "source": "android_avx2_moe_softmax.comp",
+      "compiler": "glslc",
+      "compiler_version": "2023.8",
+      "flags": [
+        "-c",
+        "-fshader-stage=compute",
+        "--target-env=vulkan1.1",
+        "-Ishaders",
+        "-O",
+        "-DSELECT_FIRST=1"
+      ],
+      "target_env": "vulkan1.1"
+    },
+    {
+      "artifact": "android_gpt_oss_swiglu_forward.spv",
+      "source": "android_gpt_oss_swiglu_forward.comp",
+      "compiler": "glslc",
+      "compiler_version": "2023.8",
+      "flags": [
+        "-c",
+        "-fshader-stage=compute",
+        "--target-env=vulkan1.1",
+        "-Ishaders",
+        "-O"
+      ],
+      "target_env": "vulkan1.1"
+    },
+    {
+      "artifact": "android_qwen4_ple_gate.spv",
+      "source": "android_qwen4_ple_gate.comp",
+      "compiler": "glslc",
+      "compiler_version": "2023.8",
+      "flags": [
+        "-c",
+        "-fshader-stage=compute",
+        "--target-env=vulkan1.1",
+        "-Ishaders",
+        "-O"
+      ],
+      "target_env": "vulkan1.1"
+    },
+    {
+      "artifact": "android_qwen4_ple_gate_backward.spv",
+      "source": "android_qwen4_ple_gate_backward.comp",
+      "compiler": "glslc",
+      "compiler_version": "2023.8",
+      "flags": [
+        "-c",
+        "-fshader-stage=compute",
+        "--target-env=vulkan1.1",
+        "-Ishaders",
+        "-O"
+      ],
+      "target_env": "vulkan1.1"
+    },
+    {
+      "artifact": "android_attention_forward.spv",
+      "source": "android_attention_forward.comp",
+      "compiler": "glslangValidator",
+      "compiler_version": "16.5.0",
+      "flags": [
+        "-V"
+      ],
+      "target_env": "vulkan1.0"
+    },
+    {
+      "artifact": "android_cross_entropy.spv",
+      "source": "android_cross_entropy.comp",
+      "compiler": "glslc",
+      "compiler_version": "2023.8",
+      "flags": [
+        "-c",
+        "-fshader-stage=compute",
+        "--target-env=vulkan1.1",
+        "-Ishaders",
+        "-O"
+      ],
+      "target_env": "vulkan1.1"
+    },
+    {
+      "artifact": "android_dot.spv",
+      "source": "android_dot.comp",
+      "compiler": "glslc",
+      "compiler_version": "2023.8",
+      "flags": [
+        "-c",
+        "-fshader-stage=compute",
+        "--target-env=vulkan1.1",
+        "-Ishaders",
+        "-O"
+      ],
+      "target_env": "vulkan1.1"
+    },
+    {
+      "artifact": "android_drift.spv",
+      "source": "android_drift.comp",
+      "compiler": "glslc",
+      "compiler_version": "2023.8",
+      "flags": [
+        "-c",
+        "-fshader-stage=compute",
+        "--target-env=vulkan1.1",
+        "-Ishaders",
+        "-O"
+      ],
+      "target_env": "vulkan1.1"
+    },
+    {
+      "artifact": "android_linear.spv",
+      "source": "android_linear.comp",
+      "compiler": "glslc",
+      "compiler_version": "2023.8",
+      "flags": [
+        "-c",
+        "-fshader-stage=compute",
+        "--target-env=vulkan1.1",
+        "-Ishaders",
+        "-O"
+      ],
+      "target_env": "vulkan1.1"
+    },
+    {
+      "artifact": "android_linear_bias.spv",
+      "source": "android_linear_bias.comp",
+      "compiler": "glslc",
+      "compiler_version": "2023.8",
+      "flags": [
+        "-c",
+        "-fshader-stage=compute",
+        "--target-env=vulkan1.1",
+        "-Ishaders",
+        "-O"
+      ],
+      "target_env": "vulkan1.1"
+    },
+    {
+      "artifact": "android_linear_weight_grad.spv",
+      "source": "android_linear_weight_grad.comp",
+      "compiler": "glslc",
+      "compiler_version": "2023.8",
+      "flags": [
+        "-c",
+        "-fshader-stage=compute",
+        "--target-env=vulkan1.1",
+        "-Ishaders",
+        "-O"
+      ],
+      "target_env": "vulkan1.1"
+    },
+    {
+      "artifact": "android_ltm_gate.spv",
+      "source": "android_ltm_gate.comp",
+      "compiler": "glslc",
+      "compiler_version": "2023.8",
+      "flags": [
+        "-c",
+        "-fshader-stage=compute",
+        "--target-env=vulkan1.1",
+        "-Ishaders",
+        "-O"
+      ],
+      "target_env": "vulkan1.1"
+    },
+    {
+      "artifact": "android_rms64.spv",
+      "source": "android_rms64.comp",
+      "compiler": "glslc",
+      "compiler_version": "2023.8",
+      "flags": [
+        "-c",
+        "-fshader-stage=compute",
+        "--target-env=vulkan1.1",
+        "-Ishaders",
+        "-O"
+      ],
+      "target_env": "vulkan1.1"
+    },
+    {
+      "artifact": "android_rwkv_channel.spv",
+      "source": "android_rwkv_channel.comp",
+      "compiler": "glslc",
+      "compiler_version": "2023.8",
+      "flags": [
+        "-c",
+        "-fshader-stage=compute",
+        "--target-env=vulkan1.1",
+        "-Ishaders",
+        "-O"
+      ],
+      "target_env": "vulkan1.1"
+    },
+    {
+      "artifact": "android_rwkv_low_rank.spv",
+      "source": "android_rwkv_low_rank.comp",
+      "compiler": "glslc",
+      "compiler_version": "2023.8",
+      "flags": [
+        "-c",
+        "-fshader-stage=compute",
+        "--target-env=vulkan1.1",
+        "-Ishaders",
+        "-O"
+      ],
+      "target_env": "vulkan1.1"
+    },
+    {
+      "artifact": "android_rwkv_post.spv",
+      "source": "android_rwkv_post.comp",
+      "compiler": "glslc",
+      "compiler_version": "2023.8",
+      "flags": [
+        "-c",
+        "-fshader-stage=compute",
+        "--target-env=vulkan1.1",
+        "-Ishaders",
+        "-O"
+      ],
+      "target_env": "vulkan1.1"
+    },
+    {
+      "artifact": "android_rwkv_time.spv",
+      "source": "android_rwkv_time.comp",
+      "compiler": "glslc",
+      "compiler_version": "2023.8",
+      "flags": [
+        "-c",
+        "-fshader-stage=compute",
+        "--target-env=vulkan1.1",
+        "-Ishaders",
+        "-O"
+      ],
+      "target_env": "vulkan1.1"
+    },
+    {
+      "artifact": "android_small_nll.spv",
+      "source": "android_small_nll.comp",
+      "compiler": "glslc",
+      "compiler_version": "2022.3",
+      "flags": [
+        "-O",
+        "-Ishaders",
+        "--target-env=vulkan1.1"
+      ],
+      "target_env": "vulkan1.1"
+    },
+    {
+      "artifact": "android_welford64.spv",
+      "source": "android_welford64.comp",
+      "compiler": "glslc",
+      "compiler_version": "2023.8",
+      "flags": [
+        "-c",
+        "-fshader-stage=compute",
+        "--target-env=vulkan1.1",
+        "-Ishaders",
+        "-O"
+      ],
+      "target_env": "vulkan1.1"
+    },
+    {
+      "artifact": "falcon_h1_adamw_range.spv",
+      "source": "falcon_h1_adamw_range.comp",
+      "compiler": "glslc",
+      "compiler_version": "2023.8",
+      "flags": [
+        "-O"
+      ],
+      "target_env": "vulkan1.0"
+    },
+    {
+      "artifact": "fp32_to_fp16_native.spv",
+      "source": "fp32_to_fp16_native.comp",
+      "compiler": "glslc",
+      "compiler_version": "2023.8",
+      "flags": [
+        "-fshader-stage=compute",
+        "--target-env=vulkan1.2",
+        "--target-spv=spv1.4",
+        "-O",
+        "-Ishaders"
+      ],
+      "target_env": "vulkan1.2"
+    },
+    {
+      "artifact": "frontend_affine_inference.spv",
+      "source": "frontend_affine_inference.comp",
+      "compiler": "glslc",
+      "compiler_version": "2022.3",
+      "flags": [
+        "-O",
+        "-Ishaders",
+        "--target-env=vulkan1.1"
+      ],
+      "target_env": "vulkan1.1"
+    },
+    {
+      "artifact": "frontend_gelu_inference.spv",
+      "source": "frontend_gelu_inference.comp",
+      "compiler": "glslc",
+      "compiler_version": "2022.3",
+      "flags": [
+        "-O",
+        "-Ishaders",
+        "--target-env=vulkan1.1"
+      ],
+      "target_env": "vulkan1.1"
+    },
+    {
+      "artifact": "gemm_f16_f32_plain.spv",
+      "source": "gemm_f16_f32_plain.comp",
+      "compiler": "glslc",
+      "compiler_version": "2023.8",
+      "flags": [
+        "-fshader-stage=compute",
+        "--target-env=vulkan1.2",
+        "--target-spv=spv1.4",
+        "-O",
+        "-Ishaders"
+      ],
+      "target_env": "vulkan1.2"
+    },
+    {
+      "artifact": "out_norm_inference.spv",
+      "source": "out_norm_inference.comp",
+      "compiler": "glslc",
+      "compiler_version": "2022.3",
+      "flags": [
+        "-O",
+        "-Ishaders",
+        "--target-env=vulkan1.1"
+      ],
+      "target_env": "vulkan1.1"
+    },
+    {
+      "artifact": "transformer_minimax_m3_block_scores.spv",
+      "source": "transformer_minimax_m3_block_scores.comp",
+      "compiler": "glslc",
+      "compiler_version": "2023.8",
+      "flags": [],
+      "target_env": "vulkan1.0"
+    },
+    {
+      "artifact": "transformer_minimax_m3_block_select.spv",
+      "source": "transformer_minimax_m3_block_select.comp",
+      "compiler": "glslc",
+      "compiler_version": "2023.8",
+      "flags": [],
+      "target_env": "vulkan1.0"
+    },
+    {
+      "artifact": "validation/phase_ix_row_packed_forward_20261124/shaders/transformer_attention_forward_rowpacked64_cached_rdna3.spv",
+      "source": "validation/phase_ix_row_packed_forward_20261124/shaders/transformer_attention_forward_rowpacked64_cached_rdna3.comp",
+      "compiler": "glslc",
+      "compiler_version": "2023.8",
+      "flags": [
+        "-fshader-stage=compute",
+        "--target-env=vulkan1.2",
+        "--target-spv=spv1.4",
+        "-O",
+        "-Ishaders"
+      ],
+      "target_env": "vulkan1.2"
+    },
+    {
+      "artifact": "validation/phase_ix_row_packed_forward_20261124/shaders/transformer_attention_forward_rowpacked64_stream_rdna3.spv",
+      "source": "validation/phase_ix_row_packed_forward_20261124/shaders/transformer_attention_forward_rowpacked64_stream_rdna3.comp",
+      "compiler": "glslc",
+      "compiler_version": "2023.8",
+      "flags": [
+        "-fshader-stage=compute",
+        "--target-env=vulkan1.2",
+        "--target-spv=spv1.4",
+        "-O",
+        "-Ishaders"
+      ],
+      "target_env": "vulkan1.2"
+    },
+    {
+      "artifact": "validation/phase_viii_key_blocks/shaders/transformer_attention_backward_key_blockexp_l16_rdna3.spv",
+      "source": "validation/phase_viii_key_blocks/shaders/transformer_attention_backward_key_blockexp_rdna3.comp",
+      "compiler": "glslc",
+      "compiler_version": "2023.8",
+      "flags": [
+        "-fshader-stage=compute",
+        "--target-env=vulkan1.2",
+        "--target-spv=spv1.4",
+        "-O",
+        "-Ishaders",
+        "-DKEY_WORKGROUP_LANES=16"
+      ],
+      "target_env": "vulkan1.2"
+    },
+    {
+      "artifact": "validation/phase_viii_key_blocks/shaders/transformer_attention_backward_key_blockexp_l32_rdna3.spv",
+      "source": "validation/phase_viii_key_blocks/shaders/transformer_attention_backward_key_blockexp_rdna3.comp",
+      "compiler": "glslc",
+      "compiler_version": "2023.8",
+      "flags": [
+        "-fshader-stage=compute",
+        "--target-env=vulkan1.2",
+        "--target-spv=spv1.4",
+        "-O",
+        "-Ishaders",
+        "-DKEY_WORKGROUP_LANES=32"
+      ],
+      "target_env": "vulkan1.2"
+    },
+    {
+      "artifact": "validation/phase_viii_key_blocks/shaders/transformer_attention_backward_key_blockexp_l64_rdna3.spv",
+      "source": "validation/phase_viii_key_blocks/shaders/transformer_attention_backward_key_blockexp_rdna3.comp",
+      "compiler": "glslc",
+      "compiler_version": "2023.8",
+      "flags": [
+        "-fshader-stage=compute",
+        "--target-env=vulkan1.2",
+        "--target-spv=spv1.4",
+        "-O",
+        "-Ishaders",
+        "-DKEY_WORKGROUP_LANES=64"
+      ],
+      "target_env": "vulkan1.2"
+    },
+    {
+      "artifact": "validation/phase_viii_key_blocks/shaders/transformer_attention_backward_key_blockexp_l8_rdna3.spv",
+      "source": "validation/phase_viii_key_blocks/shaders/transformer_attention_backward_key_blockexp_rdna3.comp",
+      "compiler": "glslc",
+      "compiler_version": "2023.8",
+      "flags": [
+        "-fshader-stage=compute",
+        "--target-env=vulkan1.2",
+        "--target-spv=spv1.4",
+        "-O",
+        "-Ishaders",
+        "-DKEY_WORKGROUP_LANES=8"
+      ],
+      "target_env": "vulkan1.2"
+    },
+    {
+      "artifact": "validation/phase_xi_channel_tiling_20261125/shaders/key_chantile_c128_u0.spv",
+      "source": "validation/phase_xi_channel_tiling_20261125/shaders/transformer_attention_backward_key_chantile_rdna3.comp",
+      "compiler": "glslc",
+      "compiler_version": "2023.8",
+      "flags": [
+        "-fshader-stage=compute",
+        "--target-env=vulkan1.2",
+        "--target-spv=spv1.4",
+        "-O",
+        "-Ishaders",
+        "-DXI_CHANNEL_CHUNK=128",
+        "-DXI_CHANNEL_BLOCKS=1",
+        "-DXI_UNROLL_CHANNEL=0"
+      ],
+      "target_env": "vulkan1.2"
+    },
+    {
+      "artifact": "validation/phase_xi_channel_tiling_20261125/shaders/key_chantile_c16_u0.spv",
+      "source": "validation/phase_xi_channel_tiling_20261125/shaders/transformer_attention_backward_key_chantile_rdna3.comp",
+      "compiler": "glslc",
+      "compiler_version": "2023.8",
+      "flags": [
+        "-fshader-stage=compute",
+        "--target-env=vulkan1.2",
+        "--target-spv=spv1.4",
+        "-O",
+        "-Ishaders",
+        "-DXI_CHANNEL_CHUNK=16",
+        "-DXI_CHANNEL_BLOCKS=8",
+        "-DXI_UNROLL_CHANNEL=0"
+      ],
+      "target_env": "vulkan1.2"
+    },
+    {
+      "artifact": "validation/phase_xi_channel_tiling_20261125/shaders/key_chantile_c16_u1.spv",
+      "source": "validation/phase_xi_channel_tiling_20261125/shaders/transformer_attention_backward_key_chantile_rdna3.comp",
+      "compiler": "glslc",
+      "compiler_version": "2023.8",
+      "flags": [
+        "-fshader-stage=compute",
+        "--target-env=vulkan1.2",
+        "--target-spv=spv1.4",
+        "-O",
+        "-Ishaders",
+        "-DXI_CHANNEL_CHUNK=16",
+        "-DXI_CHANNEL_BLOCKS=8",
+        "-DXI_UNROLL_CHANNEL=1"
+      ],
+      "target_env": "vulkan1.2"
+    },
+    {
+      "artifact": "validation/phase_xi_channel_tiling_20261125/shaders/key_chantile_c32_u0.spv",
+      "source": "validation/phase_xi_channel_tiling_20261125/shaders/transformer_attention_backward_key_chantile_rdna3.comp",
+      "compiler": "glslc",
+      "compiler_version": "2023.8",
+      "flags": [
+        "-fshader-stage=compute",
+        "--target-env=vulkan1.2",
+        "--target-spv=spv1.4",
+        "-O",
+        "-Ishaders",
+        "-DXI_CHANNEL_CHUNK=32",
+        "-DXI_CHANNEL_BLOCKS=4",
+        "-DXI_UNROLL_CHANNEL=0"
+      ],
+      "target_env": "vulkan1.2"
+    },
+    {
+      "artifact": "validation/phase_xi_channel_tiling_20261125/shaders/key_chantile_c32_u1.spv",
+      "source": "validation/phase_xi_channel_tiling_20261125/shaders/transformer_attention_backward_key_chantile_rdna3.comp",
+      "compiler": "glslc",
+      "compiler_version": "2023.8",
+      "flags": [
+        "-fshader-stage=compute",
+        "--target-env=vulkan1.2",
+        "--target-spv=spv1.4",
+        "-O",
+        "-Ishaders",
+        "-DXI_CHANNEL_CHUNK=32",
+        "-DXI_CHANNEL_BLOCKS=4",
+        "-DXI_UNROLL_CHANNEL=1"
+      ],
+      "target_env": "vulkan1.2"
+    },
+    {
+      "artifact": "validation/phase_xi_channel_tiling_20261125/shaders/key_chantile_c4_u0.spv",
+      "source": "validation/phase_xi_channel_tiling_20261125/shaders/transformer_attention_backward_key_chantile_rdna3.comp",
+      "compiler": "glslc",
+      "compiler_version": "2023.8",
+      "flags": [
+        "-fshader-stage=compute",
+        "--target-env=vulkan1.2",
+        "--target-spv=spv1.4",
+        "-O",
+        "-Ishaders",
+        "-DXI_CHANNEL_CHUNK=4",
+        "-DXI_CHANNEL_BLOCKS=32",
+        "-DXI_UNROLL_CHANNEL=0"
+      ],
+      "target_env": "vulkan1.2"
+    },
+    {
+      "artifact": "validation/phase_xi_channel_tiling_20261125/shaders/key_chantile_c4_u1.spv",
+      "source": "validation/phase_xi_channel_tiling_20261125/shaders/transformer_attention_backward_key_chantile_rdna3.comp",
+      "compiler": "glslc",
+      "compiler_version": "2023.8",
+      "flags": [
+        "-fshader-stage=compute",
+        "--target-env=vulkan1.2",
+        "--target-spv=spv1.4",
+        "-O",
+        "-Ishaders",
+        "-DXI_CHANNEL_CHUNK=4",
+        "-DXI_CHANNEL_BLOCKS=32",
+        "-DXI_UNROLL_CHANNEL=1"
+      ],
+      "target_env": "vulkan1.2"
+    },
+    {
+      "artifact": "validation/phase_xi_channel_tiling_20261125/shaders/key_chantile_c8_u0.spv",
+      "source": "validation/phase_xi_channel_tiling_20261125/shaders/transformer_attention_backward_key_chantile_rdna3.comp",
+      "compiler": "glslc",
+      "compiler_version": "2023.8",
+      "flags": [
+        "-fshader-stage=compute",
+        "--target-env=vulkan1.2",
+        "--target-spv=spv1.4",
+        "-O",
+        "-Ishaders",
+        "-DXI_CHANNEL_CHUNK=8",
+        "-DXI_CHANNEL_BLOCKS=16",
+        "-DXI_UNROLL_CHANNEL=0"
+      ],
+      "target_env": "vulkan1.2"
+    },
+    {
+      "artifact": "validation/phase_xi_channel_tiling_20261125/shaders/key_chantile_c8_u1.spv",
+      "source": "validation/phase_xi_channel_tiling_20261125/shaders/transformer_attention_backward_key_chantile_rdna3.comp",
+      "compiler": "glslc",
+      "compiler_version": "2023.8",
+      "flags": [
+        "-fshader-stage=compute",
+        "--target-env=vulkan1.2",
+        "--target-spv=spv1.4",
+        "-O",
+        "-Ishaders",
+        "-DXI_CHANNEL_CHUNK=8",
+        "-DXI_CHANNEL_BLOCKS=16",
+        "-DXI_UNROLL_CHANNEL=1"
+      ],
+      "target_env": "vulkan1.2"
+    },
+    {
+      "artifact": "validation/phase_xix_query_scratch_reuse_20261127/shaders/q_scratchreuse.spv",
+      "source": "validation/phase_xix_query_scratch_reuse_20261127/shaders/transformer_attention_backward_query_rdna3_dqunroll_scratchreuse.comp",
+      "compiler": "glslc",
+      "compiler_version": "2023.8",
+      "flags": [
+        "-fshader-stage=compute",
+        "--target-env=vulkan1.2",
+        "--target-spv=spv1.4",
+        "-O",
+        "-Ishaders"
+      ],
+      "target_env": "vulkan1.2"
+    },
+    {
+      "artifact": "validation/phase_xvii_v028_optimization_discovery_20261126/shaders/q_dqunroll.spv",
+      "source": "validation/phase_xvii_v028_optimization_discovery_20261126/shaders/transformer_attention_backward_query_rdna3_dqunroll.comp",
+      "compiler": "glslc",
+      "compiler_version": "2023.8",
+      "flags": [
+        "-fshader-stage=compute",
+        "--target-env=vulkan1.2",
+        "--target-spv=spv1.4",
+        "-O",
+        "-Ishaders"
+      ],
+      "target_env": "vulkan1.2"
+    },
+    {
+      "artifact": "validation/phase_xvii_v028_optimization_discovery_20261126/shaders/q_rebuild.spv",
+      "source": "transformer_attention_backward_query_rdna3.comp",
+      "compiler": "glslc",
+      "compiler_version": "2023.8",
+      "flags": [
+        "-fshader-stage=compute",
+        "--target-env=vulkan1.2",
+        "--target-spv=spv1.4",
+        "-O",
+        "-Ishaders"
+      ],
+      "target_env": "vulkan1.2"
+    },
+    {
+      "artifact": "wmma_gemm_f16_f16acc.spv",
+      "source": "wmma_gemm_f16_f16acc.comp",
+      "compiler": "glslc",
+      "compiler_version": "2023.8",
+      "flags": [
+        "-fshader-stage=compute",
+        "--target-env=vulkan1.2",
+        "--target-spv=spv1.4",
+        "-O",
+        "-Ishaders"
+      ],
+      "target_env": "vulkan1.2"
+    },
+    {
+      "artifact": "wmma_gemm_f16_f16acc_twobank.spv",
+      "source": "wmma_gemm_f16_f16acc_twobank.comp",
+      "compiler": "glslc",
+      "compiler_version": "2023.8",
+      "flags": [
+        "-fshader-stage=compute",
+        "--target-env=vulkan1.2",
+        "--target-spv=spv1.4",
+        "-O",
+        "-Ishaders"
+      ],
+      "target_env": "vulkan1.2"
+    },
+    {
+      "artifact": "wmma_gemm_f16_f16acc_twowave.spv",
+      "source": "wmma_gemm_f16_f16acc_twowave.comp",
+      "compiler": "glslc",
+      "compiler_version": "2023.8",
+      "flags": [
+        "-fshader-stage=compute",
+        "--target-env=vulkan1.2",
+        "--target-spv=spv1.4",
+        "-O",
+        "-Ishaders"
+      ],
+      "target_env": "vulkan1.2"
+    },
+    {
+      "artifact": "wmma_gemm_f16_f16acc_twowave_p3.spv",
+      "source": "wmma_gemm_f16_f16acc_twowave_p3.comp",
+      "compiler": "glslc",
+      "compiler_version": "2023.8",
+      "flags": [
+        "-Ishaders",
+        "--target-env=vulkan1.2"
+      ],
+      "target_env": "vulkan1.2"
+    },
+    {
+      "artifact": "wmma_gemm_f16_f16acc_twowave_p3_c1.spv",
+      "source": "wmma_gemm_f16_f16acc_twowave_p3_c1.comp",
+      "compiler": "glslc",
+      "compiler_version": "2023.8",
+      "flags": [
+        "-Ishaders",
+        "--target-env=vulkan1.2"
+      ],
+      "target_env": "vulkan1.2"
+    },
+    {
+      "artifact": "wmma_gemm_f16_f32acc.spv",
+      "source": "wmma_gemm_f16_f32acc.comp",
+      "compiler": "glslc",
+      "compiler_version": "2023.8",
+      "flags": [
+        "-fshader-stage=compute",
+        "--target-env=vulkan1.2",
+        "--target-spv=spv1.4",
+        "-O",
+        "-Ishaders"
+      ],
+      "target_env": "vulkan1.2"
+    },
+    {
+      "artifact": "android_gpt_oss_swiglu_backward.spv",
+      "source": "android_gpt_oss_swiglu_backward.comp",
+      "compiler": "glslc",
+      "compiler_version": "2023.8",
+      "flags": [
+        "-c",
+        "-fshader-stage=compute",
+        "--target-env=vulkan1.1",
+        "-Ishaders",
+        "-O"
+      ],
+      "target_env": "vulkan1.1"
+    },
+    {
+      "artifact": "android_sigmoid_forward.spv",
+      "source": "android_sigmoid_forward.comp",
+      "compiler": "glslc",
+      "compiler_version": "2023.8",
+      "flags": [],
+      "target_env": "vulkan1.0"
+    },
+    {
+      "artifact": "android_sigmoid_backward.spv",
+      "source": "android_sigmoid_backward.comp",
+      "compiler": "glslc",
+      "compiler_version": "2023.8",
+      "flags": [],
+      "target_env": "vulkan1.0"
+    },
+    {
+      "artifact": "android_transformer_attention_gate_forward.spv",
+      "source": "android_transformer_attention_gate_forward.comp",
+      "compiler": "glslc",
+      "compiler_version": "2023.8",
+      "flags": [],
+      "target_env": "vulkan1.0"
+    },
+    {
+      "artifact": "android_transformer_attention_gate_backward.spv",
+      "source": "android_transformer_attention_gate_backward.comp",
+      "compiler": "glslc",
+      "compiler_version": "2023.8",
+      "flags": [],
+      "target_env": "vulkan1.0"
+    },
+    {
+      "artifact": "android_moe_router_backward_sigmoid.spv",
+      "source": "android_moe_router_backward_sigmoid.comp",
       "compiler": "glslangValidator",
       "compiler_version": "15.3.0",
       "flags": [
@@ -7414,8 +9104,8 @@
       "target_env": "vulkan1.0"
     },
     {
-      "artifact": "image_text_gpt2_avx512_amd_rdna3.spv",
-      "source": "image_text_gpt2_avx512_amd_rdna3.comp",
+      "artifact": "android_transformer_moe_row_dot_reference.spv",
+      "source": "android_transformer_moe_row_dot_reference.comp",
       "compiler": "glslangValidator",
       "compiler_version": "15.3.0",
       "flags": [
@@ -7426,252 +9116,38 @@
       "target_env": "vulkan1.0"
     },
     {
-      "artifact": "image_text_gpt2_backward_avx512_amd_rdna3.spv",
-      "source": "image_text_gpt2_avx512_amd_rdna3.comp",
-      "compiler": "glslangValidator",
-      "compiler_version": "15.3.0",
+      "artifact": "falcon_h1_cross_entropy_parallel.spv",
+      "source": "transformer_cross_entropy_parallel.comp",
+      "compiler": "glslc",
+      "compiler_version": "2023.8",
       "flags": [
-        "-V",
-        "-S",
-        "comp",
-        "-DRDNA3_GPT2_BACKWARD=1"
+        "-fshader-stage=compute",
+        "--target-env=vulkan1.0",
+        "-DHIERARCHOS_LOG_SOFTMAX_GRAD=1"
       ],
       "target_env": "vulkan1.0"
     },
     {
-      "artifact": "image_text_clip_backward_avx512_amd_rdna3.spv",
-      "source": "image_text_clip_backward_avx512_amd_rdna3.comp",
-      "compiler": "glslangValidator",
-      "compiler_version": "15.3.0",
+      "artifact": "falcon_h1_cross_entropy_parallel_lanes16.spv",
+      "source": "transformer_cross_entropy_parallel.comp",
+      "compiler": "glslc",
+      "compiler_version": "2023.8",
       "flags": [
-        "-V",
-        "-S",
-        "comp",
-        "-DRDNA3_EAGER_BACKWARD=1"
-      ],
-      "target_env": "vulkan1.0"
-    },
-    {
-      "artifact": "image_text_cross_entropy_avx512_amd_rdna3.spv",
-      "source": "image_text_cross_entropy_avx512_amd_rdna3.comp",
-      "compiler": "glslangValidator",
-      "compiler_version": "15.3.0",
-      "flags": [
-        "-V",
-        "-S",
-        "comp",
+        "-fshader-stage=compute",
+        "--target-env=vulkan1.0",
         "-DHIERARCHOS_LOG_SOFTMAX_GRAD=1",
         "-DHIERARCHOS_LOG_SOFTMAX_LANES=16"
       ],
       "target_env": "vulkan1.0"
     },
     {
-      "artifact": "image_text_new_gelu_backward_avx512_amd_rdna3.spv",
-      "source": "image_text_new_gelu_backward_avx512_amd_rdna3.comp",
-      "compiler": "glslangValidator",
-      "compiler_version": "15.3.0",
+      "artifact": "transformer_cross_entropy_parallel.spv",
+      "source": "transformer_cross_entropy_parallel.comp",
+      "compiler": "glslc",
+      "compiler_version": "2023.8",
       "flags": [
-        "-V",
-        "-S",
-        "comp"
-      ],
-      "target_env": "vulkan1.0"
-    },
-    {
-      "artifact": "image_text_new_gelu_forward_avx512_amd_rdna3.spv",
-      "source": "image_text_new_gelu_backward_avx512_amd_rdna3.comp",
-      "compiler": "glslangValidator",
-      "compiler_version": "15.3.0",
-      "flags": [
-        "-V",
-        "-S",
-        "comp",
-        "-DRDNA3_NEW_GELU_FORWARD=1"
-      ],
-      "target_env": "vulkan1.0"
-    },
-    {
-      "artifact": "image_text_adamw_avx512_amd_rdna3.spv",
-      "source": "image_text_adamw_avx512_amd_rdna3.comp",
-      "compiler": "glslangValidator",
-      "compiler_version": "15.3.0",
-      "flags": [
-        "-V",
-        "-S",
-        "comp",
-        "--target-env",
-        "vulkan1.1",
-        "-Ishaders"
-      ],
-      "target_env": "vulkan1.1"
-    },
-    {
-      "artifact": "image_text_bias_grad_avx512_amd_rdna3.spv",
-      "source": "image_text_bias_grad_avx512_amd_rdna3.comp",
-      "compiler": "glslangValidator",
-      "compiler_version": "15.3.0",
-      "flags": [
-        "-V",
-        "-S",
-        "comp"
-      ],
-      "target_env": "vulkan1.0"
-    },
-    {
-      "artifact": "rdna3_scalar_log_probe.spv",
-      "source": "rdna3_scalar_log_probe.comp",
-      "compiler": "glslangValidator",
-      "compiler_version": "15.3.0",
-      "flags": [
-        "-V",
-        "-S",
-        "comp"
-      ],
-      "target_env": "vulkan1.0"
-    },
-    {
-      "artifact": "image_text_gpt2_packed8_avx512_amd_rdna3.spv",
-      "source": "image_text_gpt2_avx512_amd_rdna3.comp",
-      "compiler": "glslangValidator",
-      "compiler_version": "15.3.0",
-      "flags": [
-        "-V",
-        "-S",
-        "comp",
-        "-DRDNA3_GPT2_PACKED_FORWARD=1"
-      ],
-      "target_env": "vulkan1.0"
-    },
-    {
-      "artifact": "transformer_attention_gpt2_avx2_forward_amd_rdna3.spv",
-      "source": "transformer_attention_gpt2_avx2_forward_amd_rdna3.comp",
-      "compiler": "glslangValidator",
-      "compiler_version": "15.3.0",
-      "flags": [
-        "-V",
-        "--target-env",
-        "vulkan1.1",
-        "-DHIERARCHOS_CPU_ATTENTION_RECIPROCAL=1",
-        "-DHIERARCHOS_CPU_ATTENTION_SHORT_SDPA=1"
-      ],
-      "target_env": "vulkan1.1"
-    },
-    {
-      "artifact": "transformer_attention_gpt2_avx2_backward_amd_rdna3.spv",
-      "source": "transformer_attention_gpt2_avx2_backward_amd_rdna3.comp",
-      "compiler": "glslangValidator",
-      "compiler_version": "15.3.0",
-      "flags": [
-        "-V",
-        "--target-env",
-        "vulkan1.1",
-        "-DHIERARCHOS_CPU_ATTENTION_RECIPROCAL=1",
-        "-DHIERARCHOS_CPU_ATTENTION_SHORT_SDPA=1"
-      ],
-      "target_env": "vulkan1.1"
-    },
-    {
-      "artifact": "vision_gelu_tanh_backward_amd_rdna3.spv",
-      "source": "vision_gelu_tanh_backward_amd_rdna3.comp",
-      "compiler": "glslangValidator",
-      "compiler_version": "15.3.0",
-      "flags": [
-        "-V",
-        "-S",
-        "comp"
-      ],
-      "target_env": "vulkan1.0"
-    },
-    {
-      "artifact": "transformer_deepseek_v41_hc_split_avx2_amd_rdna3.spv",
-      "source": "transformer_deepseek_v41_hc_split_amd_rdna3.comp",
-      "compiler": "glslangValidator",
-      "compiler_version": "15.3.0",
-      "flags": [
-        "-V",
-        "--target-env",
-        "vulkan1.1",
-        "-DHIERARCHOS_V41_CPU_AVX2=1"
-      ],
-      "target_env": "vulkan1.1"
-    },
-    {
-      "artifact": "transformer_deepseek_v41_hc_split_grad_avx2_amd_rdna3.spv",
-      "source": "transformer_deepseek_v41_hc_split_grad_amd_rdna3.comp",
-      "compiler": "glslangValidator",
-      "compiler_version": "15.3.0",
-      "flags": [
-        "-V",
-        "--target-env",
-        "vulkan1.1",
-        "-DHIERARCHOS_V41_CPU_AVX2=1"
-      ],
-      "target_env": "vulkan1.1"
-    },
-    {
-      "artifact": "transformer_deepseek_v41_hc_split_grad_cached_avx2_amd_rdna3.spv",
-      "source": "transformer_deepseek_v41_hc_split_grad_amd_rdna3.comp",
-      "compiler": "glslangValidator",
-      "compiler_version": "15.3.0",
-      "flags": [
-        "-V",
-        "--target-env",
-        "vulkan1.1",
-        "-DHIERARCHOS_V41_CPU_AVX2=1",
-        "-DHIERARCHOS_V41_HC_CACHE=1"
-      ],
-      "target_env": "vulkan1.1"
-    },
-    {
-      "artifact": "transformer_deepseek_v41_mixed_swiglu_grad_avx2_amd_rdna3.spv",
-      "source": "transformer_deepseek_v41_mixed_swiglu_grad_amd_rdna3.comp",
-      "compiler": "glslangValidator",
-      "compiler_version": "15.3.0",
-      "flags": [
-        "-V",
-        "--target-env",
-        "vulkan1.1",
-        "-DHIERARCHOS_V41_CPU_AVX2=1"
-      ],
-      "target_env": "vulkan1.1"
-    },
-    {
-      "artifact": "transformer_deepseek_v41_input_grad_avx2_amd_rdna3.spv",
-      "source": "transformer_deepseek_v41_head_input_grad_avx2_amd_rdna3.comp",
-      "compiler": "glslangValidator",
-      "compiler_version": "15.3.0",
-      "flags": [
-        "-V",
-        "--target-env",
-        "vulkan1.1",
-        "-DHIERARCHOS_V41_CPU_AVX2=1",
-        "-DV41_INPUT_GRAD_UNSTREAMED=1"
-      ],
-      "target_env": "vulkan1.1"
-    },
-    {
-      "artifact": "transformer_deepseek_v41_head_input_grad_avx2_amd_rdna3.spv",
-      "source": "transformer_deepseek_v41_head_input_grad_avx2_amd_rdna3.comp",
-      "compiler": "glslangValidator",
-      "compiler_version": "15.3.0",
-      "flags": [
-        "-V",
-        "--target-env",
-        "vulkan1.1",
-        "-DHIERARCHOS_V41_CPU_AVX2=1"
-      ],
-      "target_env": "vulkan1.1"
-    },
-    {
-      "artifact": "vision_siglip_backward_avx2_amd_rdna3.spv",
-      "source": "vision_siglip_backward_avx2_amd_rdna3.comp",
-      "compiler": "glslangValidator",
-      "compiler_version": "15.3.0",
-      "flags": [
-        "-V",
-        "-S",
-        "comp",
-        "-DRDNA3_EAGER_BACKWARD=1"
+        "-fshader-stage=compute",
+        "--target-env=vulkan1.0"
       ],
       "target_env": "vulkan1.0"
     }
