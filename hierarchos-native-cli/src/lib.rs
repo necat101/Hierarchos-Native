@@ -6347,13 +6347,6 @@ fn run_ckpt_to_inference(mut argv: VecDeque<OsString>) -> Result<u8, String> {
     Ok(0)
 }
 
-fn repo_root() -> PathBuf {
-    PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-        .parent()
-        .unwrap_or_else(|| Path::new("."))
-        .to_path_buf()
-}
-
 fn platform_executable(name: &str) -> String {
     if cfg!(windows) {
         format!("{name}.exe")
@@ -6374,19 +6367,6 @@ fn find_vulkan_executable(binary: &str) -> Option<PathBuf> {
             candidates.push(exe_dir.join(&name));
         }
     }
-    let root = repo_root();
-    candidates.push(
-        root.join("hierarchos-vulkan")
-            .join("target")
-            .join("release")
-            .join(&name),
-    );
-    candidates.push(
-        root.join("hierarchos-vulkan")
-            .join("target")
-            .join("debug")
-            .join(&name),
-    );
     candidates.into_iter().find(|path| path.is_file())
 }
 

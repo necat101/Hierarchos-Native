@@ -2,11 +2,11 @@
 
 ## Requirements
 
-- 64-bit arm64 Android device, Android 11 or newer (minSdk 30; the
-  v0.3.0-rc.5 candidate is tested on Android 17).
-- Vulkan 1.1+ compute. The Vulkan compute probe must pass; without it the
-  Models and Training pages explain that jobs cannot run.
-- Enough free memory for the model (see the estimate shown per model) and free
+- 64-bit arm64 Android device, Android 11 or newer (minSdk 30; tested on
+  Android 17).
+- Vulkan 1.1+ compute. The compute probe must pass; without it the Models and
+  Training pages explain that jobs cannot run.
+- Enough free memory for the model (an estimate is shown per model) and free
   app storage for models, datasets and checkpoints.
 - **FP32 compute only.** FP16/BF16 weights are converted on load where the
   loader supports them; quantized weights are not supported on Android.
@@ -15,46 +15,84 @@ No root, ADB, Device Bridge, desktop host or battery exemption is required for
 ordinary use. Local models need no network; Hugging Face downloads use HTTPS
 and the normal `INTERNET` permission.
 
+This guide describes the `0.3.0-rc.11` candidate (versionCode 30011). It is a
+local release candidate; the unsigned APK requires owner signing before
+distribution.
+
 ## First launch
 
-The Home page shows a short welcome guide with actions to import a local
-model, download a model, open the model library, start a conversation and
-fine-tune a model. The guide can be skipped ("Skip guide") and reopened from
-**Settings → Show welcome guide again**. Home also shows local compute
-readiness (FP32), memory, free storage, device model and the active model.
-Navigation tabs are **Home, Models, Chat, Training, Device and Settings**.
-The About panel in Settings shows the installed app version.
+Home gives a short welcome guide with actions to import a local model,
+download a model, start a conversation and fine-tune a model. The guide can be
+skipped ("Skip guide") and reopened from **Settings → Show welcome guide
+again**. Home also shows compute readiness (FP32), memory, free storage, device
+model and the active model. Navigation pages are **Home, Models, Chat,
+Training, Device and Settings**. The About panel in Settings shows the installed
+app version.
 
 ## Models
 
-- **Import a local model**: choose `config.json`, `tokenizer.json`,
-  `model.safetensors` and optional `tokenizer_config.json` together with the
-  Android system picker. Studio copies the package once to private storage and
-  re-hashes it in bounded reads. Symbolic links, missing files, sharded index
-  files, wrong tokenizer IDs and truncated SafeTensors are rejected.
-  Sharded packages are supported: select `model.safetensors.index.json`
-  together with every `.safetensors` shard it lists.
+- **Import a model**: choose `model.safetensors` (or
+  `model.safetensors.index.json` together with every `.safetensors` shard it
+  lists), `tokenizer.json`, one `config.json` and, if present,
+  `tokenizer_config.json` with the Android system picker. Studio copies the
+  package once to private storage and verifies it before use. Symbolic links,
+  missing files, wrong tokenizer IDs and truncated SafeTensors are rejected
+  with an actionable message. Sharded models are supported on Android.
 - **Download from Hugging Face**: enter a public `owner/model` id and optional
-  revision. Check repository resolves the immutable commit, required files,
-  size and compatibility before downloading. Downloads stream only the required
-  files into the Studio cache, show byte progress, support cancellation, resume
+  revision. Studio resolves the immutable commit, required files, size and
+  compatibility before downloading. Downloads stream only the required files
+  into private storage, show byte progress, support cancellation, resume
   `.part` files with validated Range requests, retry recoverable network
   errors, check storage with a 64 MiB reserve, verify sizes and SHA-256 digests,
   and reuse a verified cached copy. Gated/private repositories report that they
   need authorized access; Studio never bypasses repository access controls and
   never downloads or executes repository Python code.
 - Each model lists tensor count, weight size, FP32 precision, approximate load
-  memory (weights), context, format, architecture, training eligibility and
-  adapter inference support.
+  memory (weights), context, architecture, training eligibility and adapter
+  inference support. Select a model to check its capabilities. After
+  selection, open **Chat** to load it with the first message, or **Training**
+  to train.
 - **Select** a model; **Unload model** releases Vulkan buffers while keeping the
   selection; **Release model** (Settings) deselects and releases. Changing the
   base model releases the previous session. A LoRA adapter is attached to one
   base model and is never shown as a standalone model.
+- If load fails because of memory, the message explains how much is needed and
+  what to try: unload the model, shorten the request, or enable streamed
+  weights for chat. Errors caused by a graphics driver reset unload the model
+  so the next try starts clean.
+
+## Chat and inference
+
+- The selected model name and loaded state appear above the chat controls;
+  **Change model** returns to Models.
+- Type a message, set **Reply length (tokens)** and press **Generate**.
+  Generation is greedy and stops at end-of-sequence tokens from the model
+  configuration.
+- **Stop safely** cancels at the next safe token boundary.
+- Conversation history is saved per model. **New conversation** clears the
+  saved history after confirmation; the model and adapter stay attached.
+- **Copy reply** copies the last reply. **Clear prompt and result** clears the
+  form and last result.
+- **Stream weights from storage** (Chat and Settings) reduces memory for some
+  chat workloads; it can be slower and cannot be used with adapter inference or
+  training.
+- **Import adapter ZIP** accepts an adapter exported by Android Studio or
+  Desktop Studio. The base-model identity and tensor inventory are verified
+  before the adapter becomes active. An incompatible, malformed or incomplete
+  adapter is rejected with an explanation; the current base model and adapter
+  stay unchanged. Use **Unload adapter** to return to base inference.
+- If the message plus requested reply exceeds the model context window, the
+  app explains the limit; shorten the message, reduce Reply length, or start a
+  new conversation.
+- Reliability behavior from rc.6–rc.10 is preserved: phase checkpoints bound
+  deferred work, resident graphs are reused for compatible requests, memory
+  admission runs before loading, and low memory/thermal events release retained
+  state safely.
 
 ## Datasets
 
 Import a JSONL file with the system picker. The provider stream is staged once
-into private storage in 256 KiB chunks with progress, cancellation and a free
+into private storage in bounded chunks with progress, cancellation and a free
 space check. Validation is streaming and disk-backed (no aggregate size,
 record or token ceiling; one record is limited to 64 MiB). Malformed UTF-8,
 JSON, fields and token IDs are reported with line numbers; short rows are
@@ -67,79 +105,80 @@ selected model.
 - Presets: **Recommended** (LoRA rank 16), **Balanced** (rank 8), **Low memory**
   (rank 2, shorter sequence); **Advanced** lets you edit every field.
 - The Training page separates common controls from **Advanced**. Choose the
-  training method with **LoRA (adapter)** or **Full training (all weights)**
-  when the model supports them, pick a preset, then set **Learning rate**,
-  **Steps**, **Sequence length**, **Batch size** and **LoRA rank** (alpha is
-  set to 2× rank automatically). Fields shown are only those the native
-  trainer implements; resume options appear for compatible checkpoints.
-- Not implemented by the backend and therefore **not offered**: epochs, weight
+  method with **LoRA (adapter)** or **Full training (all weights)** when the
+  model supports them, pick a preset, then set **Learning rate**, **Steps**,
+  **Sequence length**, **Batch size** and **LoRA rank** (alpha is set to 2×
+  rank automatically). Fields shown are only those the native trainer
+  implements; resume options appear for compatible checkpoints.
+- **Validate dataset** checks records and reports the estimated training memory
+  before you start.
+- Not implemented by the backend and therefore not offered: epochs, weight
   decay, gradient clipping, gradient accumulation, dropout, optimizer choice
-  (AdamW FP32), LoRA target-module selection. Nothing is silently substituted.
+  (AdamW FP32) and LoRA target-module selection. Nothing is silently
+  substituted.
 - A preflight line shows base model, dataset/field, output folder and active
-  policy before starting. Dataset validation reports valid records and
-  full-training memory estimate.
+  policy before starting. The saved training configuration is restored after
+  restart.
 - Keep Studio in the foreground while training. Leaving Studio stops the job at
-  the next safe optimizer boundary; committed checkpoints are kept.
+  the next safe optimizer boundary; committed checkpoints are kept. Use
+  **Resume latest LoRA** or **Resume full training** (when available) after
+  reopening.
 
-## Output folder and SafeTensors export
+## Checkpoints, output folder and SafeTensors export
 
-1. On **Training**, press **Choose output folder…** and pick a folder in Android's
+Internal checkpoints are saved privately inside Studio first. Exporting copies
+the latest checkpoint into a new folder at the destination you choose. The UI
+shows the destination before export and explains that existing models are never
+overwritten.
+
+1. Press **Choose output folder…** on Training and pick a folder in Android's
    system picker. Studio persists read/write access and shows the destination.
 2. **Export latest checkpoint to folder** creates a new subfolder
-   `Hierarchos-<id8>-<yyyyMMdd-HHmmss>[-n]` (never overwrites an existing model).
+   `Hierarchos-<id8>-<yyyyMMdd-HHmmss>[-n]`.
    - LoRA checkpoint: `adapter_config.json`, `adapter_model.safetensors`,
-     `adapter_identity.json`, `android.json`,
+     `adapter_identity.json`, `android.json` and
      `hierarchos_adapter_optimizer.safetensors` (when present).
-   - Full checkpoint (verified in v0.3.0-rc.3; Java exporter unchanged in rc.4 and rc.5): a Hugging Face-loadable package with
-     `model.safetensors` (weights only, standard HF tensor names and shapes,
-     FP32, tied embeddings preserved, no optimizer or adapter tensors),
-     `config.json`, `tokenizer.json`, `tokenizer_config.json`,
-     `hierarchos-checkpoint.zip` (native weights + AdamW moments + training
-     position for exact resume on Android) and `manifest.json` (`schema:
-     hierarchos-safetensors-export-v1`) with per-file size and SHA-256, entry
-     `role` (`modelWeights`, `modelMetadata`, `nativeCheckpointArchive`),
-     device read-back verification and `portableModel`
-     (`format: safetensors`, `weights: model.safetensors`,
+   - Full checkpoint: a Hugging Face-loadable package with `model.safetensors`
+     (weights only, standard tensor names and shapes, FP32, tied embeddings
+     preserved, no optimizer or adapter tensors), `config.json`,
+     `tokenizer.json`, `tokenizer_config.json`,
+     `hierarchos-checkpoint.zip` (native weights, AdamW moments and training
+     position for exact resume on Android) and `manifest.json`
+     (`schema: hierarchos-safetensors-export-v1`) with per-file size and
+     SHA-256, file roles, device read-back verification and a `portableModel`
+     description (`format: safetensors`, `weights: model.safetensors`,
      `optimizerStateIncluded: false`,
      `nativeCheckpointArchive: hierarchos-checkpoint.zip`). Native weight and
-     optimizer shards are kept only inside the ZIP and are never written
-     loose as model weights.
-   Device-verified on v0.3.0-rc.3: 6 files (`model.safetensors`,
-   `config.json`, `tokenizer.json`, `tokenizer_config.json`,
-   `hierarchos-checkpoint.zip`, `manifest.json`), read-back SHA-256 verified,
-   staged then renamed (62,680 ms); `model.safetensors` 538,090,456 bytes
-   (272 F32 tensors, 134,515,008 elements). The first rc.3 export attempt
-   (13 files, native shards only) exposed a Java exporter mapping bug; it was
-   fixed before the verified export and is kept as superseded failure
-   evidence in `safetensors_export_first_attempt_superseded/`.
-3. Every file is written under a temporary name in the new subfolder, read back
-   and SHA-256 verified, then renamed to its final name when the provider
-   supports rename. If rename is unsupported the temporary file is removed and
-   the file is written once under its final name; the receipt records
-   `atomic=false`. On any failure the new subfolder is removed on a best-effort
-   basis and the private checkpoint stays intact.
+     optimizer shards travel only inside the ZIP and are never written loose
+     as model weights.
+3. Export shows progress while files are checked, written and verified by
+   read-back SHA-256. Writes use temporary names and rename when the provider
+   supports it; otherwise the receipt records `atomic=false`. On failure the
+   new subfolder is removed on a best-effort basis and the private checkpoint
+   stays intact.
 4. **Export latest LoRA adapter to folder** exports the latest saved adapter
    even when a full checkpoint is newer (disabled when no adapter is saved).
-   The existing **Export latest checkpoint ZIP** (system "save as" document) is
-   still available. `manifest.json` and receipt values are shown in the status
-   line. Adapter exports use the standard names `adapter_model.safetensors` and
-   `adapter_config.json`; optimizer-only state is never presented as model
-   weights.
-5. **Interoperability (verified on rc.3)**: the exported folder loads in an
-   independent SafeTensors/Transformers reader with the built-in
-   `LlamaForCausalLM` definition (no real missing/unexpected/mismatched keys,
-   shared tied storage, 272/272 tensors changed from base, finite logits and
-   generation). It can be reimported into Android Studio (Models → Import model
-   files: `model.safetensors`, `config.json`, `tokenizer.json`,
-   `tokenizer_config.json`) and into Desktop Studio (Models → Import model
-   folder). Both reimports generated the trained answer "The Cobalt Kestrel is
-   a solar-powered mobile library." Desktop Studio defaults to raw completion
-   mode in Chat; enable **Use model chat template from
-   `tokenizer_config.json`** for instruct models such as SmolLM2.
-   Android↔Desktop LoRA adapter interchange was verified in rc.2 and is
-   preserved in rc.3/rc.4 and re-verified in rc.5 (see `CHANGELOG.md` and
-   `RELEASE_NOTES_v0.3.0-rc.5.md`). The reusable verifier scripts and
-   regression results are recorded in `EVIDENCE/`.
+   **Export latest checkpoint ZIP** (system "save as" document) is still
+   available.
+5. **Interoperability**: exported full models load in an independent
+   SafeTensors/Transformers reader with the built-in Llama definition and can
+   be re-imported into Android Studio and Desktop Studio. Exported LoRA
+   adapters use standard PEFT names (`adapter_model.safetensors` and
+   `adapter_config.json`) and move between Android Studio and Desktop Studio
+   when the base model matches. Desktop Studio defaults to raw completion mode
+   in Chat; enable **Use model chat template from `tokenizer_config.json`** for
+   instruct models such as SmolLM2.
+
+## Backup and restore
+
+Settings → Local data provides **Back up workspace with models**, **Back up
+workspace without models** and **Restore workspace backup**. Backups contain
+models (when selected), datasets, checkpoints, adapters, settings, training
+configuration and conversations with a per-file SHA-256 manifest. Credentials,
+tokens, caches, transient job state and output-folder permissions are excluded.
+Restore verifies the archive and every digest into private staging, requires a
+fresh workspace (it never overwrites existing data), and asks you to reselect
+the output folder. See `MIGRATION_GUIDE.md` before changing signing identity.
 
 ## Thermal and performance policy
 
@@ -186,44 +225,16 @@ The active policy is shown on Home/Settings and on the training dashboard.
 
 - Vulkan 1.1+ arm64 device required; only Adreno 830 (Galaxy S25+) is the
   tested Android target for this candidate.
-- Causal-LM single-file `model.safetensors` packages only; no sharded weights,
-  no multimodal, no quantization.
+- Causal-LM SafeTensors packages only (single-file or sharded); no multimodal,
+  no quantization, no merged base-plus-adapter export.
 - FP32 compute only.
 - No foreground-service background training, no epochs/weight-decay/gradient
-  clipping/dropout/optimizer choice, no merged base-plus-adapter export (merge
-  is not implemented; export the adapter and apply it to the base).
-- Full-training export is weights-only for resume unless the checkpoint carries
-  optimizer state; exact resume requires the same base, dataset, settings and
-  a compatible GPU.
-
-<!-- rc3-export-guide -->
-## Full-model SafeTensors export and Hugging Face interoperability (verified in rc.3; Java exporter unchanged in rc.4 and rc.5)
-
-Exporting a full-training checkpoint writes a standard Hugging Face package
-plus a separate native continuation archive:
-
-- `model.safetensors` — weights only, standard HF tensor names and shapes
-  (FP32), tied embeddings preserved (no separate `lm_head.weight`); no
-  optimizer moments or adapter tensors.
-- `config.json`, `tokenizer.json`, `tokenizer_config.json` — model and
-  tokenizer metadata copied from the base package.
-- `hierarchos-checkpoint.zip` — the native checkpoint (FP32 weights plus
-  AdamW moments, steps and dataset position) for exact resume on Android.
-  This archive is internal checkpoint state, not portable model weights.
-- `manifest.json` (`schema: hierarchos-safetensors-export-v1`) — SHA-256 and
-  size per file, entry `role` (`modelWeights`, `modelMetadata`,
-  `nativeCheckpointArchive`), device read-back verification and a
-  `portableModel` description (`format: safetensors`,
-  `optimizerStateIncluded: false`).
-
-The exported folder can be imported back into Android Studio (Models → Import
-model files: `model.safetensors`, `config.json`, `tokenizer.json`,
-`tokenizer_config.json`) and into Desktop Studio (Models → Import model
-folder). It also loads directly with Hugging Face Transformers using the
-built-in Llama definition (`AutoModelForCausalLM.from_pretrained(folder)` with
-`safetensors`), without repository code. Desktop Studio defaults to raw
-completion mode in Chat; enable **Use model chat template from
-`tokenizer_config.json`** for instruct models such as SmolLM2.
-
-The reusable verifier scripts and regression results are recorded in
-`EVIDENCE/`; see `RELEASE_NOTES_v0.3.0-rc.5.md`.
+  clipping/dropout/optimizer choice.
+- Full-training export is weights-only for portable use; exact resume requires
+  the native continuation archive and the same base, dataset, settings and a
+  compatible GPU.
+- Live device UI verification for incompatible-adapter rejection and
+  backup/restore was not performed in the local candidate environment; the
+  production code paths are covered by host-level harnesses instead. Run a
+  verified backup before changing signing identity and follow
+  `MIGRATION_GUIDE.md`.

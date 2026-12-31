@@ -39,6 +39,7 @@ struct ParityCase {
 }
 
 #[test]
+#[ignore = "requires external validation fixture: hierarchos-vulkan/validation/fixtures/gpt2_rdna3_parity/model.safetensors (public source ships fixture.json and config.json only)"]
 fn gpt2_wide_frozen_cpu_logits_resident_and_streamed() -> Result<()> {
     let _env = crate::test_support::env_lock();
     // The frozen fixture records an AVX2 oracle (`"cpu": "AVX2"`). Pin the

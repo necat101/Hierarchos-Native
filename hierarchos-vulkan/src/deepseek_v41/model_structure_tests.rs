@@ -70,6 +70,7 @@ fn routes_match(actual: &Routing, expected: &Routing, topk: usize) -> bool {
 }
 
 #[test]
+#[ignore = "requires external validation fixture: hierarchos-vulkan/validation/fixtures/deepseek_v41_structure_4141101 and deepseek_v41_structure_4141102 weight shards (not in public source)"]
 fn deepseek_v41_released_depth_schedule_and_384_expert_strict_all_logits() -> Result<()> {
     run_structure_cases(
         include_str!("../../validation/fixtures/deepseek_v41_structure_model.json"),
@@ -83,6 +84,7 @@ fn deepseek_v41_released_depth_schedule_and_384_expert_strict_all_logits() -> Re
 }
 
 #[test]
+#[ignore = "requires external validation fixture: hierarchos-vulkan/validation/fixtures/deepseek_v41_structure_4141101 and deepseek_v41_structure_4141102 weight shards (not in public source)"]
 fn deepseek_v41_streamed_depth_schedule_and_384_expert_strict_all_logits() -> Result<()> {
     run_structure_cases_with_residency(
         include_str!("../../validation/fixtures/deepseek_v41_structure_model.json"),
@@ -97,6 +99,7 @@ fn deepseek_v41_streamed_depth_schedule_and_384_expert_strict_all_logits() -> Re
 }
 
 #[test]
+#[ignore = "requires external validation fixture: hierarchos-vulkan/validation/fixtures/deepseek_v41_structure_4141101 and deepseek_v41_structure_4141102 weight shards (not in public source)"]
 fn deepseek_v41_streamed_all_depth_schedule_and_384_expert_strict_all_logits() -> Result<()> {
     run_structure_cases_with_residency(
         include_str!("../../validation/fixtures/deepseek_v41_structure_model.json"),
@@ -111,6 +114,7 @@ fn deepseek_v41_streamed_all_depth_schedule_and_384_expert_strict_all_logits() -
 }
 
 #[test]
+#[ignore = "requires external validation fixture: hierarchos-vulkan/validation/fixtures/deepseek_v41_structure_4141101 and deepseek_v41_structure_4141102 weight shards (not in public source)"]
 fn deepseek_v41_streamed_all_tables_depth_schedule_and_384_expert_strict_all_logits() -> Result<()>
 {
     run_structure_cases_with_policies(
@@ -128,6 +132,7 @@ fn deepseek_v41_streamed_all_tables_depth_schedule_and_384_expert_strict_all_log
 }
 
 #[test]
+#[ignore = "requires external validation fixture: hierarchos-vulkan/validation/fixtures/deepseek_v41_structure_4141101 and deepseek_v41_structure_4141102 weight shards (not in public source)"]
 fn deepseek_v41_streamed_all_tables_projections_structure_strict_all_logits() -> Result<()> {
     run_structure_cases_with_policies(
         include_str!("../../validation/fixtures/deepseek_v41_structure_model.json"),
@@ -394,6 +399,7 @@ fn run_structure_cases_with_policies(
 }
 
 #[test]
+#[ignore = "requires external validation fixture: hierarchos-vulkan/validation/fixtures/deepseek_v41_structure_4141101 and deepseek_v41_structure_4141102 weight shards (not in public source)"]
 fn deepseek_v41_streamed_vocabulary_structure_strict_all_logits() -> Result<()> {
     run_structure_cases_with_vocabulary(
         include_str!("../../validation/fixtures/deepseek_v41_structure_model.json"),

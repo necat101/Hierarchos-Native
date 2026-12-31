@@ -172,7 +172,25 @@ final class Library {
 
     /** Import an exported adapter ZIP into a new private checkpoint folder. */
     static JSONObject importAdapter(Context app, Uri file) throws Exception {
+        return importAdapter(app, file, null);
+    }
+
+    /** Import an adapter ZIP and validate it against the selected base model. */
+    static JSONObject importAdapter(Context app, Uri file, File baseModelDir) throws Exception {
         File base = new File(app.getFilesDir(), "checkpoints");
+        Files.createDirectories(base.toPath());
+        try (InputStream in = app.getContentResolver().openInputStream(file)) {
+            if (in == null) throw new IOException("Cannot read adapter archive");
+            return importAdapterArchive(base, in, baseModelDir);
+        }
+    }
+
+    /**
+     * Extraction and validation transaction shared by production import and
+     * host-level tests. A rejected archive or semantic mismatch leaves no
+     * published checkpoint folder. Validation runs before the atomic move.
+     */
+    static JSONObject importAdapterArchive(File base, InputStream input, File baseModelDir) throws Exception {
         Files.createDirectories(base.toPath());
         String id = UUID.randomUUID().toString();
         File dest = new File(base, id);
@@ -180,9 +198,7 @@ final class Library {
         Files.createDirectories(stage);
         int count = 0;
         try {
-        try (java.util.zip.ZipInputStream zip = new java.util.zip.ZipInputStream(
-                app.getContentResolver().openInputStream(file))) {
-            if (zip == null) throw new IOException("Cannot read adapter archive");
+        try (java.util.zip.ZipInputStream zip = new java.util.zip.ZipInputStream(input)) {
             byte[] buf = new byte[262144];
             java.util.Set<String> seen = new java.util.HashSet<>();
             for (java.util.zip.ZipEntry entry; (entry = zip.getNextEntry()) != null; ) {
@@ -216,6 +232,7 @@ final class Library {
                 && !Files.isRegularFile(stage.resolve("android.json"))) {
             throw new IOException("Adapter archive is missing base-model identity metadata (adapter_identity.json or android.json).");
         }
+        if (baseModelDir != null) validateAdapterSemantics(stage.toFile(), baseModelDir);
         Files.move(stage, dest.toPath(), StandardCopyOption.ATOMIC_MOVE);
         return new JSONObject().put("path", dest.getAbsolutePath()).put("files", count);
         } finally {deleteTree(stage);}
@@ -744,7 +761,7 @@ final class Library {
                 boolean index=studio && "model.safetensors.index.json".equals(key);
                 if (!shard && !index && (key==null || !LIMITS.containsKey(key)
                         || (key.equals("tokenizer_config.json") && !studio)))
-                    throw new IOException("Unexpected package file.");
+                    throw new IOException("Unexpected package file: "+key+". Choose model.safetensors (or model.safetensors.index.json with its .safetensors shards), tokenizer.json, config.json and optional tokenizer_config.json.");
                 if (!seen.add(key)) throw new IOException("Choose each package file once.");
                 progress.accept("Copying "+key);
                 boolean weights=(studio && key.equals("model.safetensors")) || shard;
@@ -858,6 +875,13 @@ final class Library {
      */
     static JSONObject exportToTree(Context app,File folder,Uri treeUri,
             java.util.function.BooleanSupplier cancelled,File baseDir) throws IOException {
+        return exportToTree(app,folder,treeUri,cancelled,baseDir,text->{});
+    }
+
+    static JSONObject exportToTree(Context app,File folder,Uri treeUri,
+            java.util.function.BooleanSupplier cancelled,File baseDir,
+            java.util.function.Consumer<String> progress) throws IOException {
+        if(progress==null)progress=text->{};
         android.content.ContentResolver resolver=app.getContentResolver();
         String treeId;
         try{treeId=android.provider.DocumentsContract.getTreeDocumentId(treeUri);}
@@ -882,6 +906,7 @@ final class Library {
             }catch(IOException ignored){}
         }
         if(directory==null)throw new IOException("Could not create an output folder. Grant write access or choose another folder.");
+        progress.accept("Preparing export · "+dirName);
         ArrayList<JSONObject> written=new ArrayList<>();
         boolean atomic=true;
         try{
@@ -906,7 +931,7 @@ final class Library {
                     Path source=root.resolve(name);
                     if(!safeMemberName(name) || !Files.isRegularFile(source,LinkOption.NOFOLLOW_LINKS))
                         throw new IOException("Missing checkpoint member "+name);
-                    JSONObject entry=writeTreeFile(resolver,directory,name,source,cancelled);
+                    JSONObject entry=writeTreeFile(resolver,directory,name,source,cancelled,progress);
                     if(!entry.optBoolean("atomic",true))atomic=false;
                     written.add(entry);
                 }
@@ -921,7 +946,7 @@ final class Library {
                         if(names.contains(extra))continue;
                         Path p=baseDir.toPath().resolve(extra);
                         if(Files.isRegularFile(p,LinkOption.NOFOLLOW_LINKS)){
-                            JSONObject entry=writeTreeFile(resolver,directory,extra,p,cancelled);
+                            JSONObject entry=writeTreeFile(resolver,directory,extra,p,cancelled,progress);
                             if(!entry.optBoolean("atomic",true))atomic=false;
                             tagRole(entry,"modelMetadata");
                             written.add(entry);
@@ -930,7 +955,7 @@ final class Library {
                 }
                 if(portableHf){
                     if(cancelled.getAsBoolean())throw Native.cancelled("Export cancelled");
-                    JSONObject entry=writeTreeFile(resolver,directory,"model.safetensors",portable,cancelled);
+                    JSONObject entry=writeTreeFile(resolver,directory,"model.safetensors",portable,cancelled,progress);
                     if(!entry.optBoolean("atomic",true))atomic=false;
                     tagRole(entry,"modelWeights");
                     written.add(entry);
@@ -938,14 +963,14 @@ final class Library {
                     // Legacy checkpoint without an HF sidecar: keep the former
                     // single-shard copy for compatibility.
                     JSONObject entry=writeTreeFile(resolver,directory,"model.safetensors",
-                        root.resolve("model-00001-of-00001.safetensors"),cancelled);
+                        root.resolve("model-00001-of-00001.safetensors"),cancelled,progress);
                     if(!entry.optBoolean("atomic",true))atomic=false;
                     tagRole(entry,"legacyNativeCheckpointWeights");
                     written.add(entry);
                 }
-                Path zip=stagePortableZip(app,folder,names);
+                Path zip=stagePortableZip(app,folder,names,progress);
                 try{
-                    JSONObject entry=writeTreeFile(resolver,directory,"hierarchos-checkpoint.zip",zip,cancelled);
+                    JSONObject entry=writeTreeFile(resolver,directory,"hierarchos-checkpoint.zip",zip,cancelled,progress);
                     if(!entry.optBoolean("atomic",true))atomic=false;
                     tagRole(entry,"nativeCheckpointArchive");
                     written.add(entry);
@@ -967,7 +992,7 @@ final class Library {
             Path manifestStage=Files.createTempFile(app.getCacheDir().toPath(),".manifest-",".json");
             try{
                 Files.write(manifestStage,manifest.toString(2).getBytes(java.nio.charset.StandardCharsets.UTF_8));
-                JSONObject man=writeTreeFile(resolver,directory,"manifest.json",manifestStage,cancelled);
+                JSONObject man=writeTreeFile(resolver,directory,"manifest.json",manifestStage,cancelled,progress);
                 written.add(man);
             }finally{try{Files.deleteIfExists(manifestStage);}catch(IOException ignored){}}
             try{
@@ -988,13 +1013,15 @@ final class Library {
     }
 
     private static JSONObject writeTreeFile(android.content.ContentResolver resolver,Uri directory,
-            String name,Path source,java.util.function.BooleanSupplier cancelled) throws IOException {
+            String name,Path source,java.util.function.BooleanSupplier cancelled,
+            java.util.function.Consumer<String> progress) throws IOException {
         long bytes=Files.size(source);
+        progress.accept("Checking "+name+" · "+(bytes/MB)+" MiB");
         String digest=sha256(source);
         String tempName="."+name+".part-"+UUID.randomUUID().toString().substring(0,8);
         Uri temp=android.provider.DocumentsContract.createDocument(resolver,directory,"application/octet-stream",tempName);
         if(temp==null)throw new IOException("Provider refused to create "+name);
-        copyTreeFile(resolver,temp,source,cancelled);
+        copyTreeFile(resolver,temp,source,cancelled,name,progress);
         if(!digest.equals(treeDigest(resolver,temp)))throw new IOException(name+" failed read-back verification");
         Uri finalUri=null;
         try{finalUri=android.provider.DocumentsContract.renameDocument(resolver,temp,name);}catch(Exception ignored){}
@@ -1004,7 +1031,7 @@ final class Library {
             try{android.provider.DocumentsContract.deleteDocument(resolver,toDelete);}catch(Exception ignored){}
             finalUri=android.provider.DocumentsContract.createDocument(resolver,directory,"application/octet-stream",name);
             if(finalUri==null)throw new IOException("Provider refused to create "+name);
-            copyTreeFile(resolver,finalUri,source,cancelled);
+            copyTreeFile(resolver,finalUri,source,cancelled,name,progress);
             if(!digest.equals(treeDigest(resolver,finalUri)))throw new IOException(name+" failed read-back verification");
         }
         try{
@@ -1014,7 +1041,9 @@ final class Library {
     }
 
     private static void copyTreeFile(android.content.ContentResolver resolver,Uri target,Path source,
-            java.util.function.BooleanSupplier cancelled) throws IOException {
+            java.util.function.BooleanSupplier cancelled,String name,
+            java.util.function.Consumer<String> progress) throws IOException {
+        long total=Files.size(source), done=0, next=0;
         try(InputStream in=Files.newInputStream(source);
             OutputStream out=resolver.openOutputStream(target,"w")){
             if(out==null)throw new IOException("Provider refused to open output");
@@ -1022,6 +1051,11 @@ final class Library {
             for(int n;(n=in.read(buf))!=-1;){
                 if(cancelled.getAsBoolean())throw Native.cancelled("Export cancelled");
                 out.write(buf,0,n);
+                done+=n;
+                if(done>=next || done>=total){
+                    progress.accept("Exporting "+name+" · "+(done/MB)+" / "+Math.max(1,total/MB)+" MiB");
+                    next=done+4L*MB;
+                }
             }
             out.flush();
         }
@@ -1051,9 +1085,11 @@ final class Library {
         return null;
     }
 
-    private static Path stagePortableZip(Context app,File folder,List<String> names) throws IOException {
+    private static Path stagePortableZip(Context app,File folder,List<String> names,
+            java.util.function.Consumer<String> progress) throws IOException {
         Path root=folder.toPath();
         Path stage=Files.createTempFile(app.getCacheDir().toPath(),".export-",".zip");
+        progress.accept("Packing portable checkpoint archive…");
         try{
             try(OutputStream out=Files.newOutputStream(stage);
                 java.util.zip.ZipOutputStream zip=new java.util.zip.ZipOutputStream(out)){
@@ -1061,6 +1097,7 @@ final class Library {
                     Path p=root.resolve(name);
                     if(!safeMemberName(name) || !Files.isRegularFile(p,LinkOption.NOFOLLOW_LINKS))
                         throw new IOException("Missing checkpoint member "+name);
+                    progress.accept("Packing "+name);
                     zip.putNextEntry(new java.util.zip.ZipEntry(name));
                     Files.copy(p,zip);
                     zip.closeEntry();

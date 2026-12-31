@@ -1,111 +1,201 @@
-# Hierarchos Native — v0.3.0 release candidate
+# Hierarchos-Native
 
-Hierarchos Native runs supported Hugging Face transformer models locally with a
-Rust + Vulkan backend and no Python, PyTorch, CUDA or ROCm runtime. This release
-candidate adds **Hierarchos Studio** for Android and updates the Windows Studio
-application and CLI.
+Hierarchos-Native is a local AI engine and application suite built in Rust and
+Vulkan. It runs supported Hugging Face transformer models on your own device
+without Python, PyTorch, CUDA or ROCm.
 
-**Status: local release candidate (v0.3.0-rc.5). Not publicly signed, published
-or distributed.** The project-wide license decision and owner release signing
-are open; see "License and distribution" below.
+**Hierarchos Studio** is the consumer application: a Windows desktop app and an
+Android app with one shared native engine. Studio handles model import and
+download, local chat, LoRA and full-model fine-tuning, resumable checkpoints
+and SafeTensors export. The same engine also powers the `hierarchos-native-cli`
+command-line tool.
+
+The Vulkan backend matters because one portable compute path runs on both
+Windows desktop GPUs and arm64 Android GPUs. There is no Python runtime, no
+server process and no separate mobile port of the trainer. Models and LoRA
+adapters use standard SafeTensors and PEFT layouts, so you can move a trained
+adapter or exported model between Android Studio, Desktop Studio and other
+SafeTensors/PEFT tools.
+
+**Status: local v0.3.0-rc.11 release candidate.** It is not publicly signed,
+published or distributed. No project-wide license has been selected yet; treat
+the source and binaries as all rights reserved until the owner adds a license.
+Third-party notices are in `THIRD_PARTY_NOTICES.md` and `licenses/`.
 
 ## What you can do
 
-- **Chat locally** with supported models: import a model folder, or download a
-  public Hugging Face repository. Conversations are stored on your device.
-- **Fine-tune** with LoRA adapters or full-parameter training on a JSONL dataset,
-  with live progress, safe cancellation and resumable checkpoints.
-- **Export** LoRA adapters (`adapter_model.safetensors` + `adapter_config.json`)
-  or full models as standard SafeTensors packages (`model.safetensors`,
-  `config.json`, tokenizer files) that load in Transformers/PEFT and can be
-  reimported on Android or Desktop.
-- Use the existing **native CLI** and library APIs from v0.2.8 without changes.
+- **Chat locally** with a supported model. Import local files or download a
+  public Hugging Face repository; prompts, conversations and models stay on
+  your device.
+- **Fine-tune** with LoRA adapters or full-parameter training on a JSONL
+  dataset. Studio shows progress and loss, stops safely, and saves resumable
+  checkpoints.
+- **Train on Android** on supported arm64 devices with the same native trainer.
+- **Export** portable artifacts: LoRA adapters (`adapter_model.safetensors` and
+  `adapter_config.json`) or full SafeTensors model packages
+  (`model.safetensors`, `config.json`, tokenizer files) that load in
+  Transformers/PEFT or can be re-imported on Android or Desktop.
+- Use the **native CLI** for diagnostics, downloading, generation and training.
 
-## Platform support
+## Platforms
 
 | Platform | Application | Notes |
 |---|---|---|
-| Windows x64 | `hierarchos-studio.exe` (portable folder/ZIP) | Vulkan 1.x compute with OpenGL window support; RDNA3 acceleration preserved. |
-| Android 11+ (arm64) | `Hierarchos-Studio-*.apk` | Vulkan 1.1+ compute; tested on Adreno 830 (Galaxy S25+, Android 17). FP32 compute only. |
-| Windows CLI | `hierarchos-native-cli` | Existing v0.2.8 commands and APIs are preserved. |
+| Windows x64 | `hierarchos-studio.exe` and `hierarchos-native-cli.exe` | Portable folder/ZIP. Vulkan 1.x compute with OpenGL window support. AMD RDNA3 desktop configurations were qualified. The CLI provides inference, training, Hugging Face acquisition and diagnostics. |
+| Android 11+ (arm64) | `Hierarchos-Studio-*.apk` | Vulkan 1.1+ compute, FP32. Tested on Adreno 830 (Galaxy S25+, Android 17). |
 
 Only the tested hardware above is claimed. Other Vulkan devices are not
-guaranteed. Android Studio supports causal-LM single-file or sharded
-`model.safetensors` packages; sharded `model.safetensors.index.json` packages
-are a Desktop/CLI workflow for wider architectures. FP16/BF16 weights are
-converted on load where the loader supports them; quantized weights are not
-supported on Android.
+guaranteed. Android Studio supports single-file and sharded SafeTensors
+packages; FP16/BF16 weights are converted on load where supported; quantized
+weights are not supported on Android.
 
-## Quick start (Android)
+## Getting started on Windows
 
-1. Install the candidate APK (the `studioRc` test APK upgrades a debug-signed
-   install in place; do not uninstall or clear data).
-2. Open **Hierarchos Studio**. The Home guide points to: **Models** (import
-   local files or download a public Hugging Face model), **Chat** (select the
-   model and start a conversation), and **Training** (import a JSONL dataset,
-   pick LoRA or full training, start and monitor, then use the Output folder
-   panel on the Training page to export SafeTensors models or LoRA adapters).
-3. Keep the app in the foreground while training; leaving it stops the job at
-   the next safe boundary and keeps the latest committed checkpoint.
+1. Extract the Windows ZIP and run `hierarchos-studio.exe`. No installer,
+   Python, Rust or ADB is needed.
+2. Open **Models** and import a local model folder or **Download from Hugging
+   Face** with a public `owner/model` id.
+3. Select the model, choose a device and context, then **Load model**.
+4. Open **Chat**, type a message and press Ctrl+Enter (Escape requests a stop).
+5. Use **Datasets** and **Training** to fine-tune, and **Checkpoints** to
+   resume or export. See `WINDOWS.md` and `STUDIO.md`.
 
-## Quick start (Windows)
+## Getting started on Android
 
-1. Extract the Windows ZIP and run `hierarchos-studio.exe` (no installer, no
-   Rust/Python/ADB needed).
-2. **Models** → download or import a model → select it and **Load model**.
-3. **Chat** → type a message and press Ctrl+Enter (Escape requests a stop).
-4. **Datasets** → validate a JSONL file; **Training** → configure and start
-   LoRA or full training and export the adapter or full model; **Checkpoints**
-   → resume, import and manage checkpoints.
+1. Install an owner-signed release APK (the APK in the local package is
+   unsigned until the owner signs it). Keep your existing app data: see
+   `MIGRATION_GUIDE.md` before changing signing identity.
+2. Open **Hierarchos Studio** and follow the Home welcome guide: add a model,
+   chat, fine-tune and export.
+3. **Models** imports local files or downloads a public Hugging Face model.
+4. **Chat** selects a model and generates replies. **Training** imports a JSONL
+   dataset, runs LoRA or full training, and exports SafeTensors models or LoRA
+   adapters to an output folder you choose. See `ANDROID.md`.
+
+## Running the CLI
+
+The CLI is included in the Windows bundle. From a source checkout:
+
+```powershell
+cargo run --locked --offline --manifest-path hierarchos-native-cli/Cargo.toml -- --help
+cargo run --locked --offline --manifest-path hierarchos-native-cli/Cargo.toml -- doctor
+cargo run --locked --offline --manifest-path hierarchos-native-cli/Cargo.toml -- devices
+cargo run --locked --offline --manifest-path hierarchos-native-cli/Cargo.toml -- architectures
+```
+
+Common commands include `pull --repo OWNER/REPO --out-dir MODEL`,
+`transformer-generate --model-path MODEL --prompt TEXT` and
+`transformer-train --model-path MODEL --train DATA.jsonl --out-dir OUT`. Run
+`--help` for all options.
+
+## Importing a model
+
+- **Desktop Studio**: Models → **Import model folder** (in place) or **Download
+  from Hugging Face**. A model folder needs `config.json`, `tokenizer.json`,
+  `model.safetensors` (or `model.safetensors.index.json` plus shards) and
+  optional `tokenizer_config.json`.
+- **Android Studio**: Models → **Import model files** (system picker) or
+  **Download from Hugging Face**. Files are copied to private storage and
+  verified. Sharded packages are selected together with their index and shards.
+- **CLI**: `pull --repo OWNER/REPO --out-dir MODEL` downloads a public Hugging
+  Face package; local packages can be passed to the transformer commands.
+
+A LoRA adapter is not a standalone model. It attaches to its own base model;
+incompatible adapters are rejected and leave the base model unchanged.
+
+## Fine-tuning a model
+
+Training reads UTF-8 JSONL with one object per line, for example
+`{"text":"A short example sentence."}`. The backend reports the supported
+objective and whether LoRA, full training or both are available. Studio exposes
+only controls the trainer implements: learning rate, steps, batch size,
+sequence length, LoRA rank (alpha is fixed at 2× rank) and resume selection.
+AdamW runs in FP32. Short rows are padded and masked; malformed rows block the
+run with line numbers. See `TRAINING.md`.
+
+Android checkpoints and Desktop checkpoints stay on their own platform. The
+internal checkpoint is the resumable state; the exported model or adapter is
+the portable artifact.
+
+## Exporting a trained model
+
+- **LoRA checkpoint**: export `adapter_config.json`, `adapter_model.safetensors`
+  and identity metadata. Use it with the same base model for chat or continue
+  LoRA training.
+- **Full checkpoint**: export a standard Hugging Face package with
+  `model.safetensors` (weights only, standard tensor names, FP32),
+  `config.json`, tokenizer files, plus `hierarchos-checkpoint.zip` for native
+  continuation and `manifest.json` with sizes and SHA-256 digests.
+- **Portable checkpoint ZIP**: importable for exact resume when the base
+  weights, tokenizer, dataset and training settings match.
+
+Studio writes into a new folder and verifies every exported file by read-back
+digest. Existing models are never overwritten.
+
+## Building from source
+
+Use the authoritative path-remapped production build from the repository root:
+
+```powershell
+powershell -NoProfile -ExecutionPolicy Bypass -File scripts\build-production.ps1 `
+  -OutputDir C:\out -GradleUserHome C:\gradle-cache
+```
+
+The script can build `android-native`, `android-apks`, `desktop` and `cli`
+targets. Toolchain prerequisites, offline Cargo/Gradle requirements, native
+provenance and signing notes are in `BUILDING.md`. Public regression test
+commands and fixture prerequisites are in `VALIDATION.md`.
+
+## Hardware and memory requirements
+
+- Windows x64 with a Vulkan 1.x compute driver and OpenGL window support;
+  tested on AMD RDNA3 desktop configurations.
+- Android 11 or newer, arm64, Vulkan 1.1+ with passing FP32 compute; tested on
+  Adreno 830 (Galaxy S25+, Android 17).
+- Memory admission uses available host and Vulkan memory. Load memory is shown
+  per model. A 7B-parameter model in FP32 needs roughly 28 GB for weights alone
+  plus working memory and is not an Android target. Streaming weights reduces
+  memory for some chat workloads, but can be slower and is not available for
+  training or adapter inference on Android.
+
+## Verified limitations
+
+- **Desktop GPT-2 strict numerical limit**: the frozen GPT-2 wide parity case
+  shows padded drift `2.086162567138672e-7` against the strict threshold
+  `< 2e-7` (`rtol = 0`). The threshold and driver were not changed; Desktop
+  strict numerical acceptance stays false and the limitation is carried
+  forward from earlier candidates. Android's frozen numerical campaign passed
+  on the exact production native `6da111d4…`.
+- **Reproducibility**: the Android production native reproduces byte-for-byte
+  from the public source at the canonical build path; cross-directory raw-byte
+  equality for Android, Desktop, CLI and APKs is not guaranteed (Cargo path
+  seeding and MSVC timestamps/PDB GUIDs differ). See `BUILDING.md`.
+- **Android**: no background training service, no quantized weights, no merged
+  base-plus-adapter export. Leaving Studio stops a job at the next safe
+  boundary and keeps the latest committed checkpoint.
+- **Public test fixtures**: eight large-weight tests require external
+  validation fixtures that are not in the public source and are reported as
+  ignored, not passed. See `VALIDATION.md`.
+
+## Troubleshooting
+
+See `TROUBLESHOOTING.md` for driver, memory, model import, adapter rejection,
+training pause/resume, export and backup/restore recovery. Keep tokens,
+personal paths and private data out of screenshots, logs and bug reports.
 
 ## Documentation
 
 | Document | Contents |
 |---|---|
-| `ANDROID.md` | Android install, models, datasets, training, export, thermal policy, limitations |
+| `ANDROID.md` | Android install, models, chat, datasets, training, export, thermal policy, backup |
 | `WINDOWS.md` | Windows portable package, first inference, verification |
-| `STUDIO.md` | Desktop and Android Studio guide |
-| `TRAINING.md` | Training settings, LoRA vs full training, datasets, resume, export |
-| `SUPPORTED_MODELS.md` | Supported model families and hardware notes |
+| `MIGRATION_GUIDE.md` | Backing up and restoring Studio data, and moving to a new signing key |
+| `STUDIO.md` | Desktop and Android Studio workflows |
+| `TRAINING.md` | Training settings, datasets, checkpoints, export, interoperability |
+| `VALIDATION.md` | Public regression commands, test categories, fixture requirements |
+| `SUPPORTED_MODELS.md` | Supported formats, model families and tested hardware |
 | `TROUBLESHOOTING.md` | Common errors and recovery steps |
 | `BUILDING.md` | Offline reproducible builds, native provenance, signing |
 | `CHANGELOG.md` | Version history |
-| `THIRD_PARTY_NOTICES.md`, `CARGO_DEPENDENCY_NOTICES.md`, `licenses/` | Third-party notices and license texts |
-| `LXXXIV_OWNER_LICENSE_DECISION.md` | Open owner decisions for license, signing and publication |
-
-## Dataset format
-
-Training uses UTF-8 JSONL with one object per line. The default causal-LM mode
-uses a text field (default `text`) holding either a string or token IDs, for
-example:
-
-```json
-{"text": "The Cobalt Kestrel is a solar-powered mobile library."}
-{"text": "It was designed to serve readers in remote regions."}
-```
-
-Malformed UTF-8, JSON errors, missing fields and invalid token IDs are reported
-with line numbers; invalid rows block training. Large datasets stream from
-private storage and are never truncated. See `TRAINING.md` for objectives,
-aligned targets and masks.
-
-## Numerics and performance
-
-The production Android native library is
-`a682ba12833b2b1da1cc266a5a447cbde634a045157f63adf35fef0e5f8ee81e`
-(40,325,416 bytes), unchanged from rc.3 through rc.5 and reproduced
-byte-identically by a controlled rebuild from the same source on the same host
-(`max_abs_exclusive=2e-7`, `rtol=0`). The frozen numerical campaign stays
-bound to these exact bytes: strict 77 PASS + 6 frozen UNSUPPORTED
-(7,091/7,091 comparisons), key 811/811, acceptance 1,298/1,298, full-extra
-176/176, joint-image 328/328, probe 406/406, extended 2,361/2,361, fresh
-inference 238/238, joint-extra 8/8, switch 87/87 exact, continuity equal.
-Experimental projection kernels stay diagnostics-only and are not promoted.
-
-## License and distribution
-
-No top-level project license has been chosen; the repository is
-all-rights-reserved by default until the owner decides. Third-party notices
-must accompany binary distributions. The unsigned `studioRelease` APK requires
-owner signing with a release key (not the debug certificate). Do not distribute
-the `studioRc` test APK. See `LXXXIV_OWNER_LICENSE_DECISION.md`.
+| `RELEASE_NOTES_v0.3.0-rc.11.md` | Current candidate notes and artifact identities |
+| `THIRD_PARTY_NOTICES.md`, `licenses/` | Third-party notices and license texts |

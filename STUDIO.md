@@ -1,67 +1,157 @@
 # Hierarchos Studio
 
 Hierarchos Studio is the application front end for the Hierarchos-Native engine
-on Windows and Android. This guide describes the v0.3.0-rc.5 release candidate.
-It is a local candidate only: `studioRelease` is unsigned, the project-wide
-license decision is open, and nothing was pushed, tagged or published. See
-`README.md`, `RC_STATUS.json` and `RELEASE_NOTES_v0.3.0-rc.5.md`.
+on Windows and Android. This guide describes the v0.3.0-rc.11 local release
+candidate. It is not publicly signed, published or distributed. No project-wide
+license has been selected yet.
+
+## Shared behavior
+
+Both applications use the same native engine, tokenizer, dataset reader and
+trainer. Model files and adapters use standard SafeTensors/PEFT layouts.
+Nothing is sent to a network service except when you start a Hugging Face
+download. Prompts are not stored in job history. Conversations, preferences
+and checkpoints stay in the application's own data area.
+
+Training runs as in-process native worker threads in both applications. When
+you leave the Android app, stop a job, or thermal/battery policy requires it,
+the job stops at the next safe optimizer boundary and keeps the latest
+committed checkpoint. Uninterrupted background training is not supported on
+Android.
 
 ## Windows
 
-Launch hierarchos-studio.exe on a machine with a Vulkan compute driver and OpenGL support for the window. Studio links the Rust runtime directly and embeds the compiled shaders. It requires neither a local server nor a CLI installation.
+Launch `hierarchos-studio.exe` on a machine with a Vulkan 1.x compute driver
+and OpenGL support for the window. Studio links the Rust runtime directly and
+embeds the compiled shaders. It needs neither a local server nor a CLI
+installation.
 
-1. On first run, the Overview offers **Download a model** (opens Models) and **Import a local model** (opens a folder picker). Open Models to add a model. **Download from Hugging Face** accepts a public repository identifier such as owner/model and an optional revision (branch, tag or commit). Check repository shows the resolved immutable commit, architecture, required files, download size and compatibility before downloading. Download & import streams only the required files over HTTPS into the Studio cache, reports byte progress, can be cancelled, resumes partial files with validated Range requests, retries recoverable network errors, verifies sizes and available SHA-256 digests, checks storage admission with a 64 MiB reserve, reuses a verified cached copy for the same commit, and imports the package when it is complete. Studio never downloads or executes repository Python code; custom auto_map code is reported and the built-in architecture implementation is used. Public models need no credentials; gated or private repositories report that they need an authorized download. Sharded SafeTensors repositories (model.safetensors.index.json plus shards) are supported. A manifest named hierarchos_hf_manifest.json records the repository, requested and resolved revisions and every file digest; incomplete or partial downloads are never registered as models. **Import model folder** references an existing local Hugging Face folder in place with config.json, tokenizer.json, tokenizer_config.json (optional) and model.safetensors (or a sharded index). Keep the package unchanged until you unload it. Forget removes a library entry only. Unload the loaded model before you load another model or change the device.
-2. Select a device and a context length that fits the prompt plus output. Models shows resident and streamed chat-load estimates before loading. Choose Automatic mode to stream frozen weights only when the resident estimate does not fit the device budget at load, or choose resident or streamed weights explicitly. Streaming trades disk reads for reduced residency on compatible architectures. Other loaders can still incur the full loading peak.
-3. Load, then open Chat. Ctrl+Enter generates. Escape requests a stop. Generation requests cached decoding and the model graph selects the supported route, and stops at end-of-sequence token IDs from config.json. Previous turns use simple role labels. System text is a literal prefix. Studio does not run package scripts or remote templates. Conversations are saved on this computer in chats.json under the Studio data folder. Use the conversation menu to switch chats, New chat to start another, and Delete chat with confirmation to remove one. Export text copies the visible transcript to a file.
-4. Unload inference before training. In Datasets, choose a JSONL file, set the lengths and validate. In Training, choose full parameters or LoRA when available. Each package selects its supported objective. Short rows are padded and invalid rows block the run.
-5. Training uses AdamW, sequential batches with wraparound and a fixed seed for new adapters. Stop waits for the next safe boundary and saves completed steps. Use Checkpoints → Prepare resume to restore a local recipe, or Training → Resume from checkpoint ZIP to open a portable full checkpoint. Set the number of additional steps. Full training requires resident weights. Export adapter creates an inference package without optimizer state. Checkpoint ZIP import checks the manifest, member names and declared payload digests first. It rejects corrupt or incomplete manifests, missing, unexpected, duplicate or unsafe member names, and wrong payload digests before it restores anything. A failed export keeps the previous archive and removes its staging file.
-6. Studio writes new checkpoint folders and ignores partial folders. Move to Trash is reversible by returning the folder to the checkpoint directory. No automatic deletion. Checkpoints are indexed by save time, newest 100 shown.
+1. **Overview** is the starting page. It offers **Download a model** and
+   **Import a local model**; both lead to Models when a model is needed. Open
+   **Models** to add a model.
+2. **Models** accepts **Download from Hugging Face** (public `owner/model` and
+   optional revision) or **Import model folder** (in place). Download resolves
+   the immutable commit, lists the required files and size, streams files over
+   HTTPS with progress and cancellation, resumes `.part` files with validated
+   Range requests, retries recoverable network errors, verifies sizes and
+   SHA-256 digests, checks storage with a 64 MiB reserve and reuses a verified
+   cached copy. Gated/private repositories report that authorized access is
+   needed; repository Python code is never downloaded or executed. Sharded
+   SafeTensors packages are supported.
+3. Select a device and context that fits the prompt plus output. Models shows
+   resident and streamed load estimates. **Load model** loads the selection;
+   **Unload** releases it before loading another model or changing device.
+4. **Chat** uses Ctrl+Enter to generate and Escape to request a stop. Use the
+   conversation controls to switch or start a new conversation, and delete a
+   conversation with confirmation. **Use model chat template from
+   `tokenizer_config.json`** applies the package chat template; otherwise chat
+   runs in raw completion mode. Conversations are saved in `chats.json` under
+   the Studio data folder. Turns are bounded when saved; older turns are
+   trimmed.
+5. Unload inference before training. In **Datasets**, choose a JSONL file, set
+   the fields and validate it. Invalid rows block the run and are reported with
+   line numbers.
+6. In **Training**, choose full parameters or LoRA when the model reports the
+   mode, set the fields, and start. The preflight line shows the model, dataset,
+   output destination and policy. Stop waits for the next safe boundary and
+   saves completed steps.
+7. In **Checkpoints**, prepare a resume from a local checkpoint, import a
+   portable checkpoint ZIP, or continue training. Portable checkpoint import
+   verifies the manifest, member names, payload digests and base identity
+   before restoring anything. Checkpoint folders are written atomically;
+   incomplete `.partial-*` folders are ignored. Moving a checkpoint to Trash is
+   reversible by returning it to the checkpoint directory.
+8. **Export**: Training → **Export adapter** writes `adapter_config.json` and
+   `adapter_model.safetensors` without optimizer state for inference. Full
+   training can export a portable checkpoint ZIP; folder and ZIP writes verify
+   their contents. A failed export keeps the previous archive and removes its
+   staging file.
 
-Preferences, recent paths, saved conversations and default checkpoints live under %LOCALAPPDATA%\Hierarchos\Studio. Saved conversation files keep up to 24 conversations and 40 turns per conversation, up to 4 MiB; older turns are trimmed when saved. Unreadable conversation files are ignored. Activity records and runtime errors appear in the window. Changes are saved on normal exit or with Save preferences. Zero resource budget means automatic admission based on current system and Vulkan information. Estimates are approximate, particularly with streamed weights. A device allocation can still fail.
+Preferences, recent paths, saved conversations and default checkpoints live
+under `%LOCALAPPDATA%\Hierarchos\Studio`. For isolated testing, point
+`LOCALAPPDATA` at a temporary directory so the normal profile is untouched.
+Zero resource budget means automatic admission from current system and Vulkan
+information. Estimates are approximate, particularly with streamed weights; a
+driver allocation can still fail. Errors and recovery guidance appear in the
+window; copy them before closing if you need support.
 
 ## Android
 
-Install the arm64 APK for the candidate on the device. The package is `dev.hierarchos.unified.studio` (versionCode 30005, versionName 0.3.0-rc.5, minSdk 30, targetSdk 35) and does not replace Device Bridge or lab builds. No root, ADB or battery exemption is needed. Local model use needs no network. Download from Hugging Face uses HTTPS to huggingface.co and needs the normal INTERNET permission only. The Android admission policy targets Adreno 830 (tested on a Galaxy S25+, Android 17) and is FP32-only. The `studioRc` test APK is non-debuggable but signed with the local debug key and must not be distributed; the unsigned `studioRelease` APK must be signed by the owner with a release key before public distribution.
+Install the arm64 Studio APK. The current candidate is
+`dev.hierarchos.unified.studio`, versionCode 30011, versionName
+`0.3.0-rc.11`, minSdk 30, targetSdk 35. No root, ADB or battery exemption is
+needed. Local model use needs no network; Hugging Face downloads use HTTPS and
+the normal `INTERNET` permission only. The admission policy targets Adreno 830
+(tested on Galaxy S25+, Android 17) and is FP32-only. The `studioRc` test APK is
+non-debuggable but signed with the local debug key and must not be distributed;
+the unsigned `studioRelease` APK requires owner signing. See
+`MIGRATION_GUIDE.md` before changing signing identity.
 
-On Android, **Models → Download from Hugging Face** accepts the same public repository identifier and optional revision. It resolves the immutable commit, reports files and size, downloads with byte progress, cancellation, `.part` files, validated Range resume, retries, storage admission with a 64 MiB reserve and SHA-256 verification, and reuses a verified cached copy. The Android loader accepts single-file model.safetensors packages and sharded model.safetensors.index.json packages selected together with all listed .safetensors shards; wider-architecture sharded index packages remain a Desktop/CLI workflow. Android downloads config.json, tokenizer.json, optional tokenizer_config.json and the weight file(s); extra Desktop-only files such as generation_config.json or special_tokens_map.json are skipped. The acquisition manifest is stored in private `files/hf-index/` beside the cache index, not inside the content-addressed model folder. Partial downloads stay in private staging; cancelling or closing the app leaves a partial file that a later download resumes or discards after verification. Android acquisition does not run as a background service: a job stops at a safe boundary when you leave the app.
+Navigation pages are **Home, Models, Chat, Training, Device and Settings**.
+Home shows the welcome guide on first launch and local compute, memory,
+storage, active model and recent activity. Back returns to Home before closing
+the app. The status line reports working/completed/failed/cancelled states in
+plain language, and long results appear in a selectable area above the
+controls.
 
-Choose Models and select config.json, tokenizer.json, model.safetensors and optional tokenizer_config.json together with Android’s system picker. The selected package is copied to private storage once. Studio hashes the weights in bounded reads and checks package identity again before execution. It has no fixed checkpoint byte cap. Limited device resources, graph geometry, driver allocation limits, metadata bounds and supported formats still apply. Settings can enable streamed transformer weights for generation. Compatible plain inference requests reuse one resident graph, so a warm request skips graph loading; a different model identity, an attached adapter, training or another native operation, streaming or capture, any error or cancellation, low memory, severe heat, leaving the app or Release model drops the resident graph. Release model clears selection and retained session state.
+- **Models**: import local files (single-file or sharded SafeTensors), download
+  from Hugging Face, select a model, and read its capabilities. **Unload model**
+  releases memory and keeps the selection; **Release model** in Settings
+  deselects it. Selecting another model releases the current one. A LoRA
+  adapter is attached only to its own base model.
+- **Chat**: the selected model and loaded state appear above the controls.
+  **Change model** returns to Models. Generation uses the model context;
+  oversize requests are refused with a plain explanation. **New conversation**
+  clears the saved history after confirmation. **Import adapter ZIP** verifies
+  identity and tensor inventory before activation; **Unload adapter** returns
+  to base inference. **Stream weights from storage** trades speed for memory
+  and is unavailable with adapters or training.
+- **Training**: import a JSONL dataset, validate it, choose LoRA or full
+  training when supported, pick a preset or edit fields under **Advanced**,
+  then start. The configuration is saved and restored after restart. The
+  **Output folder · SafeTensors** panel explains that internal checkpoints stay
+  private and exports copy the latest checkpoint into a new folder at the
+  chosen destination. Progress is shown in the result area.
+- **Device**: compute status, memory, storage, thermal state, battery and
+  technical details with **Refresh device**.
+- **Settings**: resource limits, streaming, performance/thermal policy,
+  background behavior, local data, backup/restore, release model, welcome guide
+  and app version. The optional developer-option note states that "Disable
+  child process restrictions" is not needed because training uses in-process
+  JNI worker threads, not child processes; it does not claim a performance
+  gain.
 
-Android supports foreground jobs. Leaving Studio requests a safe stop at the next token or optimizer boundary. Generation is greedy and stops at end-of-sequence token IDs from config.json. Studio derives the generation range from the imported model context and checks the shared FP32 memory estimate before loading. The lab application keeps its original 32-token generation and 64-token total limits.
-
-Dataset import uses the system picker. The provider stream may have unknown length; Studio stages it once into private `files/datasets/` storage in 256 KiB chunks with progress, cancellation and a free-space check, then the native reader validates it incrementally. There is no aggregate file-size, record or token ceiling. The shared reader builds a disk-backed 64-bit offset index and tokenizes records on demand through a bounded 64-record cache, so a dataset larger than RAM can be consumed. Malformed UTF-8, JSON, fields and token IDs are reported with line numbers; short rows are right-padded and masked, and invalid rows block the run. A single record is limited to 64 MiB; exceeding that limit is a record-level error, not an aggregate file-size restriction. Desktop and Android use the same shared reader and working-set estimate.
-
-The backend reports the available objective and parameter modes. The Training page separates common controls from an Advanced panel and offers Training method buttons (LoRA (adapter) / Full training (all weights)) where the model supports them. Select Validate dataset before training. Controls cover batch 1–8, model context, 1–100000 updates, learning rate (0, 0.01] and LoRA rank 1–64 with alpha twice the rank. Admission uses available host and GPU memory. Full training requires resident weights. Use Import full checkpoint ZIP for portable resume. Import verifies the manifest, member names and declared payload digests; it rejects missing, unexpected, duplicate or unsafe members and a different base identity, dataset or training setting. To export, open the Output folder panel on the Training page and choose a folder in app storage or a document location in the system picker. Internal recovery checkpoints stay in private storage; exported files are portable: a LoRA adapter package, a standalone SafeTensors model, or a portable checkpoint ZIP. Export first writes the complete archive to private cache and validates its members. To a folder, Studio writes a sibling temporary file, replaces the target atomically and reads back the SHA-256 digest. To a system-picker document, Studio creates a new document and refuses a location that already has data; it reads back and verifies the digest where the provider supports it. When a copy fails or the job is cancelled, Studio deletes the new document it created and reports the incomplete publication; an existing archive is not overwritten. Delete a private checkpoint only after an export succeeds.
-
-For supported inference workflows, choose a saved adapter or import a ZIP containing adapter_config.json, adapter_model.safetensors and adapter_identity.json. Studio verifies package digests and adapter metadata before attaching weights. Unload to return to base inference. Use resident weights for Android adapter inference.
-
-Keep Android Studio in the foreground. At MODERATE the app cancels inference and requests a safe training pause. Exact recovery uses the completed optimizer boundary. A job interrupted before its first update can restart. Automatic resume waits for LIGHT or lower for 15 seconds. Severe heat, low battery or low memory clears the pending plan. Leaving the app or pressing Stop requests a safe stop. Treat datasets and exports as private.
+Android details, export formats and limitations are in `ANDROID.md`.
 
 ## Objective and checkpoint guide
 
-- **Causal LM** accepts `{"text":"A short example."}` or `{"input_ids":[1,2,3,4]}` with the matching field selected. For explicit targets supply equal-length `input_ids` and `target_ids`. Optional binary `attention_mask` and `loss_mask` match the number of training positions.
-- **Masked LM** accepts `{"input_ids":[2,1,3],"labels":[-100,4,-100],"attention_mask":[1,1,1]}`. Replace these example IDs with tokens from the package. Text masking and mask prediction use the declared mask token in tokenizer_config.json. Prediction takes a masked string or a JSON array of IDs.
-- **Seq2seq** accepts `{"source":"Question","target":"Answer"}` or `source_ids` and `target_ids`. Source and target lengths are independent. Optional binary masks use `source_attention_mask`, `decoder_attention_mask` and `loss_mask`. Studio uses the package decoder start token and shifts targets. Inference generates from source text or IDs.
-- **Image and text** accepts a supported zero-dropout LLaVA/Llama package with CLIP. Each row supplies one normalized image as a flat CHW `pixel_values` array and text or `input_ids`. The reader prepends the image features unless their placeholders are explicit. Set the sequence length to fit all patches and text. All features must be visible. Optional `image_mask` has one entry per feature.
+- **Causal LM** accepts `{"text":"A short example."}` or
+  `{"input_ids":[1,2,3,4]}` with the matching field selected. For explicit
+  targets supply equal-length `input_ids` and `target_ids`. Optional binary
+  `attention_mask` and `loss_mask` match the number of training positions.
+- **Masked LM** accepts `{"input_ids":[2,1,3],"labels":[-100,4,-100],"attention_mask":[1,1,1]}`.
+  Replace these example IDs with tokens from the package. Text masking and mask
+  prediction use the declared mask token in `tokenizer_config.json`.
+- **Seq2seq** accepts `{"source":"Question","target":"Answer"}` or `source_ids`
+  and `target_ids`. Source and target lengths are independent. Optional binary
+  masks use `source_attention_mask`, `decoder_attention_mask` and `loss_mask`.
+- **Image and text** accepts a supported zero-dropout LLaVA/Llama package with
+  CLIP. Each row supplies one normalized image as a flat CHW `pixel_values`
+  array and text or `input_ids`. Set the sequence length to fit all patches and
+  text.
 
-Both platforms stream JSONL with a disk-backed index, a bounded token cache and a 64 MiB per-record bound. Keep the model and data unchanged until the job exits. For portable full resume use the same base weights, tokenizer files, config, dataset bytes, field, batch, sequence lengths and learning rate. The authoritative file is `hierarchos_full_training.json`. The loader verifies the inventory and reads back restored FP32 weights and AdamW buffers. Equivalent serialized state can produce different subsequent arithmetic on another GPU. A weights-only export or a legacy checkpoint without base identity cannot provide exact resume. LoRA optimizer resume stays local. Exchange inference adapters as ZIP files.
-
-## Architecture decision
-
-Retain eframe with glow and the existing Java Activity, Library importer, RuntimeState and JNI boundary. The original CLI launcher stays available for advanced workflows including remote acquisition and additional model families. Desktop Studio is a second entry point inside hierarchos-gui. A capacity-one worker owns model state, publishes a latest-value snapshot and stops at token or optimizer boundaries. The Android variant uses the app's serialized executor and JNI progress slot. Both call the existing Vulkan graph, tokenizers and PEFT state machinery. Neither needs a qualification runner, bridge or test model.
-
-The Android Studio feature changes admission and the application interface. The primary importer publishes immutable digest-named directories with atomic rename. Only that private path can avoid the full model snapshot. Studio is the production application front end in v0.3.0; legacy lab build types remain available for development. Qualification evidence for the current release candidate is recorded in `CHANGELOG.md`, `RELEASE_NOTES_v0.3.0-rc.5.md` and the release-package `EVIDENCE/` directory (owner-side; not part of the public source tree).
+Both platforms stream JSONL with a disk-backed index, a bounded token cache and
+a 64 MiB per-record bound. Keep the model and data unchanged until the job
+exits. For portable full resume use the same base weights, tokenizer files,
+config, dataset bytes, field, batch, sequence lengths and learning rate. The
+authoritative file is `hierarchos_full_training.json`. Equivalent serialized
+state can produce different subsequent arithmetic on another GPU. A
+weights-only export or a legacy checkpoint without base identity cannot provide
+exact resume. LoRA optimizer resume stays local. Exchange inference adapters as
+ZIP files.
 
 ## Developer builds
 
-On Windows with the dependencies already cached, run these from the repository root.
-
-```powershell
-$env:CARGO_PROFILE_RELEASE_LTO='off'
-$env:CARGO_PROFILE_RELEASE_CODEGEN_UNITS='16'
-$env:CARGO_PROFILE_RELEASE_OPT_LEVEL='2'
-cargo build --locked --offline --release -j1 --manifest-path hierarchos-gui/Cargo.toml --bin hierarchos-studio --config profile.release.package.hierarchos-vulkan.opt-level=1 --config profile.release.package.hierarchos-vulkan.codegen-units=128
-.\hierarchos-android\build-studio.ps1
-```
-
-Android needs the existing Rust Android target, pinned NDK, JDK and Gradle cache. The optional -Checks switch adds development-only instrumentation and a non-exported local file provider. Install the regular build after testing. Both have the same application ID and debug key. The release-mode desktop binary is under hierarchos-gui/target/release. The APK is under hierarchos-android/app/build/outputs/apk/studio. Release-candidate build types (`studioRc`, `studioRelease`) and lint are described in `BUILDING.md`.
+Authoritative production builds, toolchains, offline requirements and signing
+are described in `BUILDING.md`. Public regression commands and fixture
+requirements are in `VALIDATION.md`.

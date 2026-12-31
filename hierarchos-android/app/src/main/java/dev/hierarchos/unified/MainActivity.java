@@ -32,6 +32,7 @@ public final class MainActivity extends Activity {
 
     Handler main=new Handler(Looper.getMainLooper());
     int tab, seen=-1;
+    String librarySection="";
     long lastGuard;
     // Training settings are owned by the single persisted RuntimeState
     // training configuration. This map is only a view over it for training
@@ -211,7 +212,11 @@ public final class MainActivity extends Activity {
     // decoded. This renders that slot; it never replays a finished answer.
     String progress(){
         String raw=state.progressFor(state.active);
-        if(raw==null || raw.isEmpty()) return STUDIO?"Starting…":"Starting the native job…";
+        if(raw==null || raw.isEmpty()){
+            String current=state.message==null?"":state.message;
+            if(STUDIO && !current.isEmpty()) return current;
+            return STUDIO?"Starting…":"Starting the native job…";
+        }
         try{
             JSONObject p=new JSONObject(raw);
             JSONArray tokens=p.optJSONArray("tokens");
@@ -268,6 +273,7 @@ public final class MainActivity extends Activity {
     }
     @Override protected void onStart(){super.onStart();main.post(tick);}
     @Override protected void onStop(){main.removeCallbacks(tick);if(STUDIO && !isChangingConfigurations())state.background();super.onStop();}
+    @Override public void onBackPressed(){if(tab!=0){show(0);return;}super.onBackPressed();}
     @Override protected void onSaveInstanceState(Bundle b){
         super.onSaveInstanceState(b);
         b.putInt("page",tab);
@@ -315,13 +321,15 @@ public final class MainActivity extends Activity {
         p.addView(value);return value;
     }
     void show(int page){
+        int oldTab=tab; int keepScroll=scroller==null?0:scroller.getScrollY();
         tab=page; live=null; queue=null; stop=null;
         body.removeAllViews();
         for(int i=0;i<PAGES.length;i++){
             Button nav=getWindow().getDecorView().findViewWithTag(i);
             if(nav!=null){nav.setBackground(surface(i==tab?MINT:PANEL,18));nav.setTextColor(i==tab?BG:INK);}
         }
-        scroller.scrollTo(0,0);
+        if(page!=oldTab || page!=1) scroller.scrollTo(0,0);
+        else if(keepScroll>0) scroller.post(()->scroller.scrollTo(0,keepScroll));
         text(body,tab==0?"On this device":PAGES[tab],26,INK,true);
         if(!state.loaded){text(body,state.message,16,MUTED,false);return;}
         try{
@@ -341,9 +349,8 @@ public final class MainActivity extends Activity {
             LinearLayout w=panel("WELCOME TO HIERARCHOS STUDIO");
             text(w,"Run and fine-tune AI models locally on this phone. Your models and data stay on this device unless you start a download.",16,INK,false);
             text(w,"1  Add a model — import files from storage or download a public Hugging Face model.\n2  Chat — choose a model and start a conversation.\n3  Fine-tune — import a JSONL dataset, pick LoRA or full training, and start.\n4  Export — choose an output folder to save SafeTensors models or LoRA adapters.",15,MUTED,false);
-            button(w,"Import a local model",v->show(1));
-            button(w,"Download a model",v->show(1));
-            button(w,"Open model library",v->show(1));
+            button(w,"Import a local model",v->{librarySection="import";show(1);});
+            button(w,"Download a model",v->{librarySection="download";show(1);});
             button(w,"Start a conversation",v->show(2));
             button(w,"Fine-tune a model",v->show(3));
             button(w,"Skip guide",v->{state.prefs.edit().putBoolean("onboarded",true).apply();show(0);});
@@ -401,17 +408,23 @@ public final class MainActivity extends Activity {
         p=panel("RECENT ACTIVITY");text(p,state.recent.isEmpty()?"No recent jobs yet.":state.recent,15,MUTED,false);
     }
     void library() throws Exception{
-        LinearLayout p=panel("IMPORT A MODEL");
+        LinearLayout importPanel=panel("IMPORT A MODEL");
+        LinearLayout p=importPanel;
         if(STUDIO) text(p,"Choose model.safetensors (or model.safetensors.index.json with its .safetensors shards), tokenizer.json, one config.json and, if present, tokenizer_config.json. Files are copied to private storage and verified before use. Sharded models are supported.",15,MUTED,false);
         else text(p,"Select model.safetensors (up to 64 MiB), tokenizer.json and either config.json or hierarchos_rust_config.json.",15,MUTED,false);
+        if(STUDIO) text(p,"After you select a model, open Chat to load it with your first message, or open Training to prepare fine-tuning.",13,MUTED,false);
         button(p,STUDIO?"Import model files":"Import three files",v->{
             Intent pick=new Intent(Intent.ACTION_OPEN_DOCUMENT).setType("*/*").addCategory(Intent.CATEGORY_OPENABLE)
                 .putExtra(Intent.EXTRA_ALLOW_MULTIPLE,true);
             startActivityForResult(pick,41);
         }).setEnabled(!state.busy());
+        final LinearLayout[] downloadFocus=new LinearLayout[1];
+        final EditText[] repoFocus=new EditText[1];
         if(STUDIO){
             LinearLayout hf=panel("DOWNLOAD FROM HUGGING FACE");
+            downloadFocus[0]=hf;
             EditText repoField=field(hf,"Hugging Face repository","",false);
+            repoFocus[0]=repoField;
             EditText revField=field(hf,"Revision (optional)","",false);
             text(hf,"Enter a public model such as owner/model. Studio resolves the repository, downloads the required files over HTTPS into private storage, verifies them, and adds the model here. A network connection is needed only for this step. Public models need no token; repository code is never executed.",13,MUTED,false);
             if(!state.hfSummary.isEmpty()) text(hf,state.hfSummary,13,MINT,false);
@@ -427,7 +440,7 @@ public final class MainActivity extends Activity {
         for(Map.Entry<String,?> item:state.prefs.getAll().entrySet()) if(item.getKey().startsWith("model:")) anyModel=true;
         if(STUDIO && !anyModel){
             LinearLayout empty=panel("MODEL LIBRARY");
-            text(empty,"No models yet. Import model files from this device or download a public Hugging Face model above.",15,MUTED,false);
+            text(empty,"No models yet. Import model files from this device or download a public Hugging Face model above. After import, select the model here to check training and adapter support.",15,MUTED,false);
         }
         for(Map.Entry<String,?> item:state.prefs.getAll().entrySet()){
             if(!item.getKey().startsWith("model:"))continue;
@@ -466,13 +479,29 @@ public final class MainActivity extends Activity {
             } else {
                 text(tile,"Header and tokenizer checked. Capabilities are inspected when selected.",14,MUTED,false);
             }
-            if(!STUDIO || !selected) button(tile,selected?"Reselect":"Select",v->{
+            if(!STUDIO) button(tile,"Select",v->{
                 try{
                     state.select(meta);show(0);
                 }catch(Exception ex){status.setText("Could not select model · "+ex.getMessage());}
             }).setEnabled(!state.busy());
+            if(STUDIO && !selected) button(tile,"Select",v->{
+                if(state.busy())return;
+                state.submit("Select model",()->{
+                    state.select(meta);
+                    return "Selected "+RuntimeState.modelDisplayName(meta)+" · check support below, then open Chat or Training";
+                });
+            }).setEnabled(!state.busy());
             if(STUDIO && selected) button(tile,"Unload model",v->state.submit("Unload",state::unload)).setEnabled(!state.busy());
             if(STUDIO && !selected) text(tile,"Selecting another model releases the current model from memory. LoRA adapters stay attached only to their own base model.",12,MUTED,false);
+        }
+        if(STUDIO && !librarySection.isEmpty()){
+            final boolean toDownload="download".equals(librarySection);
+            librarySection="";
+            final LinearLayout target=toDownload?downloadFocus[0]:importPanel;
+            if(target!=null) body.post(()->{
+                scroller.scrollTo(0,target.getTop());
+                if(toDownload && repoFocus[0]!=null) repoFocus[0].requestFocus();
+            });
         }
     }
     @Override protected void onActivityResult(int request,int result,Intent data){
@@ -603,11 +632,16 @@ public final class MainActivity extends Activity {
         if(STUDIO && last.isEmpty())live.setVisibility(View.GONE);
         if(STUDIO && !train && a!=null && !state.busy()
                 && (state.lastFailureJob.equals("Generate")||state.lastFailureJob.equals("Prediction"))
-                && ("device_lost".equals(state.lastFailureKind)||"memory".equals(state.lastFailureKind))){
+                && ("device_lost".equals(state.lastFailureKind)||"memory".equals(state.lastFailureKind)
+                    ||"context".equals(state.lastFailureKind))){
             boolean loaded=a.optBoolean("loaded",false);
             text(p,"memory".equals(state.lastFailureKind)
                 ?"Free memory by unloading the model, then try again; or turn on 'Stream weights from storage' above."
-                :"The model was unloaded after the graphics reset. If the conversation is long, tap Clear conversation to shorten it; otherwise try again, or turn on 'Stream weights from storage' above.",14,GOLD,false);
+                :"context".equals(state.lastFailureKind)
+                ?"This message plus the reply is longer than the model's context window. Shorten the message, reduce Reply length, or start a new conversation."
+                :"The model was unloaded after the graphics reset. If the conversation is long, tap New conversation to shorten it; otherwise try again, or turn on 'Stream weights from storage' above.",14,GOLD,false);
+            if("context".equals(state.lastFailureKind))
+                button(p,"New conversation",v->{state.clearChat(a.optString("id"));state.completed="";show(2);}).setEnabled(!state.busy());
             if(loaded) button(p,"Unload model (free memory)",v->state.submit("Unload",state::unload)).setEnabled(!state.busy());
         }
         if(STUDIO) {
@@ -618,6 +652,11 @@ public final class MainActivity extends Activity {
             text(p,train?"Import a model in Models to start training.":"Choose a model in Models to start chatting.",15,MUTED,false);
             button(p,STUDIO?"Open Models":"Open library",v->show(1));
         }else{
+            if(STUDIO){
+                boolean loaded=a.optBoolean("loaded",false);
+                text(p,loaded?"Loaded in memory":"Selected · not loaded yet (loads on the first run)",13,loaded?MINT:MUTED,false);
+                button(p,"Change model",v->show(1)).setEnabled(!state.busy());
+            }
             if(!STUDIO)text(p,"Backend "+a.optString("backend")+"  ·  Vulkan FP32  ·  experimental",14,GOLD,true);
             if(train){
                 if("coherent-v9".equals(a.optString("architecture")))
@@ -681,7 +720,12 @@ public final class MainActivity extends Activity {
                             log.append("assistant".equals(turn.optString("role"))?"Assistant: ":"You: ").append(content).append("\n\n");
                         }
                         text(p,"Conversation ("+(history.length()/2)+" turns)\n\n"+log.toString().trim(),14,INK,false).setTextIsSelectable(true);
-                        button(p,"Clear conversation",v->{state.clearChat(a.optString("id"));show(2);}).setEnabled(!state.busy());
+                        button(p,"New conversation",v->new android.app.AlertDialog.Builder(this)
+                            .setTitle("Start a new conversation?")
+                            .setMessage("This clears the saved conversation for "+RuntimeState.modelDisplayName(a)+". The selected model and adapter stay attached.")
+                            .setNegativeButton("Cancel",null)
+                            .setPositiveButton("New conversation",(d,w)->{state.clearChat(a.optString("id"));state.completed="";show(2);})
+                            .show()).setEnabled(!state.busy());
                     }
                     text(p,"Generation uses the selected model context; the native job rejects a prompt plus output that exceeds it.",13,MUTED,false);
                 }
@@ -725,6 +769,7 @@ public final class MainActivity extends Activity {
             }
         }
         if(STUDIO && !train && a!=null){
+            button(p,"Copy reply",v->copyOutput()).setEnabled(!state.busy() && state.lastText!=null && !state.lastText.isEmpty());
             button(p,"Clear prompt and result",v->{
                 form.remove("Message");form.remove("Prompt or token IDs");state.completed="";state.lastText="";show(2);
             }).setEnabled(!state.busy());
@@ -755,7 +800,6 @@ public final class MainActivity extends Activity {
     }
     String checkpointSummary(File dir){
         StringBuilder s=new StringBuilder(checkpointKind(dir));
-        s.append(" · ").append(dir.getName());
         try{
             JSONObject meta=new JSONObject(new String(java.nio.file.Files.readAllBytes(new File(dir,"android.json").toPath()),java.nio.charset.StandardCharsets.UTF_8));
             s.append(" · step ").append(meta.optInt("optimizerStep",0));

@@ -860,7 +860,7 @@ final class RuntimeState {
     }
     String importAdapter(JSONObject a,android.net.Uri file) throws Exception {
         guard();
-        JSONObject meta=Library.importAdapter(app,file);
+        JSONObject meta=Library.importAdapter(app,file,new File(new File(app.getFilesDir(),"models"),a.optString("id")));
         String path=meta.getString("path");
         try{adapterFolder(a,path);}catch(Exception e){Library.deleteTree(new File(path).toPath());throw e;}
         dropPaused(null);
@@ -1255,6 +1255,7 @@ final class RuntimeState {
     static String failureKind(String text){
         if(deviceLossText(text))return "device_lost";
         if(text!=null && text.contains("MiB exceeds") && text.contains("MiB available"))return "memory";
+        if(text!=null && (text.contains("Prompt and output exceed") || text.contains("Keep the prompt and generation within")))return "context";
         return "other";
     }
 
@@ -1277,6 +1278,23 @@ final class RuntimeState {
                 +" MiB and "+m.group(2)+" MiB is available. "
                 +"Try one of these: turn on 'Stream weights from storage' in Settings (chat only), "
                 +"shorten the prompt or reply, unload the model to free memory, or close other apps.";
+        m=java.util.regex.Pattern
+            .compile("Prompt and output exceed (\\d+) tokens \\(model context: (\\d+) input tokens \\+ (\\d+) requested output\\)\\.[^\\n]*")
+            .matcher(result);
+        if(m.find())
+            return "This message plus the reply is longer than the model's context window of "+m.group(1)
+                +" tokens (the message uses "+m.group(2)+" tokens and the reply asks for "+m.group(3)+"). "
+                +"Shorten the message, reduce Reply length, or start a new conversation.";
+        if(result.contains("Keep the prompt and generation within"))
+            return "This message plus the reply is longer than the model's context window. Shorten the message, reduce Reply length, or start a new conversation.";
+        String lower=result.toLowerCase(java.util.Locale.ROOT);
+        boolean adapterText=lower.contains("adapter") || lower.contains("lora");
+        boolean adapterCause=lower.contains("base model") || lower.contains("rank") || lower.contains("target module")
+            || lower.contains("unexpected tensor") || lower.contains("adapter archive") || lower.contains("identity")
+            || lower.contains("safetensors") || lower.contains("missing tensor") || lower.contains("not in target_modules");
+        if(adapterText && adapterCause)
+            return "Adapter not accepted. It is not compatible with the selected base model, or it is not a supported PEFT LoRA adapter. "
+                +"Your base model and current adapter were not changed. Details: "+result;
         return result;
     }
 
@@ -1853,7 +1871,12 @@ final class RuntimeState {
     }
     String exportTreeLabel(){
         if(exportTree.isEmpty())return "";
-        try{return android.provider.DocumentsContract.getTreeDocumentId(Uri.parse(exportTree));}
+        try{
+            String id=android.provider.DocumentsContract.getTreeDocumentId(Uri.parse(exportTree));
+            if(id.startsWith("primary:"))id=id.substring("primary:".length());
+            id=id.replace('/', ' ').trim().replaceAll("\\s+"," ");
+            return id.isEmpty()?"Selected folder":id.replace(" ", " / ");
+        }
         catch(Exception e){return exportTree;}
     }
     /**
@@ -1875,10 +1898,11 @@ final class RuntimeState {
         if(!folder.isDirectory())throw new IOException("The saved checkpoint is missing. Train again or choose another checkpoint.");
         File base=new File(new File(app.getFilesDir(),"models"),id);
         long jobId=active;
-        JSONObject receipt=Library.exportToTree(app,folder,Uri.parse(exportTree),()->stopRequested(jobId),base);
+        JSONObject receipt=Library.exportToTree(app,folder,Uri.parse(exportTree),()->stopRequested(jobId),base,
+            text->{message=text;version++;});
         return "Exported "+receipt.optString("directory")+" · "+receipt.optInt("files",0)+" files · "
             +(receipt.optBoolean("verified",false)?"read-back SHA-256 verified":"published")
-            +(receipt.optBoolean("atomic",false)?" · staged then renamed":" · new files");
+            +(receipt.optBoolean("atomic",false)?" · saved safely":" · new files");
     }
     String train(JSONObject a,String data,int batch,int seq,int steps,double rate,boolean lora,boolean resume) throws Exception {
         return train(a,data,batch,seq,steps,rate,lora,resume,2);

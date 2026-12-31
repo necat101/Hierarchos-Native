@@ -8,8 +8,8 @@ android {
         applicationId = "dev.hierarchos.unified"
         minSdk = 30
         targetSdk = 35
-        versionCode = 30010
-        versionName = "0.3.0-rc.10"
+        versionCode = 30011
+        versionName = "0.3.0-rc.11"
         ndk { abiFilters += "arm64-v8a" }
         testInstrumentationRunner = "android.test.InstrumentationTestRunner"
     }

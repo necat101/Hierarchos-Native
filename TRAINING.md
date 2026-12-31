@@ -16,9 +16,9 @@ or explicit token IDs: `{"input_ids":[1,2,3,4]}` with the matching field
 selected. Optional `attention_mask` and `loss_mask` are binary and match the
 number of training positions. Other objectives (masked LM, seq2seq, image and
 text) use the fields described in `STUDIO.md`. Keep one record to 64 MiB or
-less; there is no aggregate record, token or file-size ceiling. Malformed
-lines are reported with line numbers and block the run. Short rows are padded
-and masked.
+less; there is no aggregate record, token or file-size ceiling. Malformed lines
+are reported with line numbers and block the run. Short rows are padded and
+masked.
 
 ## Supported controls
 
@@ -32,8 +32,8 @@ and masked.
 | Sequence length | Up to the model context (Android presets 36–64) |
 | Resume | Latest compatible checkpoint or imported full checkpoint ZIP |
 
-Not implemented by the native backend and therefore not shown: epochs
-(use steps), weight decay, gradient clipping, gradient accumulation, dropout
+Not implemented by the native backend and therefore not shown: epochs (use
+steps), weight decay, gradient clipping, gradient accumulation, dropout
 (nonzero), optimizer selection (AdamW FP32), LoRA target-module selection.
 Disabled or unavailable options are never silently substituted.
 
@@ -43,8 +43,8 @@ min(64, context), batch 1, lr 1e-4), **Balanced** (rank 8), **Low memory**
 
 ## Starting, pausing, stopping and recovery
 
-- Before training, validate the dataset and check the preflight summary:
-  base model identity, dataset/field, output destination, memory estimate and
+- Before training, validate the dataset and check the preflight summary: base
+  model identity, dataset/field, output destination, memory estimate and
   thermal policy.
 - Training stops at the next safe optimizer boundary when you press Stop/Cancel,
   leave the Android app, or a thermal/battery policy requires it. A committed
@@ -56,6 +56,8 @@ min(64, context), batch 1, lr 1e-4), **Balanced** (rank 8), **Low memory**
   (LIGHT-or-lower). SEVERE heat, low memory or low battery clears the pending
   plan.
 - Cancellation is reported as cancellation, not as a training failure.
+- On Android the saved training configuration (model, dataset, output folder,
+  mode, preset and fields) is restored after reopening the app.
 
 ## Checkpoints
 
@@ -99,7 +101,9 @@ min(64, context), batch 1, lr 1e-4), **Balanced** (rank 8), **Low memory**
   adapter weights/config are portable for inference, and full-checkpoint resume
   requires matching base weights, tokenizer, dataset digest, field, batch,
   sequence lengths and learning rate.
-- Desktop ↔ Android interchange was not re-executed end-to-end in the LXXXIV
-  Phase 6 window; existing LXXXIV4 qualification covers format and identity
-  checks. Do not claim universal Hugging Face interoperability without testing
-  the artifact in the target consumer.
+- Full-model SafeTensors exports were verified in an independent
+  SafeTensors/Transformers reader and by re-importing into Android Studio and
+  Desktop Studio. Adapter interchange between Android Studio and Desktop Studio
+  was verified with a matching base model. Always test an artifact in the
+  target consumer; formats and identities are rejected rather than silently
+  approximated.

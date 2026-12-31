@@ -150,6 +150,9 @@ fn deepseek_v41_schedule_width_attention_contractions_match_cpu_bits() -> Result
     }
     let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
         .join("../target/deepseek-v41-reference/schedule-attention-native-components.json");
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
     std::fs::write(
         path,
         serde_json::to_vec(

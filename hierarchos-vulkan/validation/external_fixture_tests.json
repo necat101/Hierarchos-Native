@@ -1,0 +1,78 @@
+{
+  "schema": "hierarchos-external-fixture-tests-v1",
+  "candidate": "v0.3.0-rc.11",
+  "note": "These tests keep their original assertions and strict thresholds. Their large model-weight fixtures are not redistributed in the public source, so the tests are marked ignored with an explicit prerequisite. Run them explicitly with --ignored when the fixtures are present.",
+  "command": "cargo test --locked --offline -j 2 --manifest-path hierarchos-vulkan/Cargo.toml --lib -- --ignored --test-threads=1",
+  "tests": [
+    {
+      "name": "deepseek_v41::model::tests::structure::deepseek_v41_released_depth_schedule_and_384_expert_strict_all_logits",
+      "required_files": [
+        "hierarchos-vulkan/validation/fixtures/deepseek_v41_structure_4141101/weights-0.safetensors",
+        "hierarchos-vulkan/validation/fixtures/deepseek_v41_structure_4141101/weights-1.safetensors",
+        "hierarchos-vulkan/validation/fixtures/deepseek_v41_structure_4141102/weights-0.safetensors",
+        "hierarchos-vulkan/validation/fixtures/deepseek_v41_structure_4141102/weights-1.safetensors"
+      ]
+    },
+    {
+      "name": "deepseek_v41::model::tests::structure::deepseek_v41_streamed_depth_schedule_and_384_expert_strict_all_logits",
+      "required_files": [
+        "hierarchos-vulkan/validation/fixtures/deepseek_v41_structure_4141101/weights-0.safetensors",
+        "hierarchos-vulkan/validation/fixtures/deepseek_v41_structure_4141101/weights-1.safetensors",
+        "hierarchos-vulkan/validation/fixtures/deepseek_v41_structure_4141102/weights-0.safetensors",
+        "hierarchos-vulkan/validation/fixtures/deepseek_v41_structure_4141102/weights-1.safetensors"
+      ]
+    },
+    {
+      "name": "deepseek_v41::model::tests::structure::deepseek_v41_streamed_all_depth_schedule_and_384_expert_strict_all_logits",
+      "required_files": [
+        "hierarchos-vulkan/validation/fixtures/deepseek_v41_structure_4141101/weights-0.safetensors",
+        "hierarchos-vulkan/validation/fixtures/deepseek_v41_structure_4141101/weights-1.safetensors",
+        "hierarchos-vulkan/validation/fixtures/deepseek_v41_structure_4141102/weights-0.safetensors",
+        "hierarchos-vulkan/validation/fixtures/deepseek_v41_structure_4141102/weights-1.safetensors"
+      ]
+    },
+    {
+      "name": "deepseek_v41::model::tests::structure::deepseek_v41_streamed_all_tables_depth_schedule_and_384_expert_strict_all_logits",
+      "required_files": [
+        "hierarchos-vulkan/validation/fixtures/deepseek_v41_structure_4141101/weights-0.safetensors",
+        "hierarchos-vulkan/validation/fixtures/deepseek_v41_structure_4141101/weights-1.safetensors",
+        "hierarchos-vulkan/validation/fixtures/deepseek_v41_structure_4141102/weights-0.safetensors",
+        "hierarchos-vulkan/validation/fixtures/deepseek_v41_structure_4141102/weights-1.safetensors"
+      ]
+    },
+    {
+      "name": "deepseek_v41::model::tests::structure::deepseek_v41_streamed_all_tables_projections_structure_strict_all_logits",
+      "required_files": [
+        "hierarchos-vulkan/validation/fixtures/deepseek_v41_structure_4141101/weights-0.safetensors",
+        "hierarchos-vulkan/validation/fixtures/deepseek_v41_structure_4141101/weights-1.safetensors",
+        "hierarchos-vulkan/validation/fixtures/deepseek_v41_structure_4141102/weights-0.safetensors",
+        "hierarchos-vulkan/validation/fixtures/deepseek_v41_structure_4141102/weights-1.safetensors"
+      ]
+    },
+    {
+      "name": "deepseek_v41::model::tests::structure::deepseek_v41_streamed_vocabulary_structure_strict_all_logits",
+      "required_files": [
+        "hierarchos-vulkan/validation/fixtures/deepseek_v41_structure_4141101/weights-0.safetensors",
+        "hierarchos-vulkan/validation/fixtures/deepseek_v41_structure_4141101/weights-1.safetensors",
+        "hierarchos-vulkan/validation/fixtures/deepseek_v41_structure_4141102/weights-0.safetensors",
+        "hierarchos-vulkan/validation/fixtures/deepseek_v41_structure_4141102/weights-1.safetensors"
+      ]
+    },
+    {
+      "name": "deepseek_v41::model::tests::wide::deepseek_v41_model_wider_yarn_bf16_strict_all_logits",
+      "required_files": [
+        "hierarchos-vulkan/validation/fixtures/deepseek_v41_wide_4141071/model.safetensors",
+        "hierarchos-vulkan/validation/fixtures/deepseek_v41_wide_4141072/weights-0.safetensors",
+        "hierarchos-vulkan/validation/fixtures/deepseek_v41_wide_4141072/weights-1.safetensors",
+        "hierarchos-vulkan/validation/fixtures/deepseek_v41_wide_4141073/weights-0.safetensors",
+        "hierarchos-vulkan/validation/fixtures/deepseek_v41_wide_4141073/weights-1.safetensors"
+      ]
+    },
+    {
+      "name": "transformer::gpt2_cpu_math_tests::gpt2_wide_frozen_cpu_logits_resident_and_streamed",
+      "required_files": [
+        "hierarchos-vulkan/validation/fixtures/gpt2_rdna3_parity/model.safetensors"
+      ]
+    }
+  ]
+}

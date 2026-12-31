@@ -148,6 +148,7 @@ struct WideCase {
 }
 
 #[test]
+#[ignore = "requires external validation fixture: hierarchos-vulkan/validation/fixtures/deepseek_v41_wide_4141071/4141072/4141073 weight shards (not in public source)"]
 fn deepseek_v41_model_wider_yarn_bf16_strict_all_logits() -> Result<()> {
     const SOURCE: &str = include_str!("../../validation/fixtures/deepseek_v41_wide_model.json");
     #[derive(Deserialize)]
