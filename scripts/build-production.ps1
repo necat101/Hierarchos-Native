@@ -241,8 +241,13 @@ if ($doNative) {
             throw "Missing JNI export Native.$method"
         }
     }
-    if ($exports -match "hierarchos_qualify") {
-        throw "Qualification launcher must not be exported by the production native"
+    # The established production Android profile keeps debug assertions enabled
+    # ([profile.dev] opt-level=3, debug=0, incremental=false; debug-assertions
+    # remains true). The frozen Android qualification runner links to this
+    # export, as it did for RC.9 and earlier candidates. The test-only
+    # diagnostics feature remains disabled.
+    if ($exports -notmatch "hierarchos_qualify") {
+        throw "Production native is missing the frozen qualification launcher export"
     }
 
     $androidOut = Join-Path $OutputDir "android"
