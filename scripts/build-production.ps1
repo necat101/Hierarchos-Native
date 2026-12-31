@@ -156,8 +156,13 @@ foreach ($m in $sortedRemaps) {
 Remove-Item Env:CARGO_ENCODED_RUSTFLAGS -ErrorAction SilentlyContinue
 Remove-Item Env:CARGO_TARGET_DIR -ErrorAction SilentlyContinue
 Remove-Item Env:RUSTC_WRAPPER -ErrorAction SilentlyContinue
+$rustFlagsString = ($rustRemapArgs -join ' ')
 $env:CARGO_NET_OFFLINE = "true"
-$env:RUSTFLAGS = ($rustRemapArgs -join ' ')
+# Cargo ignores target-specific RUSTFLAGS when the global RUSTFLAGS variable
+# is set. Keep the global variable unset during cross-compilation and use
+# CARGO_TARGET_AARCH64_LINUX_ANDROID_RUSTFLAGS for the Android target; the
+# Desktop/CLI phase below sets the global variable for host builds.
+Remove-Item Env:RUSTFLAGS -ErrorAction SilentlyContinue
 $env:CFLAGS_aarch64_linux_android = ($androidCflags -join ' ')
 $env:CXXFLAGS_aarch64_linux_android = ($androidCflags -join ' ')
 $env:CFLAGS_x86_64_pc_windows_msvc = ($msvcFlags -join ' ')
@@ -199,7 +204,7 @@ if ($doNative) {
     $env:CXX_aarch64_linux_android = $cxx
     $env:AR_aarch64_linux_android = Join-Path $llvmBin ("llvm-ar" + $exeExt)
     $env:CARGO_TARGET_AARCH64_LINUX_ANDROID_LINKER = $cc
-    $env:CARGO_TARGET_AARCH64_LINUX_ANDROID_RUSTFLAGS = "-Clink-arg=-Wl,-z,max-page-size=16384 " + ($rustRemapArgs -join ' ')
+    $env:CARGO_TARGET_AARCH64_LINUX_ANDROID_RUSTFLAGS = "-Clink-arg=-Wl,-z,max-page-size=16384 " + $rustFlagsString
     $env:CARGO_TARGET_DIR = $androidTargetDir
     $env:RUSTC_WRAPPER = $wrapper
     $env:RUST_MIN_STACK = "134217728"
@@ -295,6 +300,7 @@ if ($doDesktop -or $doCli) {
     $env:CARGO_PROFILE_RELEASE_OPT_LEVEL = "2"
     Remove-Item Env:CARGO_TARGET_AARCH64_LINUX_ANDROID_RUSTFLAGS -ErrorAction SilentlyContinue
     Remove-Item Env:RUSTC_WRAPPER -ErrorAction SilentlyContinue
+    $env:RUSTFLAGS = $rustFlagsString
     $windowsOut = Join-Path $OutputDir "windows"
     New-Item -ItemType Directory -Force -Path $windowsOut | Out-Null
     if ($doDesktop) {

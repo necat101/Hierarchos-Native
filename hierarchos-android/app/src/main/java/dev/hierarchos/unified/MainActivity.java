@@ -500,6 +500,16 @@ public final class MainActivity extends Activity {
             state.submit("Import adapter",()->state.importAdapter(model,archive));
             return;
         }
+        if((request==47||request==49) && data.getData()!=null){
+            Uri target=data.getData();boolean includeModels=request==47;
+            state.submit("Backup workspace",()->state.backupWorkspace(target,includeModels));
+            return;
+        }
+        if(request==48 && data.getData()!=null){
+            Uri archive=data.getData();
+            state.submit("Restore workspace",()->state.restoreWorkspace(archive));
+            return;
+        }
         if(request==43 && data.getData()!=null && !state.exportPath.isEmpty()){
             File source=new File(state.exportPath);
             Uri target=data.getData();
@@ -1179,6 +1189,11 @@ public final class MainActivity extends Activity {
             ?"Models, datasets, checkpoints and conversations live in private app storage. Nothing is sent anywhere; a network connection is used only when you start a Hugging Face download.\nPrompts are not saved in job history."
             :"App-private storage  ·  "+getFilesDir()+"\nPrompts stay out of job history. Models are downloaded only when you start a Hugging Face download.",14,MUTED,false);
         button(p,"Clear job history",v->{state.recent="";state.prefs.edit().remove("recent").apply();show(0);}).setEnabled(!state.busy());
+        if(STUDIO){
+            button(p,"Back up workspace with models",v->startBackup(true)).setEnabled(!state.busy());
+            button(p,"Back up workspace without models",v->startBackup(false)).setEnabled(!state.busy());
+            button(p,"Restore workspace backup",v->confirmRestore()).setEnabled(!state.busy());
+        }
         if(STUDIO) button(p,"Release model",v->state.submit("Release",state::release)).setEnabled(!state.busy() && state.activeModel!=null);
         if(STUDIO) button(p,"Show welcome guide again",v->{state.prefs.edit().putBoolean("onboarded",false).apply();show(0);}).setEnabled(!state.busy());
         if(!STUDIO) button(p,"Deselect model",v->{state.prefs.edit().remove("selected").remove("modelId").remove("active").apply();state.activeModel=null;state.version++;show(0);});
@@ -1189,6 +1204,21 @@ public final class MainActivity extends Activity {
             if(rank!=null)rank.setText(String.valueOf(r));
             status.setText("Preset applied · rank "+r+" · sequence "+s+" · batch "+b+" · learning rate "+lr);
         }catch(Exception ex){status.setText("Preset failed · "+ex.getMessage());}
+    }
+    void startBackup(boolean includeModels){
+        Intent intent=new Intent(Intent.ACTION_CREATE_DOCUMENT).addCategory(Intent.CATEGORY_OPENABLE)
+            .setType("application/zip")
+            .putExtra(Intent.EXTRA_TITLE,includeModels?"hierarchos-workspace-with-models.zip":"hierarchos-workspace-no-models.zip");
+        startActivityForResult(intent,includeModels?47:49);
+    }
+    void confirmRestore(){
+        new android.app.AlertDialog.Builder(this)
+            .setTitle("Restore workspace backup")
+            .setMessage("Restore verifies the backup schema and every SHA-256 before activation. Existing models, datasets, checkpoints or index files are never overwritten: restore requires an empty file workspace. Current app preferences are replaced by the backup, and the output-folder permission must be selected again. Continue?")
+            .setNegativeButton("Cancel",null)
+            .setPositiveButton("Choose backup",(dialog,which)->startActivityForResult(
+                new Intent(Intent.ACTION_OPEN_DOCUMENT).addCategory(Intent.CATEGORY_OPENABLE).setType("application/zip"),48))
+            .show();
     }
     void savePolicyFields(EditText reserve,EditText cool){
         try{

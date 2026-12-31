@@ -615,6 +615,158 @@ final class RuntimeState {
         version++;
         return "Dataset cleared";
     }
+    private static boolean isRestoreUiPreference(String key){
+        switch(key){
+            case "trainingConfig": case "running": case "pausedTraining":
+            case "onboarded": case "stream": case "perfMode": case "cooldownSeconds":
+            case "battery": case "preferCharging": case "advPauseModerate":
+            case "devGuidanceDismissed": case "recent": return true;
+            default: return false;
+        }
+    }
+    private String restoreConflicts(){
+        for(String key:prefs.getAll().keySet()){
+            if(isRestoreUiPreference(key))continue;
+            String kind=key.startsWith("chat:")?"conversation"
+                :(key.startsWith("model:")?"model"
+                :((key.startsWith("adapter:")||key.startsWith("latestAdapter:"))?"adapter"
+                :((key.startsWith("checkpoint:")||key.startsWith("resume:")||key.startsWith("resumeFull:"))?"checkpoint":"saved state")));
+            return "Existing workspace data ("+kind+") is present. Restore requires a fresh workspace; existing data was not changed.";
+        }
+        if(trainingConfig!=null){
+            for(String key:new String[]{"modelId","datasetPath","datasetName","datasetSummary","inlineText","adapterPath","modelWeights","modelConfig","modelTokenizer","modelTokenizerConfig","exportTree"}){
+                if(!trainingConfig.optString(key,"").isEmpty())
+                    return "Existing workspace configuration is present. Restore requires a fresh workspace; existing data was not changed.";
+            }
+        }
+        return null;
+    }
+    private static void deleteDocumentQuietly(android.content.ContentResolver resolver,android.net.Uri target){
+        try{if(android.provider.DocumentsContract.deleteDocument(resolver,target))return;}catch(Exception ignored){}
+        try{resolver.delete(target,null,null);}catch(Exception ignored){}
+    }
+    String backupWorkspace(android.net.Uri target,boolean includeModels) throws Exception {
+        long jobId=active;
+        dropPaused(null);
+        android.content.ContentResolver resolver=app.getContentResolver();
+        boolean existing=false;
+        try(android.database.Cursor c=resolver.query(target,new String[]{android.provider.OpenableColumns.SIZE},null,null,null)){
+            if(c!=null&&c.moveToFirst()){
+                int index=c.getColumnIndex(android.provider.OpenableColumns.SIZE);
+                if(index>=0&&!c.isNull(index))existing=c.getLong(index)>0;
+            }
+        }catch(Exception ignored){}
+        if(!existing){
+            try(InputStream probe=resolver.openInputStream(target)){
+                if(probe!=null&&probe.read()>=0)existing=true;
+            }catch(Exception ignored){}
+        }
+        if(existing)throw new IOException("Destination already contains data. Choose a new document so existing files are not overwritten.");
+        try{
+            JSONObject manifest;
+            try(OutputStream out=resolver.openOutputStream(target,"w")){
+                if(out==null)throw new IOException("The destination provider did not open the file for writing.");
+                manifest=WorkspaceBackup.backup(app.getFilesDir(),prefs.getAll(),includeModels,out,
+                    ()->stopRequested(jobId),text->{message=text;version++;},BuildConfig.VERSION_NAME);
+            }
+            int files=manifest.optJSONArray("entries")==null?0:manifest.optJSONArray("entries").length();
+            long bytes=manifest.optLong("total_bytes",0);
+            int excluded=0;
+            JSONObject ex=manifest.optJSONObject("excluded");
+            JSONArray models=ex==null?null:ex.optJSONArray("models");
+            if(models!=null)excluded=models.length();
+            return "Workspace backup saved · "+files+" files · "+bytes+" bytes"
+                +(includeModels?" · base models included":" · base models excluded ("+excluded+" referenced; re-import or download after restore)")
+                +" · credentials excluded · per-file SHA-256 manifest";
+        }catch(WorkspaceBackup.CancelledException e){
+            deleteDocumentQuietly(resolver,target);
+            throw Native.cancelled("Backup cancelled.",e);
+        }catch(Exception e){
+            deleteDocumentQuietly(resolver,target);
+            throw e;
+        }
+    }
+    String restoreWorkspace(android.net.Uri archive) throws Exception {
+        long jobId=active;
+        dropPaused(null);
+        String conflict=restoreConflicts();
+        if(conflict!=null)throw new IOException(conflict);
+        try{Native.checked(new JSONObject().put("op","release"));}catch(Exception ignored){}
+        android.content.ContentResolver resolver=app.getContentResolver();
+        WorkspaceBackup.RestorePlan plan=null;
+        try{
+            try(InputStream in=resolver.openInputStream(archive)){
+                if(in==null)throw new IOException("The selected backup could not be opened.");
+                plan=WorkspaceBackup.prepareRestore(app.getFilesDir(),in,()->stopRequested(jobId),text->{message=text;version++;});
+            }
+            if(stopRequested(jobId)){
+                WorkspaceBackup.discardRestore(plan);
+                throw Native.cancelled("Restore cancelled.",null);
+            }
+            WorkspaceBackup.activateRestore(app.getFilesDir(),plan);
+            boolean prefsCommitted=false;
+            try{
+                SharedPreferences.Editor editor=prefs.edit().clear();
+                for(Map.Entry<String,Object> entry:plan.preferences().entrySet()){
+                    String key=entry.getKey();Object value=entry.getValue();
+                    if(value instanceof Boolean)editor.putBoolean(key,(Boolean)value);
+                    else if(value instanceof Integer)editor.putInt(key,(Integer)value);
+                    else if(value instanceof Long)editor.putLong(key,(Long)value);
+                    else if(value instanceof Float)editor.putFloat(key,(Float)value);
+                    else if(value instanceof String)editor.putString(key,(String)value);
+                    else if(value instanceof Set)editor.putStringSet(key,(Set<String>)value);
+                    else throw new IOException("Unsupported restored preference type for "+key+".");
+                }
+                if(!editor.commit())throw new IOException("Restored preferences could not be saved.");
+                prefsCommitted=true;
+            }finally{
+                if(!prefsCommitted)WorkspaceBackup.rollbackRestore(plan);
+            }
+            WorkspaceBackup.completeRestore(plan);
+            reloadAfterRestore();
+            String note=plan.includesModels()?"":" · base models were excluded ("+plan.excludedModels()+"); re-import or download them";
+            return "Workspace restored · "+plan.entryCount()+" files · "+plan.totalBytes()+" bytes · integrity verified"+note
+                +" · output folder permission must be selected again";
+        }catch(WorkspaceBackup.CancelledException e){
+            if(plan!=null)WorkspaceBackup.discardRestore(plan);
+            throw Native.cancelled("Restore cancelled.",e);
+        }catch(Exception e){
+            if(plan!=null&&plan.state==0)WorkspaceBackup.discardRestore(plan);
+            throw e;
+        }
+    }
+    private synchronized void reloadAfterRestore(){
+        try{
+            String activeRaw=prefs.getString("active","");
+            if(!activeRaw.isEmpty()){
+                JSONObject a=new JSONObject(activeRaw).put("backend","unloaded").put("loaded",false);
+                prefs.edit().putString("active",a.toString()).commit();
+            }
+        }catch(Exception ignored){}
+        activeModel=readActive();
+        loadTrainingConfig();
+        datasetPath=trainingConfig.optString("datasetPath","");
+        datasetName=trainingConfig.optString("datasetName","");
+        exportTree=trainingConfig.optString("exportTree","");
+        dataset=trainingConfig.optString("datasetSummary","");
+        if(!datasetPath.isEmpty()&&!new File(datasetPath).isFile()){
+            datasetPath="";datasetName="";dataset="";
+            try{trainingConfig.put("datasetPath","").put("datasetName","").put("datasetSummary","");}catch(JSONException ignored){}
+            saveTrainingConfig();
+        }else if(!datasetName.isEmpty()&&!datasetPath.isEmpty()){
+            dataset=datasetName+" · "+datasetSizeLabel(new File(datasetPath).length())+" staged privately";
+        }
+        if(!exportTree.isEmpty()&&!exportTreeUsable()){
+            exportTree="";
+            try{trainingConfig.put("exportTree","");}catch(JSONException ignored){}
+            saveTrainingConfig();
+            trainingConfigNotice="Output folder must be selected again after restore.";
+        }
+        recent=prefs.getString("recent","");
+        completed="";lastFailureKind="";lastFailureJob="";lastTrace="";
+        pausedPlan=null;thermalPause=false;capabilities=null;capabilitiesId="";
+        version++;
+    }
     JSONObject capabilities(JSONObject a) throws Exception {
         String id=requireSelection(a);
         if(capabilities!=null && id.equals(capabilitiesId))return capabilities;

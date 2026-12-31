@@ -17,5 +17,17 @@ Android `versionCode` **30010**, `versionName` **0.3.0-rc.10**.
   or bytes, public APIs, model support or numerical tolerances relative to
   v0.3.0-rc.9. The strict numerical contract remains `max_abs < 2e-7` with
   `rtol = 0`.
-- Qualification evidence for the rebuilt binaries is recorded in the release
-  package that accompanies this candidate.
+- Qualification evidence for the rebuilt binaries is recorded in the release package that accompanies this candidate.
+
+## Signing-migration workspace backup
+
+- Android Studio Settings / Local data includes user-initiated workspace backup
+  and restore. The versioned archive (`hierarchos-workspace-backup-v1`) stores
+  models (optionally excluded when they can be re-imported or downloaded),
+  datasets, checkpoints, the Hugging Face index, settings and conversation
+  history with relative paths and per-file SHA-256. Credentials, transient job
+  state, caches and SAF folder permissions are excluded.
+- Restore verifies schema, sizes and every digest into private staging before
+  activation and requires an empty file workspace, so existing files are never
+  silently overwritten. Absolute app-private paths use a portable `@FILES@`
+  token and are remapped to the restored installation.

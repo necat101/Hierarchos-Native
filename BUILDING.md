@@ -110,6 +110,13 @@ was likewise reproduced byte-for-byte. If you build native bytes that differ
 from `a682ba12...`, run the full frozen numerical campaign
 (`max_abs_exclusive=2e-7`, `rtol=0`) before use.
 
+### Sanitized public source note
+
+The development helper `scripts/android/build.py` is not used by the
+production build path. It references optional validation material that is not
+included in the sanitized public source tree. Use `scripts/build-production.ps1`
+for all production Android, Desktop and CLI builds.
+
 ### Authoritative path-remapped production build
 
 Use `scripts/build-production.ps1` for production artifacts. It builds the

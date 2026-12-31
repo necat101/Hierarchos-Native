@@ -6,7 +6,10 @@ Tenth local release candidate. Path-remapped production rebuild from the
 sanitized source tree; no computation, shader, public API or numerical-contract
 change relative to v0.3.0-rc.9. Android `versionCode` 30010, `versionName`
 `0.3.0-rc.10`. The authoritative build configuration is
-`scripts/build-production.ps1`. See `RELEASE_NOTES_v0.3.0-rc.10.md`.
+`scripts/build-production.ps1`. Adds the focused signing-migration workspace
+backup/restore workflow (`WorkspaceBackup.java`, Settings → Local data) with a
+versioned integrity manifest, safe extraction and empty-workspace restore guard.
+See `RELEASE_NOTES_v0.3.0-rc.10.md`.
 
 ## 0.3.0-rc.6 (local release candidate, not publicly released)
 
