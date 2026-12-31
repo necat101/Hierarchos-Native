@@ -10,3 +10,4 @@ hierarchos-gui/** -text
 hierarchos-android/** -text
 licenses/** -text
 scripts/android/** -text
+scripts/build-production.ps1 -text

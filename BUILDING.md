@@ -110,6 +110,31 @@ was likewise reproduced byte-for-byte. If you build native bytes that differ
 from `a682ba12...`, run the full frozen numerical campaign
 (`max_abs_exclusive=2e-7`, `rtol=0`) before use.
 
+### Authoritative path-remapped production build
+
+Use `scripts/build-production.ps1` for production artifacts. It builds the
+Android native library, APKs, Desktop Studio executable and native CLI with
+one path-remapping configuration and writes a sanitized `build-summary.json`
+with artifact SHA-256 values.
+
+```powershell
+powershell -NoProfile -ExecutionPolicy Bypass -File scripts\build-production.ps1 `
+  -OutputDir C:\out -AndroidHome $env:ANDROID_HOME `
+  -JavaHome $env:JAVA_HOME -GradleUserHome C:\gradle-cache
+```
+
+Optional `-Targets` values are `all` (default), `android-native`,
+`android-apks`, `desktop` and `cli`. The script requires an offline Cargo
+registry, the pinned NDK/JDK, a warm Gradle cache and a JDK 17 or Android
+Studio JBR. The extracted source path must not contain spaces. It applies
+Rust `--remap-path-prefix`, NDK clang `-ffile-prefix-map` and MSVC
+`/experimental:deterministic /pathmap` so production binaries contain
+portable source locations instead of absolute build-machine paths. The
+Desktop and CLI release profile environment (`LTO=off`, `codegen-units=16`,
+`opt-level=2`, with `hierarchos-vulkan` at `opt-level=1` and
+`codegen-units=128`) and the Android `studio` feature debug-profile
+configuration are unchanged from v0.3.0-rc.9.
+
 ### Signing
 
 Do not commit keystores or passwords. The owner creates a release keystore
