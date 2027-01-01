@@ -17,7 +17,8 @@ and the normal `INTERNET` permission.
 
 This guide describes the `0.3.0-rc.12` candidate (versionCode 30012). It is a
 local release candidate; the unsigned APK requires owner signing before
-distribution.
+distribution. For a quick start and the verified on-device training
+demonstration, see [README.md](README.md#android).
 
 Training memory admission estimates expanded FP32 weight bytes from validated
 SafeTensors shapes, adds eligible two-pass attention scratch, and keeps a

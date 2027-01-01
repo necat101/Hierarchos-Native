@@ -4,7 +4,8 @@ This page describes the regression suites that can be run from the public
 source checkout and the tests that require external fixtures or specific
 hardware. Every test keeps its original assertions and numerical thresholds.
 Unavailable prerequisites are reported explicitly; a fixture-dependent test is
-never reported as passed when its fixture is absent.
+never reported as passed when its fixture is absent. Performance measurements
+and their baselines are documented in [`BENCHMARKS.md`](BENCHMARKS.md).
 
 ## Toolchain and settings
 

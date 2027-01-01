@@ -1,7 +1,10 @@
 # Supported models
 
 Hierarchos Native does not bundle pretrained weights. Support depends on
-platform, package format, architecture registry and tested hardware.
+platform, package format, architecture registry and tested hardware. For a
+family overview and capability notes, see
+[Supported architectures and capabilities](README.md#supported-architectures-and-capabilities)
+in the README. Performance context is in [`BENCHMARKS.md`](BENCHMARKS.md).
 
 ## Platform matrix
 
@@ -17,6 +20,9 @@ platform, package format, architecture registry and tested hardware.
 | Adapter inference | Yes (resident or streamed) | Yes (resident weights only) |
 | Multimodal / seq2seq / masked LM | Supported via CLI/Desktop workflows where packages match `STUDIO.md` | Not part of the tested Android consumer target; fields appear only when a package reports them |
 | Acquisition | Hugging Face download (public, with revision), local folder import | Hugging Face download (public, with revision) and system-picker import |
+
+The native registry contains 146 canonical architectures and 83 Hugging Face
+package aliases (229 `model_type` spellings), unchanged from v0.2.8.
 
 ## What "supported" means
 

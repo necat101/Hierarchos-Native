@@ -2,7 +2,8 @@
 
 Both platforms use the same native trainer: LoRA or full-parameter updates,
 AdamW in FP32, deterministic sequential batches with wraparound and a fixed
-seed for new adapters.
+seed for new adapters. For a step-by-step first run, see
+[Fine-tune your first model](README.md#fine-tune-your-first-model) in the README.
 
 ## Creating a JSONL dataset
 
@@ -87,9 +88,11 @@ min(64, context), batch 1, lr 1e-4), **Balanced** (rank 8), **Low memory**
   digests (all read-back verified). Adapter exports use
   `adapter_model.safetensors` and `adapter_config.json`. Existing user models
   are never overwritten.
-- **Desktop**: Checkpoints → Export adapter writes `adapter_config.json` and
-  `adapter_model.safetensors` without optimizer state for inference; Training →
-  Resume/Export handles portable checkpoint ZIPs.
+- **Desktop**: Checkpoints → **Export adapter to folder…** writes
+  `adapter_config.json`, `adapter_model.safetensors` and `adapter_identity.json`
+  without optimizer state for inference; Training → Resume/Export handles
+  portable checkpoint ZIPs. To use an exported adapter, set **Inference adapter
+  (optional)** on the Models page and reload the base model.
 - Merged base-plus-adapter SafeTensors is not implemented; export the adapter
   and apply it to the base. Optimizer-only state is never presented as weights.
 

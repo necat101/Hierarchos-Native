@@ -82,7 +82,7 @@ fresh workspace and does not overwrite existing data; the output-folder
 permission must be selected again. See `MIGRATION_GUIDE.md`.
 
 **App version looks old.**
-The current candidate reports `0.3.0-rc.11` (versionCode 30011). Very old
+The current candidate reports `0.3.0-rc.12` (versionCode 30012). Very old
 development installs reported `0.1.0` (versionCode 1). `studioRc` is
 non-debuggable but signed with the local debug key and is for local testing
 only; the unsigned `studioRelease` must be owner-signed and cannot upgrade a
@@ -92,9 +92,10 @@ debug-signed install in place. Back up and restore across signing changes.
 
 **Window opens but no device is listed / loading fails.**
 Install or update the GPU Vulkan 1.x compute driver. OpenGL support is needed
-for the window. Use `hierarchos-native-cli.exe doctor` and `devices` for a
-diagnostic listing. Only tested RDNA3 desktop configurations are claimed for
-this candidate.
+for the window. Use `hierarchos-native-cli.exe doctor` for a diagnostic listing.
+The separate `devices` helper needs the companion `hierarchos-vulkan-devices`
+binary, which is not part of the Studio bundle. Only tested RDNA3 desktop
+configurations are claimed for this candidate.
 
 **Load rejected for memory.**
 Reduce context length, use Automatic/streamed weights for inference (full
@@ -119,8 +120,8 @@ failed export keeps the previous archive and removes its staging file.
 - Do not put tokens, credentials, personal paths or private training data in
   screenshots or bug reports.
 - Production Android native bytes are
-  `6da111d426d5e831359ef47bae65df53c977621e6daa67400454abeb9968c002` for
-  v0.3.0-rc.10 and v0.3.0-rc.11. If you rebuilt native code yourself, the frozen
+  `e9c3e437f8c641346ae565edab281c8c751dff5d67222693d3db3dd34e11c123` for
+  v0.3.0-rc.12. If you rebuilt native code yourself, the frozen
   numerical qualification does not automatically apply to a different build.
 - The inherited Desktop GPT-2 wide padded comparison remains
   `2.086162567138672e-7` against strict `< 2e-7`; this is a disclosed

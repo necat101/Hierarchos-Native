@@ -1,5 +1,45 @@
 # Changelog
 
+## 0.3.0 (upcoming release; latest candidate 0.3.0-rc.12)
+
+First launch line after v0.2.8. Public README, screenshot gallery, benchmark
+document and release notes are in `README.md`, `BENCHMARKS.md`,
+`RELEASE_NOTES_v0.3.0.md` and `docs/images/`.
+
+- **Hierarchos Studio** for Windows Desktop and Android: native graphical
+  application on the shared engine with model management (local import and
+  verified Hugging Face downloads), dataset management, interactive chat,
+  training configuration, live training dashboard, checkpoint management,
+  adapter management and verified SafeTensors/PEFT export.
+- **Android on-device training**: Vulkan-accelerated LoRA fine-tuning and
+  supported full-parameter training, local datasets, user-chosen export
+  folders, memory-aware admission, thermal/battery-aware operation, safe
+  cancellation and checkpoint continuation. rc.12 live qualification on a
+  Galaxy S25+ (Adreno 830) completed a Full sequence-128 step in 20,830 ms at
+  3,806 MiB peak and exported a 272-tensor FP32 SafeTensors model verified in
+  Hugging Face Transformers.
+- **Engine**: forward-only inference graphs, resident inference and model
+  reuse, streamed inference in Android Studio, reduced inference memory,
+  improved FP32 memory accounting and training admission, sharded SafeTensors
+  support, atomic checkpoints and read-back-verified export, and GPU-specific
+  execution paths. The transformer registry remains at 146 canonical
+  architectures plus 83 package aliases (unchanged from v0.2.8).
+- **Performance (measured, scoped):** complete Desktop LoRA training jobs about
+  17.7% shorter and full-parameter training jobs about 6.0% shorter than
+  v0.2.8 on AMD RDNA3, mainly from faster checkpoint publication while
+  per-epoch step time was essentially unchanged or slightly slower; Android
+  short-context inference peak memory about 58% lower than RC.6; Android
+  row-packed attention about 8.99% shorter on the tested training workload.
+  Disclosed residual: epoch-2 step time about 0.8–1.3% slower on RDNA3; see
+  `BENCHMARKS.md`.
+- **Validation**: rc.12 Android production native re-qualified with the frozen
+  campaign; public suite accounting 1,611 passed, 0 failed, 79 ignored
+  (including 8 external-fixture tests); inherited Desktop GPT-2 drift
+  `2.086162567138672e-7` against strict `< 2e-7` remains disclosed and not
+  relaxed.
+- **Release state:** local release candidate only. No project-wide license,
+  public signing, publication, push or tag yet.
+
 ## 0.3.0-rc.12 (local release candidate, not publicly released)
 
 Memory-safety correction for Android training admission and FP32 weight

@@ -1,6 +1,6 @@
 # Hierarchos Studio on Windows
 
-## Portable layout (v0.3.0-rc.11 local candidate)
+## Portable layout (v0.3.0 release-candidate source tree)
 
 The Windows candidate is a portable folder/ZIP and requires Windows x64 and a
 Vulkan 1.x compute driver with OpenGL support for the window. It does not need
@@ -11,7 +11,7 @@ Hierarchos Studio/
   hierarchos-studio.exe        Desktop Studio (embedded compiled shaders)
   hierarchos-native-cli.exe    native command-line tool
   STUDIO.md                    Desktop and Android Studio guide
-  RELEASE_NOTES_v0.3.0-rc.11.md
+  RELEASE_NOTES_v0.3.0-rc.12.md
   WINDOWS.md
   BUILDING.md
   ANDROID.md
@@ -30,12 +30,17 @@ third-party license texts from the local registry. They are not duplicated in
 the source tree. Historical release notes from earlier candidates are not part
 of the current bundle.
 
-The rc.11 Windows Desktop executable is unchanged from rc.10 (desktop Rust
-source is unchanged; rc.11 changes are Android Java UI/error handling, CLI
-helper-path lookup, tests and documentation). The rc.11 CLI is rebuilt to
-remove an embedded build-staging helper path; exact hashes are in
-`RELEASE_NOTES_v0.3.0-rc.11.md`. Both binaries are built from the public source
-with `scripts/build-production.ps1`.
+The rc.12 Windows Desktop executable and CLI are rebuilt from the rc.12 source
+because the shared FP32 memory estimator and Desktop data shaping changed.
+Compute kernels, shaders, optimization levels and numerical tolerances did not
+change. The rc.12 Android production native was also rebuilt and re-qualified;
+exact hashes are in `RELEASE_NOTES_v0.3.0-rc.12.md` and `RELEASE_NOTES_v0.3.0.md`.
+Both Windows binaries are built from the public source with
+`scripts/build-production.ps1`. The signed public bundle is prepared from the
+same source tree after owner signing. The launch documentation added on the
+documentation branch (`README.md`, `BENCHMARKS.md`, `RELEASE_NOTES_v0.3.0.md`,
+`docs/images/`) is not part of the sealed rc.12 ZIP; it ships when the signed
+release bundle is rebuilt.
 
 ## Install and launch
 

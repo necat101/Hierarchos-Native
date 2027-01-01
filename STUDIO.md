@@ -1,7 +1,7 @@
 # Hierarchos Studio
 
 Hierarchos Studio is the application front end for the Hierarchos-Native engine
-on Windows and Android. This guide describes the v0.3.0-rc.11 local release
+on Windows and Android. This guide describes the v0.3.0-rc.12 local release
 candidate. It is not publicly signed, published or distributed. No project-wide
 license has been selected yet.
 
@@ -37,7 +37,10 @@ installation.
    SHA-256 digests, checks storage with a 64 MiB reserve and reuses a verified
    cached copy. Gated/private repositories report that authorized access is
    needed; repository Python code is never downloaded or executed. Sharded
-   SafeTensors packages are supported.
+   SafeTensors packages are supported. To run chat with an exported LoRA
+   adapter, set **Inference adapter (optional)** to its folder (**Choose
+   folder…**) or ZIP (**Adapter ZIP…**); **Clear** removes it. Reload the base
+   model to apply or clear an adapter.
 3. Select a device and context that fits the prompt plus output. Models shows
    resident and streamed load estimates. **Load model** loads the selection;
    **Unload** releases it before loading another model or changing device.
@@ -61,8 +64,9 @@ installation.
    before restoring anything. Checkpoint folders are written atomically;
    incomplete `.partial-*` folders are ignored. Moving a checkpoint to Trash is
    reversible by returning it to the checkpoint directory.
-8. **Export**: Training → **Export adapter** writes `adapter_config.json` and
-   `adapter_model.safetensors` without optimizer state for inference. Full
+8. **Export**: Checkpoints → **Export adapter to folder…** writes
+   `adapter_config.json`, `adapter_model.safetensors` and
+   `adapter_identity.json` without optimizer state for inference. Full
    training can export a portable checkpoint ZIP; folder and ZIP writes verify
    their contents. A failed export keeps the previous archive and removes its
    staging file.
@@ -78,8 +82,8 @@ window; copy them before closing if you need support.
 ## Android
 
 Install the arm64 Studio APK. The current candidate is
-`dev.hierarchos.unified.studio`, versionCode 30011, versionName
-`0.3.0-rc.11`, minSdk 30, targetSdk 35. No root, ADB or battery exemption is
+`dev.hierarchos.unified.studio`, versionCode 30012, versionName
+`0.3.0-rc.12`, minSdk 30, targetSdk 35. No root, ADB or battery exemption is
 needed. Local model use needs no network; Hugging Face downloads use HTTPS and
 the normal `INTERNET` permission only. The admission policy targets Adreno 830
 (tested on Galaxy S25+, Android 17) and is FP32-only. The `studioRc` test APK is
