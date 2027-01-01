@@ -33,6 +33,7 @@ public final class MainActivity extends Activity {
     Handler main=new Handler(Looper.getMainLooper());
     int tab, seen=-1;
     String librarySection="";
+    android.app.AlertDialog confirmNewConversation;
     long lastGuard;
     // Training settings are owned by the single persisted RuntimeState
     // training configuration. This map is only a view over it for training
@@ -720,12 +721,14 @@ public final class MainActivity extends Activity {
                             log.append("assistant".equals(turn.optString("role"))?"Assistant: ":"You: ").append(content).append("\n\n");
                         }
                         text(p,"Conversation ("+(history.length()/2)+" turns)\n\n"+log.toString().trim(),14,INK,false).setTextIsSelectable(true);
-                        button(p,"New conversation",v->new android.app.AlertDialog.Builder(this)
-                            .setTitle("Start a new conversation?")
-                            .setMessage("This clears the saved conversation for "+RuntimeState.modelDisplayName(a)+". The selected model and adapter stay attached.")
-                            .setNegativeButton("Cancel",null)
-                            .setPositiveButton("New conversation",(d,w)->{state.clearChat(a.optString("id"));state.completed="";show(2);})
-                            .show()).setEnabled(!state.busy());
+                        button(p,"New conversation",v->{
+                            confirmNewConversation=new android.app.AlertDialog.Builder(this)
+                                .setTitle("Start a new conversation?")
+                                .setMessage("This clears the saved conversation for "+RuntimeState.modelDisplayName(a)+". The selected model and adapter stay attached.")
+                                .setNegativeButton("Cancel",null)
+                                .setPositiveButton("New conversation",(d,w)->{state.clearChat(a.optString("id"));state.completed="";show(2);})
+                                .show();
+                        }).setEnabled(!state.busy());
                     }
                     text(p,"Generation uses the selected model context; the native job rejects a prompt plus output that exceeds it.",13,MUTED,false);
                 }

@@ -869,7 +869,7 @@ final class RuntimeState {
         if(trainingConfig!=null){try{trainingConfig.put("adapterPath",path);}catch(JSONException ignored){}}
         saveTrainingConfig();
         version++;
-        return "Adapter imported · "+new File(path).getName()+"\nBase-model identity verified.";
+        return "Adapter imported · Base-model identity verified.";
     }
     static boolean trainingJob(String name){
         return name!=null && (name.startsWith("Train")||name.startsWith("Resume latest LoRA")||name.equals("Resume full training")||name.equals("Full training"));
@@ -1268,7 +1268,7 @@ final class RuntimeState {
         if(result==null)return "";
         if(deviceLossText(result))
             return "The graphics driver reset during this task (the Vulkan device was lost). The model was unloaded so the next try starts clean. "
-                +"No data or checkpoints were lost. If the conversation is long, tap Clear conversation to start a shorter one, "
+                +"No data or checkpoints were lost. If the conversation is long, tap New conversation to start a shorter one, "
                 +"turn on 'Stream weights from storage' in Settings for chat, or close other apps to free memory.";
         java.util.regex.Matcher m=java.util.regex.Pattern
             .compile("Estimated (\\d+) MiB exceeds (\\d+) MiB available\\.[^\\n]*")

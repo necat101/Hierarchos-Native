@@ -17,7 +17,9 @@ Android `versionCode` **30011**, `versionName` **0.3.0-rc.11**.
   selection. Long/misleading selection jumps are removed.
 - **Adapter errors**: incompatible, malformed or incomplete adapter imports are
   explained in plain language and leave the base model and current adapter
-  unchanged.
+  unchanged. Validation now covers single-file and sharded base models and
+  checks the recorded base-model identity inside staging before publication;
+  adapter import no longer displays a raw checkpoint folder ID.
 - **Export feedback**: exports show file-check, copy and verification progress
   in the status/result area instead of a generic starting message. Progress is
   reported for large SafeTensors and checkpoint exports.

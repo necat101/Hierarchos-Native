@@ -77,10 +77,13 @@ app version.
   chat workloads; it can be slower and cannot be used with adapter inference or
   training.
 - **Import adapter ZIP** accepts an adapter exported by Android Studio or
-  Desktop Studio. The base-model identity and tensor inventory are verified
-  before the adapter becomes active. An incompatible, malformed or incomplete
-  adapter is rejected with an explanation; the current base model and adapter
-  stay unchanged. Use **Unload adapter** to return to base inference.
+  Desktop Studio. Validation supports single-file and sharded base models:
+  the archive layout, adapter rank/shape inventory and recorded base-model
+  identity are checked in staging before a checkpoint folder is published,
+  and the shared native identity check runs before the adapter is attached.
+  An incompatible, malformed or incomplete adapter is rejected with an
+  explanation; the current base model and adapter stay unchanged. Use
+  **Unload adapter** to return to base inference.
 - If the message plus requested reply exceeds the model context window, the
   app explains the limit; shorten the message, reduce Reply length, or start a
   new conversation.

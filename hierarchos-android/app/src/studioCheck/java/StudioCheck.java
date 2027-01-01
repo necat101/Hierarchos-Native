@@ -1001,8 +1001,14 @@ public final class StudioCheck extends Instrumentation {
         capture("practical_chat.png");
         runOnMainSync(()->{
             activity.show(2);
-            Button clear=button(activity.body,"Clear conversation");
-            require(clear!=null && clear.isEnabled() && clear.performClick(),"Clear conversation unavailable");
+            Button clear=button(activity.body,"New conversation");
+            require(clear!=null && clear.isEnabled(),"New conversation unavailable");
+            clear.performClick();
+        });
+        waitFor(()->activity.confirmNewConversation!=null && activity.confirmNewConversation.isShowing());
+        runOnMainSync(()->{
+            Button confirm=activity.confirmNewConversation.getButton(android.app.AlertDialog.BUTTON_POSITIVE);
+            require(confirm!=null && confirm.performClick(),"New conversation confirmation unavailable");
         });
         waitFor(()->s.chatHistory(id).length()==0);
         report.putString("ui_clear_chat","PASS");

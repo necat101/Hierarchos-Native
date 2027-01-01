@@ -170,11 +170,6 @@ final class Library {
                 || name.equals("hierarchos_adapter_optimizer.safetensors") || name.equals("studio.json");
     }
 
-    /** Import an exported adapter ZIP into a new private checkpoint folder. */
-    static JSONObject importAdapter(Context app, Uri file) throws Exception {
-        return importAdapter(app, file, null);
-    }
-
     /** Import an adapter ZIP and validate it against the selected base model. */
     static JSONObject importAdapter(Context app, Uri file, File baseModelDir) throws Exception {
         File base = new File(app.getFilesDir(), "checkpoints");
@@ -232,7 +227,10 @@ final class Library {
                 && !Files.isRegularFile(stage.resolve("android.json"))) {
             throw new IOException("Adapter archive is missing base-model identity metadata (adapter_identity.json or android.json).");
         }
-        if (baseModelDir != null) validateAdapterSemantics(stage.toFile(), baseModelDir);
+        if (baseModelDir == null)
+            throw new IOException("Select an imported base model before importing an adapter.");
+        validateAdapterSemantics(stage.toFile(), baseModelDir);
+        verifyAdapterNative(stage.toFile(), baseModelDir);
         Files.move(stage, dest.toPath(), StandardCopyOption.ATOMIC_MOVE);
         return new JSONObject().put("path", dest.getAbsolutePath()).put("files", count);
         } finally {deleteTree(stage);}
@@ -278,14 +276,121 @@ final class Library {
         return out;
     }
 
+    /** Load the base package identity recorded by native import validation. */
+    static JSONObject basePackage(File baseDir) throws IOException {
+        File file = new File(baseDir, "package.json");
+        if (!file.isFile() || file.length() == 0 || file.length() > (4 << 20))
+            throw new IOException("Base model package metadata is missing. Import the base model again.");
+        try {
+            JSONObject pkg = new JSONObject(new String(Files.readAllBytes(file.toPath()), StandardCharsets.UTF_8));
+            for (String key : new String[]{"architecture", "weights", "config", "tokenizer"})
+                if (pkg.optString(key, "").isEmpty())
+                    throw new IOException("Base model package metadata is missing " + key + ".");
+            return pkg;
+        } catch (org.json.JSONException e) {
+            throw new IOException("Base model package metadata is invalid: " + e.getMessage(), e);
+        }
+    }
+
+    /** Read the shapes of a single-file or sharded base SafeTensors package. */
+    static java.util.Map<String,int[]> baseModelShapes(File baseDir) throws IOException {
+        File single = new File(baseDir, "model.safetensors");
+        if (single.isFile()) return safetensorsShapes(single);
+        if (!new File(baseDir, "model.safetensors.index.json").isFile())
+            throw new IOException("Base model weights are missing. Import the base model again.");
+        File[] shards = baseDir.listFiles((dir, name) -> isLocalShardName(name));
+        if (shards == null || shards.length == 0)
+            throw new IOException("Base model shards are missing. Import the base model again.");
+        java.util.Arrays.sort(shards, java.util.Comparator.comparing(File::getName));
+        java.util.Map<String,int[]> out = new java.util.LinkedHashMap<>();
+        for (File shard : shards) out.putAll(safetensorsShapes(shard));
+        return out;
+    }
+
+    /** Verify adapter base-model identity metadata against the selected base package. */
+    static void validateAdapterIdentity(File adapterDir, JSONObject basePkg) throws IOException {
+        File portable = new File(adapterDir, "adapter_identity.json");
+        File legacy = new File(adapterDir, "android.json");
+        if (portable.isFile()) {
+            if (portable.length() == 0 || portable.length() > (1 << 20))
+                throw new IOException("Adapter identity metadata is invalid");
+            JSONObject identity;
+            try {
+                identity = new JSONObject(new String(Files.readAllBytes(portable.toPath()), StandardCharsets.UTF_8));
+            } catch (org.json.JSONException e) {
+                throw new IOException("Adapter identity metadata adapter_identity.json is invalid: " + e.getMessage(), e);
+            }
+            if (identity.optInt("schema", -1) != 1
+                    || !"hierarchos-adapter-identity".equals(identity.optString("kind"))
+                    || !"hierarchos-peft-lora-v1".equals(identity.optString("format")))
+                throw new IOException("Adapter identity metadata has an unsupported format");
+            JSONObject base = identity.optJSONObject("base");
+            if (base == null) throw new IOException("Adapter identity metadata is missing the base-model identity");
+            for (String key : new String[]{"architecture", "weights", "config", "tokenizer"})
+                if (!base.optString(key, "").equals(basePkg.optString(key, "")))
+                    throw new IOException("Adapter was trained against a different base model.");
+            String pkgTc = basePkg.optString("tokenizerConfig", "");
+            Object rawTc = base.opt("tokenizerConfig");
+            String adapterTc = rawTc instanceof String ? (String) rawTc : null;
+            if (!java.util.Objects.equals(adapterTc, pkgTc.isEmpty() ? null : pkgTc))
+                throw new IOException("Adapter was trained against a different base model.");
+            return;
+        }
+        if (legacy.isFile()) {
+            if (legacy.length() == 0 || legacy.length() > (4 << 20))
+                throw new IOException("Adapter identity metadata is invalid");
+            JSONObject prior;
+            try {
+                prior = new JSONObject(new String(Files.readAllBytes(legacy.toPath()), StandardCharsets.UTF_8));
+            } catch (org.json.JSONException e) {
+                throw new IOException("Adapter identity metadata android.json is invalid: " + e.getMessage(), e);
+            }
+            JSONObject pkg = prior.optJSONObject("package");
+            if (pkg == null) throw new IOException("Adapter identity metadata is missing its package identity");
+            for (String key : new String[]{"weights", "config", "tokenizer"})
+                if (!pkg.optString(key, "").equals(basePkg.optString(key, "")))
+                    throw new IOException("Adapter was trained against a different base model.");
+            if (pkg.has("architecture") && !pkg.optString("architecture").equals(basePkg.optString("architecture")))
+                throw new IOException("Adapter was trained against a different base model.");
+            String pkgTc = basePkg.optString("tokenizerConfig", "");
+            String legacyTc = pkg.optString("tokenizerConfig", "");
+            boolean tokenizerConfigMatches = pkgTc.isEmpty() ? legacyTc.isEmpty() : pkgTc.equals(legacyTc);
+            if (!tokenizerConfigMatches)
+                throw new IOException("Adapter was trained against a different base model.");
+            return;
+        }
+        throw new IOException("Adapter identity metadata (adapter_identity.json or android.json) is missing. Import a checkpoint ZIP exported by Android Studio or Desktop Studio.");
+    }
+
+    /**
+     * Full native identity verification of a staged adapter before atomic
+     * publication. Host JVM tests disable only this native call because the
+     * Android arm64 library cannot load on the host; the Java transaction
+     * checks above still run.
+     */
+    static boolean nativeAdapterVerification = true;
+    static void verifyAdapterNative(File adapterDir, File baseModelDir) throws Exception {
+        if (!nativeAdapterVerification) return;
+        JSONObject pkg = basePackage(baseModelDir);
+        JSONObject base = new JSONObject().put("architecture", pkg.getString("architecture"))
+            .put("weights", pkg.getString("weights")).put("config", pkg.getString("config"))
+            .put("tokenizer", pkg.getString("tokenizer"));
+        if (pkg.has("tokenizerConfig") && !pkg.optString("tokenizerConfig", "").isEmpty())
+            base.put("tokenizerConfig", pkg.getString("tokenizerConfig"));
+        Native.checked(new JSONObject().put("op", "adapter_check")
+            .put("adapter", adapterDir.getAbsolutePath()).put("package", base));
+    }
+
     /**
      * Validate an adapter's tensor inventory against its configuration and the
      * selected base model package before it can become the active adapter.
      * Rejects unsupported/unexpected tensors, missing paired tensors, wrong
      * rank, target modules absent from the base architecture and shape
-     * mismatches without building a GPU graph.
+     * mismatches without building a GPU graph. Supports single-file and
+     * sharded base packages and verifies the recorded base-model identity.
      */
     static void validateAdapterSemantics(File adapterDir, File baseDir) throws IOException {
+        validateAdapterIdentity(adapterDir, basePackage(baseDir));
         try {
             File cfgFile = new File(adapterDir, "adapter_config.json");
             byte[] cfgBytes = Files.readAllBytes(cfgFile.toPath());
@@ -303,7 +408,7 @@ final class Library {
                 else targets.add(one);
             } else throw new IOException("adapter_config.json is missing target_modules");
             if (targets.isEmpty() && !allLinear) throw new IOException("adapter_config.json has no target modules");
-            java.util.Map<String,int[]> base = safetensorsShapes(new File(baseDir, "model.safetensors"));
+            java.util.Map<String,int[]> base = baseModelShapes(baseDir);
             java.util.Map<String,int[]> tensors = safetensorsShapes(new File(adapterDir, "adapter_model.safetensors"));
             java.util.TreeMap<String,int[]> a = new java.util.TreeMap<>();
             java.util.TreeMap<String,int[]> b = new java.util.TreeMap<>();

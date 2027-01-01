@@ -11,9 +11,15 @@ and local release qualification. Android `versionCode` 30011, `versionName`
   conversation; model selection runs off the UI thread and preserves scroll
   position; adapter rejection messages are plain language; export progress is
   reported; Back returns to Home.
-- Android adapter import runs semantic validation inside the import
-  transaction, before a checkpoint folder is published; rejected imports leave
+- Android adapter import runs validation inside the import staging
+  transaction, before a checkpoint folder is published: archive safety,
+  adapter rank/shape inventory, sharded and single-file base package shapes,
+  and the recorded base-model identity are checked; production also runs the
+  shared native `adapter_check` before the atomic move. Rejected imports leave
   no partial folder and keep the base model and current adapter unchanged.
+  The internal studioChecks chat-clear flow tracks the confirmed New
+  conversation dialog, and adapter import no longer shows a raw checkpoint
+  UUID.
 - Public documentation rewritten and checked for current commands, links and
   version references; added `MIGRATION_GUIDE.md` and `VALIDATION.md`.
 - Eight regression tests that require excluded external model-weight fixtures
