@@ -1,7 +1,5 @@
 # Hierarchos-Native v0.3.0 — short announcement
 
-> Draft for owner review. Not published.
-
 Hierarchos-Native v0.3.0 is here: a native Rust + Vulkan machine-learning framework with a full local AI application suite for Windows and Android.
 
 What is new since v0.2.8:
@@ -15,4 +13,4 @@ No Python runtime, no PyTorch and no CUDA needed. Models, adapters and conversat
 
 Details, screenshots, benchmarks and honest limits: see the README, `BENCHMARKS.md` and `RELEASE_NOTES_v0.3.0.md`.
 
-*Hierarchos-Native is a release candidate (`v0.3.0-rc.12`) pending owner signing and license selection.*
+*Hierarchos-Native v0.3.0 is available from the [GitHub release page](https://github.com/necat101/Hierarchos-Native/releases/tag/v0.3.0). No project-wide license has been selected; all rights are reserved by default.*

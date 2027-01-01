@@ -2,13 +2,22 @@
 
 **Train, fine-tune and run AI models locally on your PC or Android phone.**
 
-> **Draft for owner review — not published.** These notes describe the v0.3.0 release-candidate line, latest candidate `v0.3.0-rc.12` (Android versionCode `30012`). No project-wide license has been selected. Public signing, publication and distribution remain pending owner action. Exact rc.12 artifact hashes are listed below; the public signed bundle may differ from the local candidate.
+> **Stable release v0.3.0.** These notes describe the v0.3.0 release for Windows x64 and Android arm64, published at [github.com/necat101/Hierarchos-Native/releases/tag/v0.3.0](https://github.com/necat101/Hierarchos-Native/releases/tag/v0.3.0). The Android APK is signed with the owner-controlled release key and the Windows bundle is portable. No project-wide license has been selected; all rights are reserved by default. See [Project status and license](README.md#project-status-and-license).
+
+## Release highlights
+
+- **Hierarchos Studio for Windows and Android** — one shared native engine with two graphical applications.
+- **Native Vulkan-accelerated training** — inference, backward pass, AdamW, LoRA and full-parameter training on the local GPU.
+- **On-device LoRA and full-parameter training** — train directly on an Android phone GPU with memory-aware admission and thermal/battery safety.
+- **SafeTensors and PEFT interoperability** — standard model packages and PEFT LoRA adapters move between Studio, the CLI and Transformers/PEFT tools.
+- **Cross-platform checkpoint and model workflows** — resumable checkpoints, portable checkpoint ZIPs, workspace backup/restore, full-model export and adapters that move between Android and Desktop.
+- **Verified memory and performance improvements** — measured on the tested RDNA3 desktop and Adreno 830 phone hardware, with scope and unfavorable results disclosed in [`BENCHMARKS.md`](BENCHMARKS.md).
 
 ## Announcement
 
 Hierarchos-Native v0.3.0 is the release that turns a native Rust + Vulkan machine-learning engine into a complete local AI suite for Windows and Android. Since v0.2.8, the project gained **Hierarchos Studio**: native graphical applications for model management, local chat, dataset validation, LoRA and full-parameter training, resumable checkpoints, adapter management and verified export.
 
-The headline result is on-device training. On a Samsung Galaxy S25+ with an Adreno 830 GPU, the rc.12 production native trained SmolLM2-135M-Instruct (134,515,008 parameters) directly on the phone: a full-parameter step at sequence length 128 completed in about 20.83 seconds at a 3,806 MiB peak. The checkpoint was exported to standard SafeTensors (272 FP32 tensors, 538,060,032 bytes) with read-back verification, and the exported package loaded in Hugging Face Transformers. LoRA training, adapter export, on-device adapter import and adapted generation also completed on the same device.
+The headline result is on-device training. On a Samsung Galaxy S25+ with an Adreno 830 GPU, the production native (qualified as rc.12; exact bytes unchanged in v0.3.0) trained SmolLM2-135M-Instruct (134,515,008 parameters) directly on the phone: a full-parameter step at sequence length 128 completed in about 20.83 seconds at a 3,806 MiB peak. The checkpoint was exported to standard SafeTensors (272 FP32 tensors, 538,060,032 bytes) with read-back verification, and the exported package loaded in Hugging Face Transformers. LoRA training, adapter export, on-device adapter import and adapted generation also completed on the same device.
 
 There is still no Python runtime, no PyTorch and no CUDA dependency. Models, adapters and conversations stay on your device unless you choose to download a model from Hugging Face.
 
@@ -35,7 +44,7 @@ There is still no Python runtime, no PyTorch and no CUDA dependency. Models, ada
 
 ## Android on-device training
 
-Verified on a physical Samsung Galaxy S25+ (Android 17) with the rc.12 production native:
+Verified on a physical Samsung Galaxy S25+ (Android 17) with the production native (qualified as rc.12; exact bytes unchanged in v0.3.0):
 
 | Property | Verified result |
 |---|---|
@@ -80,25 +89,30 @@ Actual captures from the Desktop and Android Studio workflows; full inventory in
 
 The training gains are complete-job results, not optimizer-step speedups: most of the gain comes from faster checkpoint publication, while per-epoch step time was essentially unchanged or slightly higher. A separate predeclared 10-pair campaign measured complete-job reductions of 17.1% (LoRA) and 7.9% (full) in the same direction. Desktop inference is baseline-equivalent to v0.2.8 within uncertainty (wall ratios 0.996–0.999, confidence intervals include 1; memory residual at or below 0.14%; the predeclared strict criterion is recorded as not strictly met). One unfavorable result is retained: epoch-2-only training step time is about 0.8–1.3% slower for LoRA and about 0.8% slower for full training on RDNA3; complete-job time is still shorter, and `HIERARCHOS_LINEAR_INPUT_GRAD_OUTPUT_TILE=0` restores near-baseline epoch-2 timing with bit-identical artifacts. These results are not universal speedups and make no comparison with other frameworks. See [`BENCHMARKS.md`](BENCHMARKS.md).
 
-## Supported distribution artifacts (rc.12 local candidate)
+## Download and distribution artifacts (v0.3.0)
 
 | Artifact | File name | Bytes | SHA-256 |
 |---|---|---|---|
 | Android production native | `libhierarchos_android.so` | 40,402,072 | `e9c3e437f8c641346ae565edab281c8c751dff5d67222693d3db3dd34e11c123` |
-| Android release APK (unsigned) | `Hierarchos-Studio-0.3.0-rc.12-release-unsigned.apk` | 40,700,500 | `f754d7676ec091f8d8635ef7aa3affbb8b46eafbfd461e56c1c0f0ae86d38ffd` |
+| Android release APK (owner-signed) | `Hierarchos-Studio-v0.3.0-Android-arm64.apk` | 40,715,027 | `bacf99de19c6eb05d0bb944524bc7bab6637d295a1698f75180091190f710050` |
 | Windows Desktop Studio | `hierarchos-studio.exe` | 37,571,072 | `a01ea008e1d5b0172bc57de01b0c5fc4dae9dec59be6f4044fb9293ff5a34c82` |
 | Windows CLI | `hierarchos-native-cli.exe` | 46,735,360 | `2d4b62bfb13cb834220cbf7c4fd7cbd7dea1740c1cef108b1b713c79ce33a78b` |
-| Windows portable bundle | `Hierarchos-Studio-v0.3.0-rc.12-Windows.zip` | 27,505,380 | `a831521e6dc1f8d63f2a5241836100d628d52e2d8308776662f8ecba0183a76a` |
-| Public source archive | `Hierarchos-Native-0.3.0-rc.12-public-source.zip` | 150,300,867 | `85ffc2eba5b985087838f2df2baa87a2eaa41fa7a3d8a6d6c528ebc9a449d33d` |
+| Windows portable bundle | `Hierarchos-Studio-v0.3.0-Windows-x64.zip` | see `SHA256SUMS` | see `SHA256SUMS` |
+| Public source archive | `Hierarchos-Native-v0.3.0-Source.zip` | see `SHA256SUMS` | see `SHA256SUMS` |
 
-The unsigned release APK cannot be distributed as-is: the owner must create a release keystore and sign it. The public source archive is the verified rc.12 source snapshot; the documentation successor branch adds the README, benchmark document, screenshots and launch notes on top of the same source.
+The Android release APK is signed with the owner-controlled release key
+(certificate SHA-256 `f0351f1805b7b906f531625a5812ff58ba0eea5f3b7d59f7a265b94cb125ba72`), is not debuggable, is not a debug
+or instrumentation build, and embeds the exact production native bytes listed
+above. The Windows ZIP contains the GUI executable, CLI, documentation,
+screenshot gallery and third-party notices. Verify every download against the
+release `SHA256SUMS` asset.
 
 ## Installation
 
-- **Windows:** download the portable ZIP, verify its SHA-256, extract it and run `hierarchos-studio.exe`. No installer, Python, Rust or local server is required. See [`WINDOWS.md`](WINDOWS.md) and the [README Quick start](README.md#quick-start).
-- **Android:** install the owner-signed arm64 APK on Android 11+ with Vulkan 1.1+ FP32 compute (tested: Galaxy S25+ / Adreno 830). See [`ANDROID.md`](ANDROID.md).
+- **Windows:** download `Hierarchos-Studio-v0.3.0-Windows-x64.zip`, verify it against `SHA256SUMS`, extract it and run `hierarchos-studio.exe`. No installer, Python, Rust or local server is required. See [`WINDOWS.md`](WINDOWS.md) and the [README Quick start](README.md#quick-start).
+- **Android:** download `Hierarchos-Studio-v0.3.0-Android-arm64.apk`, verify it against `SHA256SUMS`, and install it on Android 11+ with Vulkan 1.1+ FP32 compute (tested: Galaxy S25+ / Adreno 830). See [`ANDROID.md`](ANDROID.md).
 - **CLI:** `hierarchos-native-cli.exe` is included in the Windows bundle. See the [README CLI section](README.md#cli) and [`TRAINING.md`](TRAINING.md).
-- **From source:** [`BUILDING.md`](BUILDING.md) documents offline builds, toolchains, native provenance and signing.
+- **From source:** download `Hierarchos-Native-v0.3.0-Source.zip` or clone tag `v0.3.0`; [`BUILDING.md`](BUILDING.md) documents offline builds, toolchains, native provenance and signing.
 
 ## Compatibility notes
 
@@ -111,8 +125,8 @@ The unsigned release APK cannot be distributed as-is: the owner must create a re
 ## Upgrade and migration
 
 - **From v0.2.8:** v0.3.0 introduces the Studio applications and workspace format. Continue to use v0.2.8 binaries with your existing v0.2.8 files; models are standard SafeTensors packages and can be imported into Studio. No in-place upgrade path for binary installs is needed.
-- **Android signing key:** Android blocks in-place updates when the signing key changes. Development test APKs are signed with a local debug key and use `studioRc`; a public release signed with a different owner key cannot update them. Back up the Studio workspace (Settings → Local data), install the new build on a fresh workspace and restore. Live restore UI on device was not exercised in qualification; host backup/restore checks passed (81/81). See [`MIGRATION_GUIDE.md`](MIGRATION_GUIDE.md).
-- **rc.11 → rc.12 test upgrade:** in-place debug-key upgrade from rc.11 (30011) to rc.12 (30012) preserved app data and settings on the physical test phone.
+- **Android signing key:** Android blocks in-place updates when the signing key changes. Development test APKs are signed with a local debug key and use `studioRc`; the public v0.3.0 release is signed with the owner-controlled release key and cannot update them in place. Back up the Studio workspace (Settings → Local data), install the new build on a fresh workspace and restore. Live restore UI on device was not exercised in qualification; host backup/restore checks passed (81/81). See [`MIGRATION_GUIDE.md`](MIGRATION_GUIDE.md).
+- **rc.11 → rc.12 test upgrade (historical):** in-place debug-key upgrade from rc.11 (30011) to rc.12 (30012) preserved app data and settings on the physical test phone.
 - **Checkpoints:** use the in-app checkpoint resume or export/import portable checkpoint ZIPs. Exact full-training resume requires the same base weights, tokenizer, dataset bytes, field, batch, sequence lengths and learning rate. See [`TRAINING.md`](TRAINING.md).
 
 ## Known limitations
@@ -121,9 +135,9 @@ The unsigned release APK cannot be distributed as-is: the owner must create a re
 - **External fixtures:** eight large-weight regression tests require validation fixtures that are not in the public source and are reported as ignored, not passed. All assertions and thresholds are unchanged.
 - **Android limits:** no background training service (jobs stop safely when leaving the app), no quantization, no merged base-plus-adapter export, causal-LM packages only in Studio, one saved conversation per model, and live on-device UI for backup/restore was not exercised.
 - **Accessibility:** ordinary consumer usability was reviewed; specialized assistive-technology checks (TalkBack spoken output, Switch Access, Accessibility Scanner) were not executed and are optional future work.
-- **Reproducibility:** cross-directory raw-byte reproducibility of binaries is not guaranteed (Cargo path seeding, MSVC timestamps/PDB GUIDs). The rc.12 Android production native was built once; same-path byte reproducibility was verified on earlier candidates.
+- **Reproducibility:** cross-directory raw-byte reproducibility of binaries is not guaranteed (Cargo path seeding, MSVC timestamps/PDB GUIDs). The production Android native was built once for rc.12 and its bytes are unchanged in v0.3.0; same-path byte reproducibility was verified on earlier candidates.
 - **Sustained training residual:** the small epoch-2 step-time regression on RDNA3 described in [`BENCHMARKS.md`](BENCHMARKS.md) remains in the default path.
-- **License and signing:** no project-wide license has been selected; all rights reserved until the owner adds one. Binaries are not publicly signed or distributed.
+- **License:** no project-wide license has been selected; all rights reserved until the owner adds one. The v0.3.0 binaries are published on GitHub and the Android APK is signed with the owner-controlled release key.
 
 ## Acknowledgments
 

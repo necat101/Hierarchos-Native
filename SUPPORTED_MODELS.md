@@ -44,7 +44,7 @@ does not advertise a mode the backend does not report.
 
 - **Windows desktop**: AMD Radeon RDNA3 configurations (prior frozen
   qualification) and the host Vulkan 1.4 device used for benchmark work.
-  NVIDIA/Intel desktop GPUs are not claimed as tested for this candidate.
+  NVIDIA/Intel desktop GPUs are not claimed as tested for this release.
 - **Android**: Adreno 830 (Galaxy S25+) is the tested target. Other Vulkan 1.1+
   arm64 devices are not claimed as tested.
 - **CPU oracle**: used only for qualification (`max_abs_exclusive=2e-7`,

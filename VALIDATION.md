@@ -10,7 +10,7 @@ and their baselines are documented in [`BENCHMARKS.md`](BENCHMARKS.md).
 ## Toolchain and settings
 
 Use the Rust toolchain recorded in the release notes (rustc/cargo 1.93.0 on the
-candidate host), the locked dependency versions (`Cargo.lock` in each crate) and
+qualification host), the locked dependency versions (`Cargo.lock` in each crate) and
 offline mode. Run tests serially with a raised stack:
 
 PowerShell:
@@ -58,8 +58,9 @@ cargo test --locked --offline -j 2 --manifest-path hierarchos-gui/Cargo.toml `
 cargo test --locked --offline -j 2 --manifest-path hierarchos-native-cli/Cargo.toml -- --test-threads=1
 ```
 
-Full-suite accounting baseline inherited from v0.3.0-rc.11 on the candidate host
-(the full suite was not rerun for rc.12):
+Full-suite accounting baseline inherited from v0.3.0-rc.11 on the qualification
+host (the full suite was not rerun for rc.12 or for the final v0.3.0 release,
+which changes only Android version metadata, signing and documentation):
 
 | Crate / target | Passed | Failed | Ignored |
 |---|---:|---:|---:|
@@ -74,7 +75,7 @@ The `hierarchos-gui` table counts are carried from the verified rc.10 run (GUI
 source changed only in rc.12 shared estimator/data shaping). rc.12 ran focused
 regression tests instead of the full suite: `hierarchos-gui` estimate tests
 5/5 passed; `hierarchos-inference` accounting tests 4/4 passed and cache tests
-17/17 passed (see the rc.12 release package evidence).
+17/17 passed. The final v0.3.0 release changes no Rust source or shaders.
 
 Of the 79 ignored tests, 8 are the external-fixture tests listed below and the
 remaining 71 are existing hardware-, environment- or network-gated tests
@@ -121,8 +122,9 @@ test source before running them.
 
 ### 4. Frozen numerical acceptance
 
-The Android production native `e9c3e437…` (rebuilt for rc.12) is bound to the
-frozen numerical campaign re-run for rc.12: strict 7,091/7,091; key 811/811;
+The Android production native `e9c3e437…` (rebuilt for rc.12 and unchanged in
+v0.3.0) is bound to the frozen numerical campaign re-run for rc.12: strict
+7,091/7,091; key 811/811;
 acceptance 1,298/1,298; full-extra 176/176; joint-image 328/328; probe
 406/406; extended 2,361/2,361; fresh inference 238/238; joint-extra 8/8;
 switch 87/87 exact; continuity equal; shader provenance 847 identical;
@@ -139,6 +141,6 @@ reports its missing fixture prerequisite rather than a comparison result.
 
 ## Machine-readable accounting
 
-The release package records `rust_tests20.json` with per-target executed,
-passed, failed and ignored counts, the names of the external-fixture tests and
-the ignore reasons. The counts in the table above match that record.
+The v0.3.0 qualification records contain per-target executed, passed, failed
+and ignored counts, the names of the external-fixture tests and the ignore
+reasons. The counts in the table above match those records.

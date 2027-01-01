@@ -8,8 +8,8 @@ android {
         applicationId = "dev.hierarchos.unified"
         minSdk = 30
         targetSdk = 35
-        versionCode = 30012
-        versionName = "0.3.0-rc.12"
+        versionCode = 30013
+        versionName = "0.3.0"
         ndk { abiFilters += "arm64-v8a" }
         testInstrumentationRunner = "android.test.InstrumentationTestRunner"
     }
@@ -22,7 +22,7 @@ android {
             isDebuggable = true
             signingConfig = signingConfigs.getByName("debug")
         }
-        // v0.3.0 release candidate: non-debuggable, no diagnostics or test
+        // v0.3.0 release build types: non-debuggable, no diagnostics or test
         // harness sources, signed with the local debug key only so it can
         // upgrade the installed studio build in place for device testing.
         // This is NOT the public distribution artifact.

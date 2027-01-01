@@ -29,3 +29,4 @@ These PNG files are the public screenshot assets used by the project README and 
 - The Android Home, Models and Training-configuration captures show the rc.11 debug-key test build. The rc.12 UI layout is unchanged; rc.12 changed the shared memory estimator and rebuilt the native library.
 - The Desktop captures show the rc.11-validated UI from isolated-profile workflows. rc.12 rebuilt the desktop executable for the shared memory estimator only; layout and UI source were unchanged.
 - No pretrained model weights are included in this folder. The screenshots show small validation models only.
+- These are the public screenshots used by the v0.3.0 release notes and README. The v0.3.0 applications use the same UI and production native as the captures above.

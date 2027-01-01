@@ -15,10 +15,11 @@ No root, ADB, Device Bridge, desktop host or battery exemption is required for
 ordinary use. Local models need no network; Hugging Face downloads use HTTPS
 and the normal `INTERNET` permission.
 
-This guide describes the `0.3.0-rc.12` candidate (versionCode 30012). It is a
-local release candidate; the unsigned APK requires owner signing before
-distribution. For a quick start and the verified on-device training
-demonstration, see [README.md](README.md#android).
+This guide describes Hierarchos Studio `v0.3.0` (versionCode `30013`). The
+public Android release APK is signed with the owner-controlled release key and
+is available from the [v0.3.0 release page](https://github.com/necat101/Hierarchos-Native/releases/tag/v0.3.0).
+For a quick start and the verified on-device training demonstration, see
+[README.md](README.md#android).
 
 Training memory admission estimates expanded FP32 weight bytes from validated
 SafeTensors shapes, adds eligible two-pass attention scratch, and keeps a
@@ -235,7 +236,7 @@ The active policy is shown on Home/Settings and on the training dashboard.
 ## Limitations
 
 - Vulkan 1.1+ arm64 device required; only Adreno 830 (Galaxy S25+) is the
-  tested Android target for this candidate.
+  tested Android target for this release.
 - Causal-LM SafeTensors packages only (single-file or sharded); no multimodal,
   no quantization, no merged base-plus-adapter export.
 - FP32 compute only.
@@ -245,7 +246,7 @@ The active policy is shown on Home/Settings and on the training dashboard.
   the native continuation archive and the same base, dataset, settings and a
   compatible GPU.
 - Live device UI verification for incompatible-adapter rejection and
-  backup/restore was not performed in the local candidate environment; the
+  backup/restore was not performed in the local qualification environment; the
   production code paths are covered by host-level harnesses instead. Run a
   verified backup before changing signing identity and follow
   `MIGRATION_GUIDE.md`.

@@ -1,9 +1,9 @@
 # Hierarchos Studio
 
 Hierarchos Studio is the application front end for the Hierarchos-Native engine
-on Windows and Android. This guide describes the v0.3.0-rc.12 local release
-candidate. It is not publicly signed, published or distributed. No project-wide
-license has been selected yet.
+on Windows and Android. This guide describes Hierarchos Studio v0.3.0. Public
+binaries are available from the [v0.3.0 release page](https://github.com/necat101/Hierarchos-Native/releases/tag/v0.3.0).
+No project-wide license has been selected; all rights are reserved by default.
 
 ## Shared behavior
 
@@ -81,15 +81,15 @@ window; copy them before closing if you need support.
 
 ## Android
 
-Install the arm64 Studio APK. The current candidate is
-`dev.hierarchos.unified.studio`, versionCode 30012, versionName
-`0.3.0-rc.12`, minSdk 30, targetSdk 35. No root, ADB or battery exemption is
-needed. Local model use needs no network; Hugging Face downloads use HTTPS and
-the normal `INTERNET` permission only. The admission policy targets Adreno 830
-(tested on Galaxy S25+, Android 17) and is FP32-only. The `studioRc` test APK is
-non-debuggable but signed with the local debug key and must not be distributed;
-the unsigned `studioRelease` APK requires owner signing. See
-`MIGRATION_GUIDE.md` before changing signing identity.
+Install the arm64 Studio APK. The current release is
+`dev.hierarchos.unified.studio`, versionCode 30013, versionName `0.3.0`,
+minSdk 30, targetSdk 35. No root, ADB or battery exemption is needed. Local
+model use needs no network; Hugging Face downloads use HTTPS and the normal
+`INTERNET` permission only. The admission policy targets Adreno 830 (tested on
+Galaxy S25+, Android 17) and is FP32-only. The public `studioRelease` APK is
+signed with the owner-controlled release key. The `studioRc` test APK is
+non-debuggable but signed with the local debug key and must not be distributed.
+See `MIGRATION_GUIDE.md` before changing signing identity.
 
 Navigation pages are **Home, Models, Chat, Training, Device and Settings**.
 Home shows the welcome guide on first launch and local compute, memory,

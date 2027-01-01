@@ -84,8 +84,8 @@ development builds from `hierarchos-android/`:
 
 `build-studio.ps1` builds the native library with Cargo (offline, bounded
 jobs, shared target) and runs `gradlew.bat --offline --no-daemon
---max-workers=1 :app:assembleStudio`. Release-candidate build types use the
-same prebuilt native copy:
+--max-workers=1 :app:assembleStudio`. The release and release-candidate build
+types use the same prebuilt native copy:
 
 ```powershell
 $env:JAVA_HOME="C:\Program Files\Android\Android Studio\jbr"
@@ -104,40 +104,45 @@ Studio build types use application id `dev.hierarchos.unified.studio`,
 manifest `src/studio/AndroidManifest.xml` (label "Hierarchos Studio") and the
 `build/studio/jni` native directory. `studioRc`/`studioRelease` exclude
 `src/studioCheck` and the diagnostics feature. Release lint is enabled
-(`checkReleaseBuilds = true`, `abortOnError = true`). The current candidate is
-`0.3.0-rc.12`, versionCode `30012` (read from `app/build.gradle.kts`). Verify an
-APK with `aapt dump badging`, `apksigner verify --print-certs`, and by comparing
-the embedded `lib/arm64-v8a/libhierarchos_android.so` SHA-256 with the
-production native hash.
+(`checkReleaseBuilds = true`, `abortOnError = true`). The v0.3.0 release uses
+`versionName` `0.3.0` and `versionCode` `30013` (read from
+`app/build.gradle.kts`). Verify the public APK with `aapt dump badging`,
+`apksigner verify --print-certs`, and by
+comparing the embedded `lib/arm64-v8a/libhierarchos_android.so` SHA-256 with the
+production native hash. Confirm that the signer is the owner release
+certificate, not the debug certificate (`316501e3...`).
 
 ## Native provenance and numerical contract
 
-The v0.3.0-rc.12 production Android native is rebuilt from the rc.12 source to
-correct FP32 training memory accounting and includes the reserve and refusal
-diagnostics changes: SHA-256
+The v0.3.0 production Android native is the rc.12 rebuild that corrected FP32
+training memory accounting and includes the reserve and refusal diagnostics
+changes; its exact bytes are unchanged in v0.3.0: SHA-256
 `e9c3e437f8c641346ae565edab281c8c751dff5d67222693d3db3dd34e11c123`,
 40,402,072 bytes. The frozen Android numerical campaign was re-run against
 these exact bytes by hash identity: strict 7,091/7,091; key 811/811; acceptance
 1,298/1,298; full-extra 176/176; joint-image 328/328; probe 406/406; extended
 2,361/2,361; fresh inference 238/238; joint-extra 8/8; switch 87/87 exact;
 continuity equal; shader provenance 847 identical; negative controls pass.
+The v0.3.0 release APK (versionCode 30013) embeds these exact bytes and is
+signed with the owner-controlled release key.
 
 If you build production native bytes that differ from `e9c3e437…`, run the
 full frozen numerical campaign before use. The strict contract is
 `max_abs < 2e-7`, `rtol = 0`; never relax it.
 
-The Windows Desktop executable and Windows CLI are rebuilt in rc.12 because the
-shared memory estimator and Desktop data shaping changed; the release notes and
-package manifest record the new hashes.
+The Windows Desktop executable and Windows CLI were rebuilt in rc.12 because
+the shared memory estimator and Desktop data shaping changed; their exact bytes
+are unchanged in v0.3.0. The release notes record the hashes.
 
 ## Reproducibility
 
 - **Source provenance**: binaries are built from the public source archive at
   the recorded commit and tree; source manifests and hashes are recorded in the
   release package.
-- **Same-path reproducibility**: a clean rebuild of the Android native at the
-  canonical neutral path reproduces the exact production bytes. The build
-  procedure is path-remapped (`scripts/build-production.ps1`).
+- **Same-path reproducibility**: same-path byte reproducibility was verified on
+  earlier candidates. The v0.3.0 production native was built once for rc.12 and
+  its bytes are unchanged. The build procedure is path-remapped
+  (`scripts/build-production.ps1`).
 - **Cross-directory raw-byte equality**: not guaranteed and not required. Cargo
   path-seeds `-C metadata` for path-dependent non-workspace packages, which
   changes symbol-hash suffixes and layout; MSVC PE files also embed a link
@@ -150,10 +155,10 @@ native without repeating numerical qualification.
 
 ## Signing
 
-Do not commit keystores or passwords. The owner creates a release keystore
-outside the repository and outside packaged evidence, signs the unsigned APK
-(for example with `apksigner`) or configures a local signing config, and
-verifies that the certificate is not the debug certificate. Do not label a
-debug-signed `studio`/`studioRc` APK as public-distribution ready. Before
-changing signing identity on a device with existing data, read
-`MIGRATION_GUIDE.md`.
+Do not commit keystores or passwords. The v0.3.0 public Android APK is signed
+with an owner-controlled release key stored outside the repository and outside
+packaged evidence. To sign a new build, sign the unsigned `studioRelease` APK
+(for example with `apksigner`) and verify that the certificate is the owner
+release certificate, not the debug certificate. Do not label a debug-signed
+`studio`/`studioRc` APK as public-distribution ready. Before changing signing
+identity on a device with existing data, read `MIGRATION_GUIDE.md`.

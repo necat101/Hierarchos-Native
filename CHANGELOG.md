@@ -1,10 +1,11 @@
 # Changelog
 
-## 0.3.0 (upcoming release; latest candidate 0.3.0-rc.12)
+## 0.3.0 (2027-01-01)
 
-First launch line after v0.2.8. Public README, screenshot gallery, benchmark
-document and release notes are in `README.md`, `BENCHMARKS.md`,
-`RELEASE_NOTES_v0.3.0.md` and `docs/images/`.
+First stable launch line after v0.2.8. Public README, screenshot gallery,
+benchmark document and release notes are in `README.md`, `BENCHMARKS.md`,
+`RELEASE_NOTES_v0.3.0.md` and `docs/images/`. Android `versionCode` 30013,
+`versionName` `0.3.0`.
 
 - **Hierarchos Studio** for Windows Desktop and Android: native graphical
   application on the shared engine with model management (local import and
@@ -37,8 +38,10 @@ document and release notes are in `README.md`, `BENCHMARKS.md`,
   (including 8 external-fixture tests); inherited Desktop GPT-2 drift
   `2.086162567138672e-7` against strict `< 2e-7` remains disclosed and not
   relaxed.
-- **Release state:** local release candidate only. No project-wide license,
-  public signing, publication, push or tag yet.
+- **Release state:** stable public release on GitHub (tag `v0.3.0`). The
+  Android APK is signed with the owner-controlled release key; the Windows
+  portable ZIP, source archive and `SHA256SUMS` are published with the release.
+  No project-wide license has been selected; all rights are reserved by default.
 
 ## 0.3.0-rc.12 (local release candidate, not publicly released)
 
@@ -118,8 +121,8 @@ The v0.3.0 release candidate line began with 0.3.0-rc.1 and progressed through
 0.3.0-rc.10 (Android versionCodes 30001–30010). Earlier candidates covered
 Android on-device training, SafeTensors and PEFT interoperability, adapter
 validation, resident/streamed inference reliability, workspace backup/restore
-and the shared Vulkan engine. Their binaries are superseded by rc.12. Earlier
-release-note files are historical and are not part of the current source tree.
+and the shared Vulkan engine. Their binaries are superseded by v0.3.0. Earlier
+release-note files are historical and are not part of the Windows bundle.
 
 ## 0.2.8 (2026-11-28)
 

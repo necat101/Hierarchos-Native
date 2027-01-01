@@ -2,7 +2,7 @@
 
 This document records the performance measurements referenced by the public README for the v0.3.0 line. It gives the hardware, comparison baselines, workload scope, paired statistics and the unfavorable results that remain. Nothing here is a claim of universal speedup, universal GPU compatibility or superiority over another framework.
 
-Measurements were collected during the v0.3.0 release-candidate cycle from the same source tree that became `v0.3.0-rc.12`. They were not re-run for this documentation pass. Where a measurement was made on an earlier candidate of the same cycle, the candidate is named. Subsequent candidates in the cycle changed only the shared memory estimator, desktop data shaping and Android adapter/UI code; they did not change compute kernels, shaders or numerical tolerances.
+Measurements were collected during the v0.3.0 release-candidate cycle from the same source tree that became `v0.3.0-rc.12`. They were not re-run for the final v0.3.0 release, which changes only the Android version metadata, signing and public documentation; the final release keeps the same compute kernels, shaders and numerical tolerances. Where a measurement was made on an earlier candidate of the same cycle, the candidate is named.
 
 ## Hardware and software
 
@@ -87,7 +87,7 @@ Generated tokens were identical in paired runs. The RC.8 source carried forward 
 
 ## RC.12 live Android device receipts (not benchmarks)
 
-These numbers come from one controlled qualification run on the physical Galaxy S25+ with the rc.12 production native (`libhierarchos_android.so`, SHA-256 `e9c3e437f8c641346ae565edab281c8c751dff5d67222693d3db3dd34e11c123`). They are single-run receipts that prove the workflow executed and are **not** statistical benchmarks.
+These numbers come from one controlled qualification run on the physical Galaxy S25+ with the rc.12 production native (`libhierarchos_android.so`, SHA-256 `e9c3e437f8c641346ae565edab281c8c751dff5d67222693d3db3dd34e11c123`; exact bytes unchanged in v0.3.0). They are single-run receipts that prove the workflow executed and are **not** statistical benchmarks.
 
 | Action | Result |
 |---|---|

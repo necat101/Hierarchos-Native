@@ -10,7 +10,7 @@ Hierarchos-Native is a high-performance machine-learning framework written in Ru
 <img alt="Vulkan" src="https://img.shields.io/badge/compute-Vulkan-red?style=flat-square">
 <img alt="Platforms" src="https://img.shields.io/badge/platform-Windows%20x64%20%7C%20Android%20arm64-blue?style=flat-square">
 <img alt="Interchange" src="https://img.shields.io/badge/formats-SafeTensors%20%7C%20PEFT-informational?style=flat-square">
-<img alt="Version" src="https://img.shields.io/badge/version-v0.3.0--rc.12-blueviolet?style=flat-square">
+<img alt="Version" src="https://img.shields.io/badge/version-v0.3.0-blueviolet?style=flat-square">
 
 </div>
 
@@ -18,7 +18,7 @@ Hierarchos-Native runs supported Hugging Face transformer models without Python,
 
 **Hierarchos Studio** is the application suite for this engine: a native Windows desktop app and a native Android app with model management, local chat, dataset validation, LoRA and full-parameter training, resumable checkpoints, adapter management and verified SafeTensors/PEFT export. The `hierarchos-native-cli` tool exposes the same engine for scripting and diagnostics.
 
-> **Release status:** v0.3.0 release candidate (`0.3.0-rc.12`). No project-wide license has been selected and public binaries are not yet signed or published. See [Project status and license](#project-status-and-license).
+> **Release status:** v0.3.0 stable release for Windows x64 and Android arm64. Download it from the [GitHub release page](https://github.com/necat101/Hierarchos-Native/releases/tag/v0.3.0). No project-wide license has been selected; all rights are reserved by default. See [Project status and license](#project-status-and-license).
 
 ## Highlights
 
@@ -92,7 +92,7 @@ v0.3.0 turns the v0.2.8 engine into a complete local AI application suite. The l
 
 Hierarchos Studio trains on the phone GPU with the same native trainer used on Desktop. A model trained directly on Android can be exported to standard SafeTensors and loaded by independent machine-learning tooling.
 
-**Verified on the physical Galaxy S25+ (Android 17, Adreno 830) with the rc.12 production native:**
+**Verified on the physical Galaxy S25+ (Android 17, Adreno 830) with the production native (qualified as v0.3.0-rc.12; exact bytes unchanged in v0.3.0):**
 
 | Property | Verified result |
 |---|---|
@@ -109,7 +109,7 @@ Hierarchos Studio trains on the phone GPU with the same native trainer used on D
 | Model payload | 538,060,032 bytes |
 | Independent interoperability | Hugging Face Transformers |
 
-What happened in the rc.12 qualification run:
+What happened in the qualified production-native run:
 
 - **Full-parameter training** at sequence length 128 completed one optimizer step in 20,830 ms with a peak memory of 3,806 MiB and loss `3.7752833366394043`, and saved a resumable checkpoint.
 - **Export** wrote the latest checkpoint to a user-chosen folder in 69,480 ms with read-back SHA-256 verification. The exported `model.safetensors` contained 272 `F32` tensors (134,515,008 elements) with standard tensor names and no LoRA tensors, and was verified by an independent SafeTensors/Transformers reader.
@@ -184,7 +184,7 @@ Full methods, hardware, paired statistics and disclosed residuals: [`BENCHMARKS.
 
 ### Windows
 
-1. **Get the bundle.** The release bundle is a portable ZIP containing `hierarchos-studio.exe`, `hierarchos-native-cli.exe` and the documentation. Public signing and release publication are pending; until the signed v0.3.0 bundle is published, build from source with [`BUILDING.md`](BUILDING.md).
+1. **Get the bundle.** Download `Hierarchos-Studio-v0.3.0-Windows-x64.zip` from the [GitHub release page](https://github.com/necat101/Hierarchos-Native/releases/tag/v0.3.0) and verify it with the published `SHA256SUMS`. The portable ZIP contains `hierarchos-studio.exe`, `hierarchos-native-cli.exe`, the documentation, the screenshot gallery and third-party notices.
 2. **Extract** the ZIP to any folder (paths with spaces and non-ASCII characters are supported).
 3. **Launch** `hierarchos-studio.exe`. No installer, Python, Rust, ADB or local server is needed.
 4. **Select a model.** Open **Models** and use **Download from Hugging Face** (public `owner/model`, optional revision) or **Import model folder** with `config.json`, `tokenizer.json`, `model.safetensors` (or `model.safetensors.index.json` plus shards) and optional `tokenizer_config.json`. To use an exported LoRA adapter, set **Inference adapter (optional)** to the adapter folder or ZIP and reload the base model.
@@ -193,7 +193,7 @@ Full methods, hardware, paired statistics and disclosed residuals: [`BENCHMARKS.
 
 ### Android
 
-1. **Install the app** when the owner-signed APK is available. The app requires Android 11 or newer (minSdk 30), arm64-v8a and a Vulkan 1.1+ device whose FP32 compute probe passes. Tested target: Galaxy S25+ with Adreno 830. If you are changing signing identity from a development build, read [`MIGRATION_GUIDE.md`](MIGRATION_GUIDE.md) first.
+1. **Install the app.** Download `Hierarchos-Studio-v0.3.0-Android-arm64.apk` from the [GitHub release page](https://github.com/necat101/Hierarchos-Native/releases/tag/v0.3.0) and verify it with the published `SHA256SUMS`. The app requires Android 11 or newer (minSdk 30), arm64-v8a and a Vulkan 1.1+ device whose FP32 compute probe passes. Tested target: Galaxy S25+ with Adreno 830. If you are changing signing identity from a development build, read [`MIGRATION_GUIDE.md`](MIGRATION_GUIDE.md) first.
 2. **Select or download a model.** Open **Models** → **Import model files** (system picker) or **Download & import** in the Hugging Face panel. Studio copies the package to private storage and verifies it. A model needs `config.json`, `tokenizer.json`, `model.safetensors` (or index plus shards) and optional `tokenizer_config.json`.
 3. **Import a dataset.** On **Training**, press **Import dataset file** and choose a UTF-8 JSONL file through the system picker. Validation reports malformed rows with line numbers; short rows are padded and masked.
 4. **Configure LoRA.** Press **LoRA (adapter)**, pick a preset (**Recommended (LoRA rank 16)**, **Balanced (LoRA rank 8)** or **Low memory (LoRA rank 2)**), or edit the fields: learning rate, steps, sequence length, batch size and LoRA rank (alpha is fixed at 2× rank).
@@ -226,7 +226,7 @@ These commands were executed against the bundled `hierarchos-native-cli.exe`: `-
 # Download a public Hugging Face package into a local model folder
 .\hierarchos-native-cli.exe pull --repo OWNER/REPO --out-dir model
 
-# Inspect a model: this candidate has no standalone CLI inspect command.
+# Inspect a model: this release has no standalone CLI inspect command.
 # Studio's Models page shows tensor count, weight size, precision, context,
 # architecture, training eligibility and adapter support for the selected model.
 # From the CLI, confirm the registry and device with `architectures` and `doctor`.
@@ -351,7 +351,7 @@ flowchart TB
 
 **Windows**
 
-- Windows x64, a Vulkan 1.x compute driver and OpenGL window support for the Studio window. Tested on AMD RDNA3 (Ryzen Z1 Extreme / Radeon Graphics) and a host Vulkan 1.4 device for benchmark work; NVIDIA and Intel desktop GPUs are not claimed as tested for this candidate.
+- Windows x64, a Vulkan 1.x compute driver and OpenGL window support for the Studio window. Tested on AMD RDNA3 (Ryzen Z1 Extreme / Radeon Graphics) and a host Vulkan 1.4 device for benchmark work; NVIDIA and Intel desktop GPUs are not claimed as tested for this release.
 - Memory is admitted from available host and Vulkan memory; the model must fit in GPU/host memory. FP32 weights need about 4 bytes per parameter: a 7B model needs roughly 28 GB for weights alone plus working memory. Streaming frozen weights reduces inference and LoRA memory on some workloads (it can be slower and is not available for full training).
 - Opt-in RDNA3 WMMA (`--wmma-mode mixed|full-fp16`) is qualified only on the RDNA3 PCI device `1002:15bf`; other devices fail closed to FP32. See [`WMMA_GUIDE.md`](WMMA_GUIDE.md).
 
@@ -367,13 +367,13 @@ flowchart TB
 
 - **Supported does not mean it fits.** Architecture support, package compatibility and available memory are separate checks. Larger models (for example 7B parameters) are not Android training targets.
 - **Verified limitations:** the inherited Desktop GPT-2 wide-padded numerical case shows drift `2.086162567138672e-7` against strict `< 2e-7` (`rtol = 0`); the threshold was not relaxed, so Desktop strict numerical acceptance stays false for that case. See [`VALIDATION.md`](VALIDATION.md) and [`BENCHMARKS.md`](BENCHMARKS.md).
-- **Public tests:** eight large-weight tests need external validation fixtures that are not in the public source and are reported as ignored, not passed. Cross-directory raw-byte reproducibility of binaries is not guaranteed (Cargo path seeding and MSVC timestamps/PDB GUIDs differ). The Android production native was built once for rc.12; same-path byte reproducibility was verified on earlier candidates.
+- **Public tests:** eight large-weight tests need external validation fixtures that are not in the public source and are reported as ignored, not passed. Cross-directory raw-byte reproducibility of binaries is not guaranteed (Cargo path seeding and MSVC timestamps/PDB GUIDs differ). The Android production native was built once for rc.12 and its bytes are unchanged in v0.3.0; same-path byte reproducibility was verified on earlier builds.
 - **Current Android limits:** no quantization, no merged base-plus-adapter export, no background service, one saved conversation per model, and live backup/restore UI on device was not exercised (host production archive checks passed). Desktop adds multiple conversations, regenerate and text export; Android adds workspace backup/restore.
 
 ## Project status and license
 
-- **Version:** v0.3.0 release candidate `0.3.0-rc.12` (Android versionCode `30012`, versionName `0.3.0-rc.12`, package `dev.hierarchos.unified.studio`).
-- **Publication:** not yet publicly signed, published, pushed or tagged. The Android release APK prepared for rc.12 is unsigned; the owner must create a release keystore and sign it before distribution. See [`RELEASE_NOTES_v0.3.0.md`](RELEASE_NOTES_v0.3.0.md) for the publication-ready launch draft and [`BUILDING.md`](BUILDING.md) for build and signing requirements.
+- **Version:** v0.3.0 stable release (Android versionCode `30013`, versionName `0.3.0`, package `dev.hierarchos.unified.studio`).
+- **Publication:** released on GitHub at [v0.3.0](https://github.com/necat101/Hierarchos-Native/releases/tag/v0.3.0). The Android APK is signed with the owner-controlled release key; the Windows bundle is a portable ZIP; the source archive and `SHA256SUMS` are published with the release. See [`RELEASE_NOTES_v0.3.0.md`](RELEASE_NOTES_v0.3.0.md) and [`BUILDING.md`](BUILDING.md) for release and signing details.
 - **License:** no project-wide license has been selected. Until a `LICENSE` file is added, the project source and binaries are all rights reserved; nothing here grants redistribution or modification rights. Third-party components and notices remain in force: [`THIRD_PARTY_NOTICES.md`](THIRD_PARTY_NOTICES.md) and [`licenses/`](licenses/).
 - **Model weights:** no pretrained model weights are bundled. Models you download or import remain under their own licenses and terms.
 
@@ -394,9 +394,9 @@ flowchart TB
 | [`BUILDING.md`](BUILDING.md) | Offline reproducible builds, native provenance and signing |
 | [`WMMA_GUIDE.md`](WMMA_GUIDE.md) | Opt-in RDNA3 cooperative-matrix path |
 | [`CHANGELOG.md`](CHANGELOG.md) | Version history |
-| [`RELEASE_NOTES_v0.3.0.md`](RELEASE_NOTES_v0.3.0.md) | Publication-ready v0.3.0 launch notes and short announcement |
+| [`RELEASE_NOTES_v0.3.0.md`](RELEASE_NOTES_v0.3.0.md) | v0.3.0 release notes and short announcement |
 | [`docs/images/README.md`](docs/images/README.md) | Screenshot gallery inventory, provenance and redaction notes |
-| [`docs/ANNOUNCEMENT_v0.3.0.md`](docs/ANNOUNCEMENT_v0.3.0.md) | Short announcement draft for community posts |
+| [`docs/ANNOUNCEMENT_v0.3.0.md`](docs/ANNOUNCEMENT_v0.3.0.md) | Short announcement for community posts |
 
 ## Acknowledgments
 

@@ -1,8 +1,8 @@
 # Hierarchos Studio on Windows
 
-## Portable layout (v0.3.0 release-candidate source tree)
+## Portable layout (v0.3.0 release)
 
-The Windows candidate is a portable folder/ZIP and requires Windows x64 and a
+The Windows release is a portable folder/ZIP and requires Windows x64 and a
 Vulkan 1.x compute driver with OpenGL support for the window. It does not need
 Rust, Cargo, Python, an installed SDK, a local server, ADB or the Device Bridge.
 
@@ -10,8 +10,10 @@ Rust, Cargo, Python, an installed SDK, a local server, ADB or the Device Bridge.
 Hierarchos Studio/
   hierarchos-studio.exe        Desktop Studio (embedded compiled shaders)
   hierarchos-native-cli.exe    native command-line tool
+  README.md                    Project overview, screenshots and quick start
+  BENCHMARKS.md                Performance evidence and scope
+  RELEASE_NOTES_v0.3.0.md      v0.3.0 release notes
   STUDIO.md                    Desktop and Android Studio guide
-  RELEASE_NOTES_v0.3.0-rc.12.md
   WINDOWS.md
   BUILDING.md
   ANDROID.md
@@ -21,26 +23,27 @@ Hierarchos Studio/
   SUPPORTED_MODELS.md
   TROUBLESHOOTING.md
   CHANGELOG.md
+  WMMA_GUIDE.md
   THIRD_PARTY_NOTICES.md
   licenses/Microsoft-STL.txt
+  docs/ANNOUNCEMENT_v0.3.0.md
+  docs/images/                 Screenshot gallery and inventory
 ```
 
 The Windows ZIP also contains the bundled Cargo dependency notices and
 third-party license texts from the local registry. They are not duplicated in
-the source tree. Historical release notes from earlier candidates are not part
-of the current bundle.
+the source tree. Historical release notes from earlier builds are not part of
+this bundle.
 
-The rc.12 Windows Desktop executable and CLI are rebuilt from the rc.12 source
-because the shared FP32 memory estimator and Desktop data shaping changed.
-Compute kernels, shaders, optimization levels and numerical tolerances did not
-change. The rc.12 Android production native was also rebuilt and re-qualified;
-exact hashes are in `RELEASE_NOTES_v0.3.0-rc.12.md` and `RELEASE_NOTES_v0.3.0.md`.
-Both Windows binaries are built from the public source with
-`scripts/build-production.ps1`. The signed public bundle is prepared from the
-same source tree after owner signing. The launch documentation added on the
-documentation branch (`README.md`, `BENCHMARKS.md`, `RELEASE_NOTES_v0.3.0.md`,
-`docs/images/`) is not part of the sealed rc.12 ZIP; it ships when the signed
-release bundle is rebuilt.
+The v0.3.0 Windows Desktop executable and CLI are the qualified rc.12 rebuilds:
+the shared FP32 memory estimator and Desktop data shaping changed in rc.12,
+while compute kernels, shaders, optimization levels and numerical tolerances
+did not. Their exact bytes are unchanged in v0.3.0. The Android production
+native was also rebuilt and re-qualified for rc.12 and its exact bytes are
+unchanged in v0.3.0. Exact hashes are in `RELEASE_NOTES_v0.3.0.md`. Both
+Windows binaries are built from the public source with
+`scripts/build-production.ps1`. The v0.3.0 bundle includes the finalized
+README, benchmark document, release notes and screenshot gallery.
 
 ## Install and launch
 
