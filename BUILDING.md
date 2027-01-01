@@ -105,31 +105,30 @@ manifest `src/studio/AndroidManifest.xml` (label "Hierarchos Studio") and the
 `build/studio/jni` native directory. `studioRc`/`studioRelease` exclude
 `src/studioCheck` and the diagnostics feature. Release lint is enabled
 (`checkReleaseBuilds = true`, `abortOnError = true`). The current candidate is
-`0.3.0-rc.11`, versionCode `30011` (read from `app/build.gradle.kts`). Verify an
+`0.3.0-rc.12`, versionCode `30012` (read from `app/build.gradle.kts`). Verify an
 APK with `aapt dump badging`, `apksigner verify --print-certs`, and by comparing
 the embedded `lib/arm64-v8a/libhierarchos_android.so` SHA-256 with the
 production native hash.
 
 ## Native provenance and numerical contract
 
-The v0.3.0-rc.11 production Android native is unchanged from v0.3.0-rc.10:
-SHA-256 `6da111d426d5e831359ef47bae65df53c977621e6daa67400454abeb9968c002`,
-40,346,624 bytes. The Android Studio changes in rc.11 are Java UI and error
-handling only; the native Rust source is unchanged. The frozen Android numerical
-campaign remains bound to these exact bytes by hash identity: strict
-7,091/7,091; key 811/811; acceptance 1,298/1,298; full-extra 176/176;
-joint-image 328/328; probe 406/406; extended 2,361/2,361; fresh inference
-238/238; joint-extra 8/8; switch 87/87 exact; continuity equal; shader
-provenance 847 identical; negative controls pass.
+The v0.3.0-rc.12 production Android native is rebuilt from the rc.12 source to
+correct FP32 training memory accounting and includes the reserve and refusal
+diagnostics changes: SHA-256
+`e9c3e437f8c641346ae565edab281c8c751dff5d67222693d3db3dd34e11c123`,
+40,402,072 bytes. The frozen Android numerical campaign was re-run against
+these exact bytes by hash identity: strict 7,091/7,091; key 811/811; acceptance
+1,298/1,298; full-extra 176/176; joint-image 328/328; probe 406/406; extended
+2,361/2,361; fresh inference 238/238; joint-extra 8/8; switch 87/87 exact;
+continuity equal; shader provenance 847 identical; negative controls pass.
 
-If you build production native bytes that differ from `6da111d4…`, run the
+If you build production native bytes that differ from `e9c3e437…`, run the
 full frozen numerical campaign before use. The strict contract is
 `max_abs < 2e-7`, `rtol = 0`; never relax it.
 
-The Windows Desktop executable is unchanged from v0.3.0-rc.10 (desktop Rust
-source unchanged between rc.10 and rc.11). The Windows CLI is rebuilt in rc.11
-to remove an embedded build-staging helper path; its release notes record the
-new hash.
+The Windows Desktop executable and Windows CLI are rebuilt in rc.12 because the
+shared memory estimator and Desktop data shaping changed; the release notes and
+package manifest record the new hashes.
 
 ## Reproducibility
 

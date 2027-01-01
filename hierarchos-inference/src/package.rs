@@ -117,6 +117,10 @@ impl CheckpointStamp {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PackageInspection {
     pub bytes: u64,
+    /// FP32 byte size of the stored parameters (`params * 4`). The stored file
+    /// may hold BF16/FP16 weights while the loader expands them to FP32, so
+    /// memory admission must budget this value, not `bytes`.
+    pub fp32_bytes: u64,
     pub tensors: usize,
     pub digest: String,
     pub stamp: CheckpointStamp,
@@ -222,6 +226,44 @@ fn precheck_header(header: &[u8]) -> Result<()> {
     Ok(())
 }
 
+/// FP32 byte size of the parameters described by validated SafeTensors
+/// metadata. `Metadata::tensors` contains only real tensors (`__metadata__` is
+/// excluded), and the dependency has already validated every dtype, shape
+/// product, byte length and offset. The checked arithmetic here is a second
+/// guard against overflow in the independent element-count sum.
+fn fp32_parameter_bytes(metadata: &Metadata) -> Result<u64> {
+    let mut parameters: u64 = 0;
+    for (name, info) in metadata.tensors() {
+        let mut count: u64 = 1;
+        for &dim in &info.shape {
+            let dim = u64::try_from(dim)
+                .map_err(|_| Error::Invalid(format!("tensor '{name}' dimension overflow")))?;
+            count = count
+                .checked_mul(dim)
+                .ok_or_else(|| Error::Invalid(format!("tensor '{name}' parameter count overflow")))?;
+        }
+        parameters = parameters
+            .checked_add(count)
+            .ok_or_else(|| Error::Invalid("parameter count overflow".into()))?;
+    }
+    parameters
+        .checked_mul(4)
+        .ok_or_else(|| Error::Invalid("FP32 weight byte count overflow".into()))
+}
+
+/// Checked sum of per-shard FP32 parameter bytes for a validated sharded
+/// package. Stored shard sizes stay in each shard's `bytes` field and are
+/// never mixed into this total.
+pub fn checked_fp32_total(shards: impl IntoIterator<Item = u64>) -> Result<u64> {
+    let mut total: u64 = 0;
+    for bytes in shards {
+        total = total
+            .checked_add(bytes)
+            .ok_or_else(|| Error::Invalid("sharded FP32 parameter byte total overflow".into()))?;
+    }
+    Ok(total)
+}
+
 fn inspect_impl(
     path: &Path,
     limit: u64,
@@ -293,6 +335,7 @@ fn inspect_impl(
             "SafeTensors header has {tensors} tensors; admission limit is {ADMISSION_MAX_TENSORS}"
         )));
     }
+    let fp32_bytes = fp32_parameter_bytes(&parsed)?;
 
     let mut hasher = Sha256::new();
     hasher.update(length);
@@ -326,6 +369,7 @@ fn inspect_impl(
     let digest = format!("{:x}", hasher.finalize());
     let inspection = PackageInspection {
         bytes: total,
+        fp32_bytes,
         tensors,
         digest,
         stamp: before,
@@ -343,6 +387,8 @@ fn inspect_impl(
 /// (header and entry bounds) is applied here as well as on the streaming path.
 pub struct AdmittedCheckpoint {
     pub bytes: Vec<u8>,
+    /// FP32 byte size of the stored parameters (`params * 4`).
+    pub fp32_bytes: u64,
     pub digest: String,
     pub tensors: usize,
     pub stamp: CheckpointStamp,
@@ -352,6 +398,7 @@ impl fmt::Debug for AdmittedCheckpoint {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("AdmittedCheckpoint")
             .field("bytes", &self.bytes.len())
+            .field("fp32_bytes", &self.fp32_bytes)
             .field("digest", &self.digest)
             .field("tensors", &self.tensors)
             .field("stamp", &self.stamp)
@@ -448,6 +495,9 @@ fn admit_impl(
         .filter(|&end| end <= bytes.len())
         .ok_or_else(|| Error::Invalid("SafeTensors header is larger than the file".into()))?;
     precheck_header(&bytes[8..data_start])?;
+    let metadata: Metadata = serde_json::from_slice(&bytes[8..data_start])
+        .map_err(|e| Error::Invalid(format!("invalid SafeTensors header: {e}")))?;
+    let fp32_bytes = fp32_parameter_bytes(&metadata)?;
     // This is the dependency's own deserializer and validator, applied to the
     // exact retained bytes. The borrow ends before the digest is computed.
     let tensors = {
@@ -465,6 +515,7 @@ fn admit_impl(
     let digest = format!("{:x}", Sha256::digest(&bytes));
     Ok(AdmittedCheckpoint {
         bytes,
+        fp32_bytes,
         digest,
         tensors,
         stamp: before,
@@ -1479,5 +1530,156 @@ mod cache_tests {
         assert_eq!(cache.stats().1, 3);
         drop(results);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+#[cfg(test)]
+mod accounting_tests {
+    use super::*;
+    use serde_json::json;
+    use std::sync::atomic::AtomicU64;
+
+    static TEST_COUNTER: AtomicU64 = AtomicU64::new(0);
+
+    fn temp_file(tag: &str, bytes: &[u8]) -> PathBuf {
+        let sequence = TEST_COUNTER.fetch_add(1, Ordering::Relaxed);
+        let dir = std::env::temp_dir().join(format!(
+            "hierarchos-fp32-accounting-{tag}-{}-{sequence}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("model.safetensors");
+        std::fs::write(&path, bytes).unwrap();
+        path
+    }
+
+    fn fixture(tensors: &[(&str, &str, &[usize])], with_metadata: bool) -> Vec<u8> {
+        let mut offset = 0usize;
+        let mut entries = serde_json::Map::new();
+        for (name, dtype, shape) in tensors {
+            let elements: usize = shape.iter().product();
+            let width = match *dtype {
+                "F32" => 4,
+                "F16" | "BF16" => 2,
+                "F64" => 8,
+                "U8" => 1,
+                other => panic!("unexpected dtype {other}"),
+            };
+            let len = elements * width;
+            entries.insert(
+                (*name).into(),
+                json!({"dtype": dtype, "shape": shape, "data_offsets": [offset, offset + len]}),
+            );
+            offset += len;
+        }
+        if with_metadata {
+            entries.insert("__metadata__".into(), json!({"format": "pt"}));
+        }
+        let header = serde_json::to_vec(&serde_json::Value::Object(entries)).unwrap();
+        let mut bytes = Vec::new();
+        bytes.extend_from_slice(&(header.len() as u64).to_le_bytes());
+        bytes.extend_from_slice(&header);
+        bytes.resize(8 + header.len() + offset, 0);
+        bytes
+    }
+
+    #[test]
+    fn bf16_f16_f32_and_mixed_packages_report_expanded_fp32_bytes() {
+        for (dtype, width) in [("BF16", 2usize), ("F16", 2), ("F32", 4)] {
+            let bytes = fixture(&[("w", dtype, &[8, 16])], false);
+            let path = temp_file(dtype, &bytes);
+            let inspection = inspect_safetensors_file(&path, 64 << 20).unwrap();
+            assert_eq!(inspection.tensors, 1);
+            assert_eq!(inspection.bytes, bytes.len() as u64, "{dtype} stored size");
+            assert_eq!(inspection.fp32_bytes, 8 * 16 * 4, "{dtype} FP32 bytes");
+            assert_eq!(
+                inspection.fp32_bytes,
+                8 * 16 * width as u64 * (4 / width as u64),
+                "{dtype} expansion"
+            );
+            let admitted = admit_safetensors_file(&path, 64 << 20).unwrap();
+            assert_eq!(admitted.fp32_bytes, inspection.fp32_bytes);
+            assert_eq!(admitted.bytes.len() as u64, bytes.len() as u64);
+            assert_eq!(admitted.digest, inspection.digest);
+            let _ = std::fs::remove_dir_all(path.parent().unwrap());
+        }
+        // Mixed precision in one package: every tensor contributes its
+        // expanded FP32 element size, and `__metadata__` contributes nothing.
+        let bytes = fixture(
+            &[("a", "BF16", &[3, 5]), ("b", "F16", &[7]), ("c", "F32", &[2, 2])],
+            true,
+        );
+        let path = temp_file("mixed", &bytes);
+        let inspection = inspect_safetensors_file(&path, 64 << 20).unwrap();
+        assert_eq!(inspection.tensors, 3);
+        assert_eq!(inspection.fp32_bytes, (3 * 5 + 7 + 2 * 2) * 4);
+        assert_eq!(inspection.bytes, bytes.len() as u64);
+        let admitted = admit_safetensors_file(&path, 64 << 20).unwrap();
+        assert_eq!(admitted.fp32_bytes, inspection.fp32_bytes);
+        let _ = std::fs::remove_dir_all(path.parent().unwrap());
+    }
+
+    #[test]
+    fn sharded_fp32_total_is_checked_and_keeps_stored_sizes_separate() {
+        let first = inspect_safetensors_file(
+            &temp_file("shard-a", &fixture(&[("a", "BF16", &[64, 4])], false)),
+            64 << 20,
+        )
+        .unwrap();
+        let second = inspect_safetensors_file(
+            &temp_file("shard-b", &fixture(&[("b", "F32", &[16, 8])], true)),
+            64 << 20,
+        )
+        .unwrap();
+        assert_ne!(first.fp32_bytes, first.bytes);
+        assert_eq!(first.bytes, first.bytes); // stored size remains its own field
+        assert_eq!(
+            checked_fp32_total([first.fp32_bytes, second.fp32_bytes]).unwrap(),
+            (64 * 4 + 16 * 8) * 4
+        );
+        assert!(checked_fp32_total([u64::MAX, 1]).is_err());
+    }
+
+    #[test]
+    fn malformed_and_overflowing_shapes_are_rejected() {
+        let path = temp_file(
+            "short-data",
+            &fixture(&[("w", "F32", &[4, 4])], false),
+        );
+        let mut bytes = std::fs::read(&path).unwrap();
+        bytes.truncate(bytes.len() - 1);
+        std::fs::write(&path, &bytes).unwrap();
+        assert!(inspect_safetensors_file(&path, 64 << 20).is_err());
+        assert!(admit_safetensors_file(&path, 64 << 20).is_err());
+        let _ = std::fs::remove_dir_all(path.parent().unwrap());
+
+        // A header whose described tensor length overflows must fail closed
+        // on both inspection and whole-file admission.
+        let bad_header = br#"{"w":{"dtype":"F32","shape":[18446744073709551615,2],"data_offsets":[0,4]}}"#;
+        let mut overflow = Vec::new();
+        overflow.extend_from_slice(&(bad_header.len() as u64).to_le_bytes());
+        overflow.extend_from_slice(bad_header);
+        overflow.extend_from_slice(&[0; 4]);
+        let path = temp_file("overflow", &overflow);
+        assert!(inspect_safetensors_file(&path, 64 << 20).is_err());
+        assert!(admit_safetensors_file(&path, 64 << 20).is_err());
+        let _ = std::fs::remove_dir_all(path.parent().unwrap());
+
+        let malformed = b"not a safetensors header";
+        let path = temp_file("malformed", malformed);
+        assert!(inspect_safetensors_file(&path, 64 << 20).is_err());
+        assert!(admit_safetensors_file(&path, 64 << 20).is_err());
+        let _ = std::fs::remove_dir_all(path.parent().unwrap());
+    }
+
+    #[test]
+    fn stored_bf16_file_is_budgeted_at_fp32_expansion() {
+        let path = temp_file("budget", &fixture(&[("w", "BF16", &[4096])], false));
+        let inspection = inspect_safetensors_file(&path, 64 << 20).unwrap();
+        assert_eq!(inspection.fp32_bytes, 4096 * 4);
+        assert!(inspection.fp32_bytes > inspection.bytes);
+        assert!(inspection.bytes >= 8 + 4096 * 2);
+        let _ = std::fs::remove_dir_all(path.parent().unwrap());
     }
 }

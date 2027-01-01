@@ -16,6 +16,7 @@ serde = { version = "1", features = ["derive"] }
 hierarchos-vulkan = { path = "../hierarchos-vulkan" }
 tokenizers = { version = "=0.22.2", default-features = false, features = ["fancy-regex"] }
 sha2 = "0.10"
+safetensors = "0.6"
 sysinfo = { version = "0.38", default-features = false, features = ["system", "disk"] }
 dirs = "6"
 zip = { version = "=8.6.0", default-features = false }

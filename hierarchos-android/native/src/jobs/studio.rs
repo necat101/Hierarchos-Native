@@ -161,6 +161,7 @@ pub(super) fn train(
         let _phase =
             hierarchos_vulkan::profile::PhaseGuard::enter("prepare.admission");
         let bytes = meta["bytes"].as_u64().context("Missing model size")?;
+        let weight_bytes = super::model_fp32_weight_bytes(meta)?;
         let host = q["availableBytes"]
             .as_u64()
             .context("Missing memory reading")?;
@@ -169,6 +170,8 @@ pub(super) fn train(
             .ok()
             .filter(|b| b.budget_extension_supported)
             .map_or(host, |b| host.min(b.device_local_available_bytes));
+        let reserve = crate::estimate::android_training_reserve_bytes(budget);
+        let training_budget = crate::estimate::android_training_budget_bytes(budget);
         let total = seq
             .checked_add(ds.options().schema.source_len().unwrap_or(0))
             .context("Sequence overflow")?;
@@ -181,25 +184,43 @@ pub(super) fn train(
             config.vocab_size,
             config.hidden_size,
             config.num_layers,
+            config.num_heads,
             config.num_key_value_heads,
             config.head_dim,
-            bytes as u128,
+            weight_bytes as u128,
             total,
             batch,
             false,
             mode,
         );
+        let recommended = crate::estimate::recommended_training_sequence(
+            config.vocab_size,
+            config.hidden_size,
+            config.num_layers,
+            config.num_heads,
+            config.num_key_value_heads,
+            config.head_dim,
+            weight_bytes as u128,
+            total,
+            batch,
+            false,
+            mode,
+            training_budget,
+        );
         out["estimatedBytes"] = json!(estimate);
         out["availableBytes"] = json!(budget);
+        out["reserveBytes"] = json!(reserve);
+        out["trainingBudgetBytes"] = json!(training_budget);
+        out["wouldAdmit"] = json!(estimate <= training_budget);
+        out["recommendedSequence"] = recommended.map_or(Value::Null, |seq| json!(seq));
         if q["validateOnly"] == true {
             return Ok(out);
         }
-        report(json!({"estimatedBytes":estimate}));
+        report(json!({"estimatedBytes":estimate,"trainingBudgetBytes":training_budget}));
         ensure!(
-            estimate <= budget,
-            "Training needs {} MiB, {} MiB available",
-            estimate >> 20,
-            budget >> 20
+            estimate <= training_budget,
+            "{}",
+            super::training_refusal_message(estimate, training_budget, recommended, lora)
         );
         if let Some(space) = q["storageBytes"].as_u64() {
             ensure!(

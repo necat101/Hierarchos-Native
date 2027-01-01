@@ -17,7 +17,7 @@ adapters use standard SafeTensors and PEFT layouts, so you can move a trained
 adapter or exported model between Android Studio, Desktop Studio and other
 SafeTensors/PEFT tools.
 
-**Status: local v0.3.0-rc.11 release candidate.** It is not publicly signed,
+**Status: local v0.3.0-rc.12 release candidate.** It is not publicly signed,
 published or distributed. No project-wide license has been selected yet; treat
 the source and binaries as all rights reserved until the owner adds a license.
 Third-party notices are in `THIRD_PARTY_NOTICES.md` and `licenses/`.
@@ -164,8 +164,8 @@ commands and fixture prerequisites are in `VALIDATION.md`.
   shows padded drift `2.086162567138672e-7` against the strict threshold
   `< 2e-7` (`rtol = 0`). The threshold and driver were not changed; Desktop
   strict numerical acceptance stays false and the limitation is carried
-  forward from earlier candidates. Android's frozen numerical campaign passed
-  on the exact production native `6da111d4…`.
+  forward from earlier candidates. Android's frozen numerical campaign was
+  re-run and passed on the exact rc.12 production native `e9c3e437…`.
 - **Reproducibility**: the Android production native reproduces byte-for-byte
   from the public source at the canonical build path; cross-directory raw-byte
   equality for Android, Desktop, CLI and APKs is not guaranteed (Cargo path
@@ -197,5 +197,5 @@ personal paths and private data out of screenshots, logs and bug reports.
 | `TROUBLESHOOTING.md` | Common errors and recovery steps |
 | `BUILDING.md` | Offline reproducible builds, native provenance, signing |
 | `CHANGELOG.md` | Version history |
-| `RELEASE_NOTES_v0.3.0-rc.11.md` | Current candidate notes and artifact identities |
+| `RELEASE_NOTES_v0.3.0-rc.12.md` | Current candidate notes and artifact identities |
 | `THIRD_PARTY_NOTICES.md`, `licenses/` | Third-party notices and license texts |

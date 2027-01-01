@@ -1254,7 +1254,9 @@ final class RuntimeState {
     /** Presentation-only failure class; the structured outcome is already decided natively. */
     static String failureKind(String text){
         if(deviceLossText(text))return "device_lost";
-        if(text!=null && text.contains("MiB exceeds") && text.contains("MiB available"))return "memory";
+        if(text!=null && (text.contains("requires more memory than your device can safely provide")
+                || (text.contains("training budget") && text.contains("MiB"))
+                || (text.contains("MiB exceeds") && text.contains("MiB available"))))return "memory";
         if(text!=null && (text.contains("Prompt and output exceed") || text.contains("Keep the prompt and generation within")))return "context";
         return "other";
     }
@@ -1270,6 +1272,17 @@ final class RuntimeState {
             return "The graphics driver reset during this task (the Vulkan device was lost). The model was unloaded so the next try starts clean. "
                 +"No data or checkpoints were lost. If the conversation is long, tap New conversation to start a shorter one, "
                 +"turn on 'Stream weights from storage' in Settings for chat, or close other apps to free memory.";
+        if(result.contains("requires more memory than your device can safely provide"))
+            return result+" This is a memory admission refusal before any GPU allocation; the graphics device was not lost.";
+        String upper=result.toUpperCase(java.util.Locale.ROOT);
+        if(upper.contains("ERROR_OUT_OF_DEVICE_MEMORY") || upper.contains("ERROR_OUT_OF_HOST_MEMORY"))
+            return "The graphics driver ran out of memory during this task. No data or checkpoints were lost. "
+                +"Close other apps, reduce the sequence length or batch size, use LoRA fine-tuning for training, or choose a smaller model and try again.";
+        if(result.contains("submitting Vulkan compute batch") || result.contains("waiting for Vulkan compute-batch fence")
+                || result.contains("waiting for Vulkan compute-batch timeline") || result.contains("deferred timeline wait")
+                || result.contains("fence wait"))
+            return "The graphics driver could not complete this task (Vulkan submission or wait failure). The model was unloaded so the next try starts clean. "
+                +"No data or checkpoints were lost. Close other apps or choose a smaller model or sequence length and try again.";
         java.util.regex.Matcher m=java.util.regex.Pattern
             .compile("Estimated (\\d+) MiB exceeds (\\d+) MiB available\\.[^\\n]*")
             .matcher(result);
@@ -1451,9 +1464,17 @@ final class RuntimeState {
             if(id.isEmpty())return null;
             JSONObject meta=new JSONObject(prefs.getString("model:"+id,"{}"));
             if(!id.equals(meta.optString("id")))return null;
-            if(id.equals(a.optString("id")) && a.optString("weights").equals(meta.getString("weights"))
-                    && a.optString("config").equals(meta.getString("config")))return a;
-            return meta.put("backend","unloaded").put("loaded",false);
+            JSONObject active=(id.equals(a.optString("id")) && a.optString("weights").equals(meta.getString("weights"))
+                    && a.optString("config").equals(meta.getString("config")))
+                ? a : meta.put("backend","unloaded").put("loaded",false);
+            // This process has no resident GPU graph at startup. A previously
+            // persisted "loaded" bit is stale after process termination and
+            // must not label the selected model as loaded in memory.
+            boolean stale=active.optBoolean("loaded",false)
+                || !"unloaded".equals(active.optString("backend","unloaded"));
+            active.put("backend","unloaded").put("loaded",false);
+            if(stale)prefs.edit().putString("active",active.toString()).apply();
+            return active;
         }catch(Exception ignored){return null;}
     }
     void select(JSONObject meta) throws Exception {
@@ -1495,6 +1516,7 @@ final class RuntimeState {
             if(activeModel!=null)for(String key:new String[]{"context","chatTemplate","tokenizerConfig","templateNote"})
                 if(activeModel.has(key)) a.put(key,activeModel.opt(key));
             if(pkg.has("tokenizerConfig") && !a.has("tokenizerConfig")) a.put("tokenizerConfig",pkg.opt("tokenizerConfig"));
+            if(pkg.has("fp32WeightBytes")) a.put("fp32WeightBytes",pkg.optLong("fp32WeightBytes"));
             if(result.has("cacheEligible")){
                 a.put("cacheEligible",result.getBoolean("cacheEligible"));
                 a.put("recurrentLayers",result.getBoolean("recurrentLayers"));
@@ -2022,8 +2044,22 @@ final class RuntimeState {
         }finally{executing=false;thermalPause=false;}
         lastProfile=response.has("profile")?response.getJSONObject("profile").toString():"";
         JSONObject result=response.getJSONObject("result");
-        if(validate)return "Validated "+result.getJSONObject("dataset").getLong("records")+" records · "+result.getString("objective")
-            +"\nFull training estimate "+(result.getLong("estimatedBytes")/Library.MB)+" MiB · available "+(result.getLong("availableBytes")/Library.MB)+" MiB";
+        if(validate){
+            long estimate=result.optLong("estimatedBytes",0),available=result.optLong("availableBytes",0);
+            long budget=result.optLong("trainingBudgetBytes",available),reserve=result.optLong("reserveBytes",0);
+            boolean admit=result.optBoolean("wouldAdmit",estimate<=budget);
+            int recommended=result.optInt("recommendedSequence",0);
+            String modeLabel=lora?"LoRA training":"Full training";
+            String decision=admit
+                ?"admitted under the memory policy"
+                :"refused before allocation (memory admission). This configuration requires more memory than the device can safely provide. Try reducing the sequence length"
+                    +(recommended>0?" to "+recommended+" or less":"")+", lowering the batch size"+(lora?".":", or switching to LoRA fine-tuning.");
+            return "Validated "+result.getJSONObject("dataset").getLong("records")+" records · "+result.getString("objective")
+                +"\n"+modeLabel+" estimate "+mibCeil(estimate)+" MiB · available "+mibCeil(available)+" MiB · training budget "
+                +mibCeil(budget)+" MiB · reserve "+mibCeil(reserve)+" MiB"
+                +"\nMemory preflight: "+decision
+                +(recommended>0?" · recommended sequence length "+recommended+" or less":"");
+        }
         bindActive(result);
         boolean fullOptimizer=lora || new File(dest,"hierarchos_full_training.json").isFile();
         SharedPreferences.Editor edit=prefs.edit().putString("checkpoint:"+id,dest.getAbsolutePath());
@@ -2040,6 +2076,10 @@ final class RuntimeState {
         return "Checkpoint "+dest.getName()+" · "+(response.getLong("peakBytes")/Library.MB)+" MiB peak"+dataNote
             +" · epoch "+epoch+" · "+String.format(java.util.Locale.ROOT,"%.1f",tokensPerSecond)+" tokens/s\n"
             +(coherent?"One optimizer update, "+steps+" microbatches":"Step "+optimizerStep+" · losses "+result.getJSONArray("losses"));
+    }
+
+    private static long mibCeil(long bytes){
+        return bytes<=0?0:(bytes+Library.MB-1)/Library.MB;
     }
 
     volatile boolean executing;

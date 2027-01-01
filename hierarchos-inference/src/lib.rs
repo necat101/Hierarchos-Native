@@ -40,7 +40,7 @@ pub use rosa::{RosaState, RosaStateSnapshot, RosaTransitionSnapshot};
 pub use package::{
     admit_safetensors_file, admit_safetensors_file_cancellable, inspect_safetensors_file,
     inspect_safetensors_file_cancellable, inspect_safetensors_metadata,
-    inspect_safetensors_metadata_cancellable, AdmittedCheckpoint,
+    inspect_safetensors_metadata_cancellable, checked_fp32_total, AdmittedCheckpoint,
     CheckpointStamp, PackageInspection, PackageSnapshot, SnapshotLookup, SnapshotRequest,
     VerifiedSnapshotCache, VERIFIED_SNAPSHOT_CACHE_MAX_BYTES,
 };

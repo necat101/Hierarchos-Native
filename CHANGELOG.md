@@ -1,5 +1,36 @@
 # Changelog
 
+## 0.3.0-rc.12 (local release candidate, not publicly released)
+
+Memory-safety correction for Android training admission and FP32 weight
+accounting. Android `versionCode` 30012, `versionName` `0.3.0-rc.12`.
+
+- SafeTensors accounting now validates shapes and dtypes with checked
+  arithmetic and budgets expanded FP32 weight bytes (`params * 4`) instead of
+  stored file bytes. Supports BF16/FP16/FP32/mixed precision and sharded
+  packages, counts tied weights once, preserves stored file size separately,
+  does not count header/metadata bytes, rejects malformed or overflowed shapes,
+  and rejects old cached metadata that lacks validated shapes/num_heads.
+- Two-pass attention scratch is budgeted only for eligible training geometries
+  and sequence lengths; it is zero for routes that never allocate it, including
+  inference, and for SmolLM2 at sequence lengths 37 and above.
+- Android training admission subtracts a device-scaled reserve
+  `max(1 GiB, available/8)` from the platform-thresholded training budget. The
+  reserve is not a model, sequence or device constant, has no override, and
+  does not restrict LoRA eligibility or inference; larger-memory devices scale.
+- Memory refusals now show estimated required memory, available training
+  budget, a recommended smaller sequence length and other changes, and state
+  that the refusal is before GPU allocation and not a graphics device loss.
+  Raw diagnostics stay internal (`HIDIAG` category/op/result code) and
+  distinguish allocation, device loss, submission, fence/wait and memory
+  preflight. The stale "Loaded in memory" label after restart is fixed.
+- Added focused regression tests for FP32 accounting, BF16/FP16/mixed and
+  sharded packages, overflow/malformed shapes, cache invalidation, scratch
+  accounting, reserve boundaries, LoRA vs full training and resident memory.
+- Android production native rebuilt and re-qualified with the frozen campaign
+  (all counts exact, negative controls pass). Windows Desktop and CLI rebuilt
+  for the shared estimator. See `RELEASE_NOTES_v0.3.0-rc.12.md`.
+
 ## 0.3.0-rc.11 (local release candidate, not publicly released)
 
 Android product polish, public documentation, public regression-test experience
@@ -47,7 +78,7 @@ The v0.3.0 release candidate line began with 0.3.0-rc.1 and progressed through
 0.3.0-rc.10 (Android versionCodes 30001–30010). Earlier candidates covered
 Android on-device training, SafeTensors and PEFT interoperability, adapter
 validation, resident/streamed inference reliability, workspace backup/restore
-and the shared Vulkan engine. Their binaries are superseded by rc.11. Earlier
+and the shared Vulkan engine. Their binaries are superseded by rc.12. Earlier
 release-note files are historical and are not part of the current source tree.
 
 ## 0.2.8 (2026-11-28)

@@ -242,7 +242,16 @@ final class Native {
     }
 
     static JSONObject call(JSONObject request) throws Exception {
-        return new JSONObject(raw(request));
+        JSONObject reply=new JSONObject(raw(request));
+        if(reply.has("error")){
+            // Internal diagnostics only: keep the failing operation and raw
+            // Vulkan result code in logcat. The UI receives the plain rewrite.
+            try{
+                android.util.Log.e("HierarchOS.Native","op="+request.optString("op","")
+                    +" error="+reply.optString("error",""));
+            }catch(RuntimeException ignored){}
+        }
+        return reply;
     }
 
     static StopException stop(JSONObject reply){

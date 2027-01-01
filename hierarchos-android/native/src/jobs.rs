@@ -410,6 +410,47 @@ fn capture_package_generation(dir: &Path, names: &[String], uid: u32) -> Option<
     })
 }
 
+/// FP32 expanded parameter bytes from package metadata. Stored file bytes
+/// (`meta["bytes"]`) are a separate field and must never substitute for this
+/// value: a BF16/FP16 package expands to FP32 in device memory. Metadata from
+/// an older build without the field is stale and never authorizes admission.
+pub(super) fn model_fp32_weight_bytes(meta: &Value) -> Result<u64> {
+    meta.get("fp32WeightBytes")
+        .and_then(Value::as_u64)
+        .ok_or_else(|| anyhow!("Model memory metadata is stale; inspect the model again"))
+}
+
+fn mib_ceil(bytes: u64) -> u64 {
+    bytes.saturating_add((1 << 20) - 1) >> 20
+}
+
+/// Plain-language memory refusal for Android training. The technical numbers
+/// stay visible without exposing a Vulkan diagnostic dump, and the suggested
+/// sequence comes from the same estimator and training budget as admission.
+pub(super) fn training_refusal_message(
+    estimate: u64,
+    training_budget: u64,
+    recommended: Option<usize>,
+    lora: bool,
+) -> String {
+    let suggestion = match (recommended, lora) {
+        (Some(seq), false) => format!(
+            "Recommended: reduce the sequence length to {seq} or less, lower the batch size, or switch to LoRA fine-tuning."
+        ),
+        (Some(seq), true) => format!(
+            "Recommended: reduce the sequence length to {seq} or less, or lower the batch size."
+        ),
+        (None, false) => "Try lowering the batch size, switching to LoRA fine-tuning, or choosing a smaller model.".to_string(),
+        (None, true) => "Try lowering the batch size, reducing the sequence length, or choosing a smaller model.".to_string(),
+    };
+    format!(
+        "This training configuration requires more memory than your device can safely provide. Estimated required memory: {} MiB. Currently available training budget: {} MiB. {}",
+        mib_ceil(estimate),
+        mib_ceil(training_budget),
+        suggestion
+    )
+}
+
 fn verified_private_package_lookup(
     dir: &Path,
     expected: &str,
@@ -418,6 +459,14 @@ fn verified_private_package_lookup(
     let mut slot = VERIFIED_PRIVATE_PACKAGE
         .lock()
         .unwrap_or_else(|e| e.into_inner());
+    // A cached record from a build before FP32 weight accounting cannot be
+    // reused silently: drop it and force full authoritative inspection.
+    if slot.as_ref().is_some_and(|record| {
+        record.meta.get("fp32WeightBytes").and_then(Value::as_u64).is_none()
+    }) {
+        *slot = None;
+        return None;
+    }
     let record = slot.as_ref()?;
     if record.dir != dir || record.expected != expected || &record.generation != generation {
         // A changed generation or a different package never authorizes a hit;
@@ -473,6 +522,10 @@ fn remember_verified_private_package(
     let mut slot = VERIFIED_PRIVATE_PACKAGE
         .lock()
         .unwrap_or_else(|e| e.into_inner());
+    if admission.meta.get("fp32WeightBytes").and_then(Value::as_u64).is_none() {
+        *slot = None;
+        return;
+    }
     if capture_package_generation(dir, names, uid).as_ref() == Some(before) {
         *slot = Some(VerifiedPrivatePackage {
             dir: dir.to_owned(),
@@ -1509,15 +1562,15 @@ fn inspect_package(
     let sharded = fs::symlink_metadata(&shard_index_path).is_ok();
     let checkpoint_started = std::time::Instant::now();
     let cancel = || cancelled().is_err();
-    let (checkpoint_bytes, tensor_count, weights_digest, admitted_checkpoint) = if sharded {
+    let (checkpoint_bytes, tensor_count, weights_digest, checkpoint_fp32_bytes, admitted_checkpoint) = if sharded {
         // Sharded packages are inspected from headers and streamed digests
         // only; the shards are never concatenated into one host buffer.
         ensure!(
             stream_checkpoint,
             "Sharded SafeTensors packages load through the streaming package admission path"
         );
-        let (bytes, tensors, digest) = inspect_sharded_package(dir, &shard_index_path, &cancel)?;
-        (bytes, tensors, digest, None)
+        let (bytes, tensors, digest, fp32_bytes) = inspect_sharded_package(dir, &shard_index_path, &cancel)?;
+        (bytes, tensors, digest, fp32_bytes, None)
     } else if stream_checkpoint {
         let inspection = match hierarchos_inference::inspect_safetensors_file_cancellable(
             &checkpoint_path,
@@ -1539,6 +1592,7 @@ fn inspect_package(
             inspection.bytes as usize,
             inspection.tensors,
             inspection.digest,
+            inspection.fp32_bytes,
             None,
         )
     } else {
@@ -1563,6 +1617,7 @@ fn inspect_package(
             admitted.bytes.len(),
             admitted.tensors,
             admitted.digest.clone(),
+            admitted.fp32_bytes,
             Some(admitted),
         )
     };
@@ -1623,7 +1678,7 @@ fn inspect_package(
     drop(config_phase);
     let mut meta = json!(
         {"architecture":arch,"vocab":vocab,"tensors":tensor_count,
-        "bytes":checkpoint_bytes,"weights":weights_digest,"config":config_digest.clone(),"qualified":false});
+        "bytes":checkpoint_bytes,"fp32WeightBytes":checkpoint_fp32_bytes,"weights":weights_digest,"config":config_digest.clone(),"qualified":false});
     if context > 0 {
         meta["context"] = json!(context);
     }
@@ -1775,7 +1830,7 @@ fn inspect_sharded_package(
     dir: &Path,
     index_path: &Path,
     cancel: &dyn Fn() -> bool,
-) -> Result<(usize, usize, String)> {
+) -> Result<(usize, usize, String, u64)> {
     let index_meta = fs::symlink_metadata(index_path)?;
     ensure!(
         index_meta.file_type().is_file(),
@@ -1788,6 +1843,7 @@ fn inspect_sharded_package(
     let index_bytes = fs::read(index_path)?;
     let inventory = validate_shard_index_bytes(&index_bytes)?;
     let mut total_bytes = 0usize;
+    let mut shard_fp32_bytes = Vec::with_capacity(inventory.shards.len());
     let mut seen_tensors = std::collections::BTreeSet::new();
     let mut digest = Sha256::new();
     digest.update(b"hierarchos-android-shards-v1\0");
@@ -1842,6 +1898,7 @@ fn inspect_sharded_package(
         total_bytes = total_bytes
             .checked_add(inspection.bytes as usize)
             .context("Shard byte total overflow")?;
+        shard_fp32_bytes.push(inspection.fp32_bytes);
         digest.update(shard.as_bytes());
         digest.update([0u8]);
         digest.update(inspection.digest.as_bytes());
@@ -1850,10 +1907,12 @@ fn inspect_sharded_package(
         seen_tensors.len() == inventory.tensors.len(),
         "Shard tensor total does not match model.safetensors.index.json"
     );
+    let total_fp32_bytes = hierarchos_inference::checked_fp32_total(shard_fp32_bytes)?;
     Ok((
         total_bytes,
         seen_tensors.len(),
         format!("{:x}", digest.finalize()),
+        total_fp32_bytes,
     ))
 }
 
@@ -2384,8 +2443,9 @@ const HF_PRODUCTION_REQUEST_FIELDS: &[&str] = &[
 /// (adapter identity fields plus the validated package metadata fields).
 const PACKAGE_IDENTITY_FIELDS: &[&str] = &[
     "id", "architecture", "weights", "config", "tokenizer", "tokenizerConfig", "vocab",
-    "tensors", "bytes", "context", "eos", "chatTemplate", "templateNote", "qualified",
-    "precision", "backend", "loaded", "cacheEligible", "recurrentLayers", "native", "source",
+    "tensors", "bytes", "fp32WeightBytes", "context", "eos", "chatTemplate", "templateNote",
+    "qualified", "precision", "backend", "loaded", "cacheEligible", "recurrentLayers",
+    "native", "source",
 ];
 const MESSAGE_FIELDS: &[&str] = &["role", "content"];
 /// Exact request shape the release operation accepts. `reason` is the only
@@ -3168,11 +3228,13 @@ pub(super) fn execute(
         let budget = d.memory_budget().ok().filter(|b| b.budget_extension_supported)
             .map_or(host, |b| host.min(b.device_local_available_bytes));
         // Shared FP32 working estimate (shared/estimate.rs), identical to
-        // the desktop Studio admission arithmetic. `meta["bytes"]` is the
-        // stored FP32 safetensors file size (parameters plus header).
-        let weights = meta["bytes"]
+        // the desktop Studio admission arithmetic. `meta["fp32WeightBytes"]`
+        // is the FP32 byte size of the stored parameters; `meta["bytes"]` is
+        // the stored file size, which may hold BF16/FP16 weights.
+        let _stored = meta["bytes"]
             .as_u64()
-            .context("Missing model size")? as u128;
+            .context("Missing model size")?;
+        let weights = model_fp32_weight_bytes(&meta)? as u128;
         let mode = match op {
             "train" => crate::estimate::Mode::Full,
             "lora" => crate::estimate::Mode::Lora {
@@ -3180,10 +3242,25 @@ pub(super) fn execute(
             },
             _ => crate::estimate::Mode::Inference,
         };
+        let training = matches!(
+            mode,
+            crate::estimate::Mode::Full | crate::estimate::Mode::Lora { .. }
+        );
+        let reserve = if training {
+            crate::estimate::android_training_reserve_bytes(budget)
+        } else {
+            0
+        };
+        let admission_budget = if training {
+            crate::estimate::android_training_budget_bytes(budget)
+        } else {
+            budget
+        };
         let estimate = crate::estimate::working_set_bytes(
             vocab,
             c.hidden_size,
             c.num_layers,
+            c.num_heads,
             c.num_key_value_heads,
             c.head_dim,
             weights,
@@ -3192,7 +3269,38 @@ pub(super) fn execute(
             streamed,
             mode,
         );
-        ensure!(estimate <= budget, "Estimated {} MiB exceeds {} MiB available. The fixed Vulkan graph preallocates layer tape for the full context; shorten the prompt or output, use parameter streaming for inference or close other apps.", estimate >> 20, budget >> 20);
+        if training {
+            let recommended = crate::estimate::recommended_training_sequence(
+                vocab,
+                c.hidden_size,
+                c.num_layers,
+                c.num_heads,
+                c.num_key_value_heads,
+                c.head_dim,
+                weights,
+                seq,
+                batch,
+                streamed,
+                mode,
+                admission_budget,
+            );
+            out["reserveBytes"] = json!(reserve);
+            out["trainingBudgetBytes"] = json!(admission_budget);
+            out["wouldAdmit"] = json!(estimate <= admission_budget);
+            out["recommendedSequence"] = recommended.map_or(Value::Null, |seq| json!(seq));
+            ensure!(
+                estimate <= admission_budget,
+                "{}",
+                training_refusal_message(
+                    estimate,
+                    admission_budget,
+                    recommended,
+                    matches!(mode, crate::estimate::Mode::Lora { .. }),
+                )
+            );
+        } else {
+            ensure!(estimate <= admission_budget, "Estimated {} MiB exceeds {} MiB available. The fixed Vulkan graph preallocates layer tape for the full context; shorten the prompt or output, use parameter streaming for inference or close other apps.", estimate >> 20, admission_budget >> 20);
+        }
         out["estimatedBytes"] = json!(estimate);
     }
     // Encoder-decoder forward consumes the checkpoint's native encoder graph
@@ -5142,7 +5250,7 @@ fn studio_resident_capacity(
     let Some(host) = q["availableBytes"].as_u64() else {
         return needed;
     };
-    let Some(weights) = meta["bytes"].as_u64() else {
+    let Ok(weights) = model_fp32_weight_bytes(meta) else {
         return needed;
     };
     let Some(vocab) = meta["vocab"].as_u64() else {
@@ -5168,6 +5276,7 @@ fn studio_resident_capacity(
         vocab as usize,
         config.hidden_size,
         config.num_layers,
+        config.num_heads,
         config.num_key_value_heads,
         config.head_dim,
         weights as u128,

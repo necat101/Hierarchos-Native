@@ -47,6 +47,83 @@ fn report(mut data: Value) {
     data["jobId"] = json!(ACTIVE.load(Ordering::Acquire));
     *PROGRESS.lock().unwrap_or_else(|e| e.into_inner()) = data.to_string();
 }
+
+/// Internal failure class for diagnostic logs. Ordering keeps a terminal
+/// device loss distinct from an allocation failure reported with it, and keeps
+/// memory preflight refusals distinct from actual Vulkan allocation failures.
+fn failure_category(message: &str) -> &'static str {
+    let lower = message.to_ascii_lowercase();
+    if lower.contains("requires more memory than your device can safely provide")
+        || lower.contains("training budget")
+        || lower.contains("mib exceeds")
+        || lower.contains("inference needs")
+        || (lower.contains("exceeds") && lower.contains("available"))
+        || lower.contains("memory preflight")
+    {
+        return "memory_preflight_refusal";
+    }
+    if lower.contains("error_device_lost") || lower.contains("device_lost") {
+        return "device_loss";
+    }
+    if lower.contains("waiting for vulkan compute-batch timeline")
+        || lower.contains("deferred timeline")
+        || lower.contains("deferred wait")
+    {
+        return "fence_deferred_wait_failure";
+    }
+    if lower.contains("waiting for vulkan compute-batch fence") || lower.contains("fence wait") {
+        return "fence_deferred_wait_failure";
+    }
+    if lower.contains("submitting vulkan compute batch") || lower.contains("queue-submit") {
+        return "submission_failure";
+    }
+    if lower.contains("error_out_of_device_memory")
+        || lower.contains("error_out_of_host_memory")
+        || lower.contains("creating vulkan storage buffer")
+        || lower.contains("creating vulkan buffer")
+        || lower.contains("allocating vulkan")
+        || lower.contains("allocation failed")
+    {
+        return "allocation_failure";
+    }
+    "vulkan_or_job_failure"
+}
+
+/// Write one structured failure line to the internal Android diagnostic log
+/// and stderr (the standalone qualification runner reads stderr). The line
+/// keeps the failing operation and Vulkan result code; it is never shown as
+/// the ordinary user-facing message.
+fn log_internal_failure(op: &str, message: &str) {
+    let detail = message.replace('\n', " ").replace('\r', " ");
+    let line = format!(
+        "HIDIAG failure category={} op={} detail={}",
+        failure_category(message),
+        op,
+        detail
+    );
+    eprintln!("{line}");
+    #[cfg(target_os = "android")]
+    {
+        use std::ffi::CString;
+        #[link(name = "log")]
+        extern "C" {
+            fn __android_log_write(
+                prio: i32,
+                tag: *const std::os::raw::c_char,
+                text: *const std::os::raw::c_char,
+            ) -> i32;
+        }
+        if let (Ok(tag), Ok(text)) = (
+            CString::new("HierarchOS.Native"),
+            CString::new(line.replace('\0', " ")),
+        ) {
+            // ANDROID_LOG_ERROR = 6
+            unsafe {
+                __android_log_write(6, tag.as_ptr(), text.as_ptr());
+            }
+        }
+    }
+}
 fn cancelled() -> Result<()> {
     if ACTIVE.load(Ordering::Acquire) != 0
         && STOP.load(Ordering::Acquire) == ACTIVE.load(Ordering::Acquire)
@@ -881,7 +958,9 @@ fn worker(request: String, qualification: bool) -> Result<Value> {
             response["outcome"] = completed_outcome();
         }
         Err(e) => {
-            response["error"] = json!(format!("{e:#}"));
+            let text = format!("{e:#}");
+            log_internal_failure(op, &text);
+            response["error"] = json!(text);
             response["outcome"] = stop_outcome(&e);
         }
     }

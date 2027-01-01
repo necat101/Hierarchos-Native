@@ -57,7 +57,8 @@ cargo test --locked --offline -j 2 --manifest-path hierarchos-gui/Cargo.toml `
 cargo test --locked --offline -j 2 --manifest-path hierarchos-native-cli/Cargo.toml -- --test-threads=1
 ```
 
-Expected accounting for v0.3.0-rc.11 on the candidate host:
+Full-suite accounting baseline inherited from v0.3.0-rc.11 on the candidate host
+(the full suite was not rerun for rc.12):
 
 | Crate / target | Passed | Failed | Ignored |
 |---|---:|---:|---:|
@@ -68,9 +69,11 @@ Expected accounting for v0.3.0-rc.11 on the candidate host:
 | `hierarchos-native-cli` | 50 | 0 | 0 |
 | **Total** | **1,611** | **0** | **79** |
 
-The `hierarchos-gui` crate source is unchanged from v0.3.0-rc.10, so its table
-counts are carried from the verified rc.10 run; all other targets listed were
-executed for this candidate.
+The `hierarchos-gui` table counts are carried from the verified rc.10 run (GUI
+source changed only in rc.12 shared estimator/data shaping). rc.12 ran focused
+regression tests instead of the full suite: `hierarchos-gui` estimate tests
+5/5 passed; `hierarchos-inference` accounting tests 4/4 passed and cache tests
+17/17 passed (see the rc.12 release package evidence).
 
 Of the 79 ignored tests, 8 are the external-fixture tests listed below and the
 remaining 71 are existing hardware-, environment- or network-gated tests
@@ -117,11 +120,12 @@ test source before running them.
 
 ### 4. Frozen numerical acceptance
 
-The Android production native `6da111d4…` (unchanged from rc.10) is bound to
-the frozen numerical campaign: strict 7,091/7,091; key 811/811; acceptance
-1,298/1,298; full-extra 176/176; joint-image 328/328; probe 406/406; extended
-2,361/2,361; fresh inference 238/238; joint-extra 8/8; switch 87/87 exact;
-continuity equal; shader provenance 847 identical; negative controls pass.
+The Android production native `e9c3e437…` (rebuilt for rc.12) is bound to the
+frozen numerical campaign re-run for rc.12: strict 7,091/7,091; key 811/811;
+acceptance 1,298/1,298; full-extra 176/176; joint-image 328/328; probe
+406/406; extended 2,361/2,361; fresh inference 238/238; joint-extra 8/8;
+switch 87/87 exact; continuity equal; shader provenance 847 identical;
+negative controls pass.
 Those counts are recorded in the release package evidence; they are not
 reproducible from the public source without the private qualification fixtures
 and Android target device.

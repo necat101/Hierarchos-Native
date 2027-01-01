@@ -2516,9 +2516,10 @@ pub fn session_state_matches(session: &ResidentTraining, keys: &SessionKeys) -> 
     training_state_compatible(Some(&session.keys.state), &keys.state)
 }
 
-/// FP32-equivalent byte size of a SafeTensors checkpoint, from its header
-/// parameter count. The stored file may be BF16/FP16, while the loader expands
-/// weights to FP32 on the device; admission must budget the expanded size.
+/// FP32-equivalent byte size of a SafeTensors checkpoint, from its validated
+/// header tensor shapes. The stored file may be BF16/FP16 or mixed precision,
+/// while the loader expands weights to FP32 on the device; admission must
+/// budget the expanded size and keep the stored file size separate.
 fn safetensors_fp32_weight_bytes(path: &Path) -> Result<u128> {
     use std::io::Read;
     let mut file = std::fs::File::open(path)?;
@@ -2531,22 +2532,15 @@ fn safetensors_fp32_weight_bytes(path: &Path) -> Result<u128> {
     );
     let mut header = vec![0u8; header_len];
     file.read_exact(&mut header)?;
-    let value: Value = serde_json::from_slice(&header)?;
-    let tensors = value.as_object().context("Invalid SafeTensors header")?;
+    let parsed: safetensors::tensor::Metadata = serde_json::from_slice(&header)
+        .map_err(|e| anyhow!("Invalid SafeTensors header: {e}"))?;
     let mut parameters: u128 = 0;
-    for (name, info) in tensors {
-        if name == "__metadata__" {
-            continue;
-        }
-        let shape = info
-            .get("shape")
-            .and_then(Value::as_array)
-            .context("Missing tensor shape")?;
+    for (name, info) in parsed.tensors() {
         let mut count: u128 = 1;
-        for dim in shape {
+        for &dim in &info.shape {
             count = count
-                .checked_mul(dim.as_u64().context("Invalid tensor dimension")? as u128)
-                .context("Parameter count overflow")?;
+                .checked_mul(u128::try_from(dim)?)
+                .with_context(|| format!("Parameter count overflow in tensor '{name}'"))?;
         }
         parameters = parameters
             .checked_add(count)
@@ -2605,6 +2599,7 @@ pub fn predict(
         config.vocab_size,
         config.hidden_size,
         config.num_layers,
+        config.num_heads,
         config.num_key_value_heads,
         config.head_dim,
         safetensors_fp32_weight_bytes(&path.join("model.safetensors"))?,

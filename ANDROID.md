@@ -15,9 +15,16 @@ No root, ADB, Device Bridge, desktop host or battery exemption is required for
 ordinary use. Local models need no network; Hugging Face downloads use HTTPS
 and the normal `INTERNET` permission.
 
-This guide describes the `0.3.0-rc.11` candidate (versionCode 30011). It is a
+This guide describes the `0.3.0-rc.12` candidate (versionCode 30012). It is a
 local release candidate; the unsigned APK requires owner signing before
 distribution.
+
+Training memory admission estimates expanded FP32 weight bytes from validated
+SafeTensors shapes, adds eligible two-pass attention scratch, and keeps a
+device-scaled reserve (`max(1 GiB, available/8)`) on the training budget.
+Inference is not restricted by the training reserve. A memory refusal is shown
+before GPU allocation with the estimate, available training budget and a
+recommended smaller sequence length.
 
 ## First launch
 
