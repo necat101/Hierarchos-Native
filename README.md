@@ -12,6 +12,9 @@ Hierarchos-Native is a high-performance machine-learning framework written in Ru
 <img alt="Interchange" src="https://img.shields.io/badge/formats-SafeTensors%20%7C%20PEFT-informational?style=flat-square">
 <img alt="Version" src="https://img.shields.io/badge/version-v0.3.0-blueviolet?style=flat-square">
 
+
+<a href="https://buymeacoffee.com/netcat420"><img alt="Buy Me a Coffee" src="https://img.shields.io/badge/Buy%20Me%20a%20Coffee-FFDD00?style=flat-square&amp;logo=buymeacoffee&amp;logoColor=black"></a>
+<a href="https://www.patreon.com/cw/MakhiBurroughs"><img alt="Support on Patreon" src="https://img.shields.io/badge/Support%20on%20Patreon-FF424D?style=flat-square&amp;logo=patreon&amp;logoColor=white"></a>
 </div>
 
 Hierarchos-Native runs supported Hugging Face transformer models without Python, PyTorch, CUDA or ROCm. The same Vulkan compute path drives a Windows desktop GPU and an arm64 Android GPU. There is no server process, no separate mobile port and no mandatory cloud service: models, adapters and conversations stay on your device unless you start a Hugging Face download.
@@ -397,6 +400,10 @@ flowchart TB
 | [`RELEASE_NOTES_v0.3.0.md`](RELEASE_NOTES_v0.3.0.md) | v0.3.0 release notes and short announcement |
 | [`docs/images/README.md`](docs/images/README.md) | Screenshot gallery inventory, provenance and redaction notes |
 | [`docs/ANNOUNCEMENT_v0.3.0.md`](docs/ANNOUNCEMENT_v0.3.0.md) | Short announcement for community posts |
+
+## Support Development
+
+If Hierarchos-Native has helped you run or train a model on your own hardware, you can [buy me a coffee](https://buymeacoffee.com/netcat420) or [support my work on Patreon](https://www.patreon.com/cw/MakhiBurroughs). Your support helps me keep developing Hierarchos Studio and testing it on more devices.
 
 ## Acknowledgments
 
